@@ -1,0 +1,104 @@
+/**
+ * Evaluate whether a verified PR qualifies for automatic merge or must park at
+ * `factory:ready-for-review` for human merge.
+ *
+ * Security principle: FAIL CLOSED. Even if an issue is labeled P3 or documentation,
+ * touching any high-risk path (migrations, vault, signer, control-plane, server,
+ * wrangler configs, lockfiles, CI) ALWAYS forces human review.
+ */
+export function evaluateMergePolicy({
+  mergePolicy,
+  repoConfig,
+  issueLabels = [],
+  changedFiles = [],
+  linesChanged = 0,
+  ciGreen = false,
+  verifierPassed = false,
+  unresolvedThreads = 0,
+}) {
+  const reasons = [];
+
+  if (!ciGreen) reasons.push("ci_not_green");
+  if (!verifierPassed) reasons.push("independent_verifier_not_passed");
+  if (unresolvedThreads > 0) reasons.push(`unresolved_review_threads:${unresolvedThreads}`);
+
+  if (reasons.length > 0) {
+    return {
+      action: "wait",
+      autoMerge: false,
+      reasons,
+    };
+  }
+
+  if (mergePolicy.mode !== "auto-low-risk") {
+    return {
+      action: "park_for_human",
+      autoMerge: false,
+      reasons: ["policy_mode_human_only"],
+    };
+  }
+
+  const labelSet = new Set(issueLabels);
+  const blockingLabels = (mergePolicy.requireHumanLabels ?? []).filter((l) => labelSet.has(l));
+  if (blockingLabels.length > 0) {
+    reasons.push(`high_risk_labels:${blockingLabels.join(",")}`);
+  }
+
+  const highRiskPrefixes = repoConfig.highRiskPathPrefixes ?? [];
+  const highRiskFiles = changedFiles.filter((file) =>
+    highRiskPrefixes.some((prefix) => file.startsWith(prefix))
+  );
+  if (highRiskFiles.length > 0) {
+    reasons.push(`high_risk_paths:${highRiskFiles.slice(0, 5).join(",")}`);
+  }
+
+  const hasLowRiskLabel = (mergePolicy.lowRiskLabels ?? []).some((l) => labelSet.has(l));
+  const hasLowRiskPriority = (mergePolicy.lowRiskPriorities ?? []).some((l) => labelSet.has(l));
+  if (!hasLowRiskLabel && !hasLowRiskPriority) {
+    reasons.push("not_marked_low_risk_label_or_P3");
+  }
+
+  if (changedFiles.length === 0) {
+    reasons.push("no_changed_files");
+  }
+  if (changedFiles.length > (mergePolicy.maxAutoMergeFiles ?? 12)) {
+    reasons.push(`too_many_files:${changedFiles.length}`);
+  }
+  if (linesChanged > (mergePolicy.maxAutoMergeLines ?? 400)) {
+    reasons.push(`diff_too_large:${linesChanged}`);
+  }
+
+  if (reasons.length > 0) {
+    return {
+      action: "park_for_human",
+      autoMerge: false,
+      reasons,
+    };
+  }
+
+  return {
+    action: "auto_merge",
+    autoMerge: true,
+    reasons: ["low_risk_verified_green"],
+  };
+}
+
+/**
+ * Ensure the implementer did not modify forbidden CI/lint/baseline gate files
+ * unless the issue explicitly carries a ci/tooling label.
+ */
+export function checkForbiddenGateFiles({ repoConfig, issueLabels = [], changedFiles = [] }) {
+  const labelSet = new Set(issueLabels);
+  if (labelSet.has("ci") || labelSet.has("tooling")) {
+    return { ok: true, violations: [] };
+  }
+
+  const forbidden = repoConfig.forbiddenGatePaths ?? [];
+  const violations = changedFiles.filter((file) =>
+    forbidden.some((prefix) => file === prefix || file.startsWith(prefix))
+  );
+  return {
+    ok: violations.length === 0,
+    violations,
+  };
+}

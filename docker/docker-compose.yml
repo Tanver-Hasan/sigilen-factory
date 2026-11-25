@@ -1,0 +1,61 @@
+services:
+  # Build the ephemeral worker image (used by orchestrator via `docker run`).
+  # Also doubles as a one-time interactive shell to authenticate Claude Code & Cursor CLI
+  # into the persistent `verifyx-factory-agent-auth` volume:
+  #   docker compose -f docker/docker-compose.yml --profile setup run --rm worker-shell
+  worker-shell:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.worker
+    image: ${FACTORY_WORKER_IMAGE:-verifyx-factory-worker:latest}
+    profiles: ["setup"]
+    stdin_open: true
+    tty: true
+    volumes:
+      - verifyx-factory-agent-auth:/agent-home
+      - verifyx-factory-pnpm-store:/pnpm-store
+    entrypoint: ["bash"]
+
+  # Long-running factory orchestrator (polls Epic/queue, runs Implementer + Gate A + Gate B,
+  # opens PRs, and shepherds VMware CI + Devin Review / Cursor threads).
+  orchestrator:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.orchestrator
+    image: verifyx-factory-orchestrator:latest
+    env_file:
+      - path: ../.env
+        required: false
+    environment:
+      FACTORY_EXECUTION_MODE: ${FACTORY_EXECUTION_MODE:-docker}
+      FACTORY_WORKER_IMAGE: ${FACTORY_WORKER_IMAGE:-verifyx-factory-worker:latest}
+      FACTORY_REPOS_DIR: /data/repos
+      FACTORY_WORKTREES_DIR: /data/worktrees
+      FACTORY_STATE_FILE: /state/state.json
+      FACTORY_REPOS_VOLUME: verifyx-factory-repos
+      FACTORY_PNPM_VOLUME: verifyx-factory-pnpm-store
+      FACTORY_AUTH_VOLUME: verifyx-factory-agent-auth
+    volumes:
+      # Docker socket lets orchestrator launch isolated rw/:ro worker containers
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Shared named volumes live on fast native WSL2 ext4 (never /mnt/c)
+      - verifyx-factory-repos:/data
+      - verifyx-factory-state:/state
+    command:
+      - run
+      - --repo
+      - ${FACTORY_REPO:-VerifyX}
+      - --epic
+      - ${FACTORY_EPIC:-541}
+      - --loop
+    restart: unless-stopped
+
+volumes:
+  verifyx-factory-repos:
+    name: verifyx-factory-repos
+  verifyx-factory-pnpm-store:
+    name: verifyx-factory-pnpm-store
+  verifyx-factory-agent-auth:
+    name: verifyx-factory-agent-auth
+  verifyx-factory-state:
+    name: verifyx-factory-state

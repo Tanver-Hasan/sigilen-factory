@@ -1,0 +1,183 @@
+#!/usr/bin/env node
+import { getRepoConfig, loadConfig } from "./config.mjs";
+import { ensureFactoryLabels } from "./github.mjs";
+import { createLogger } from "./logger.mjs";
+import { loadBacklogPlan, runFactoryPass } from "./orchestrator.mjs";
+import { selectModelTier } from "./scheduler.mjs";
+import { shepherdOpenPrs } from "./shepherd.mjs";
+import { StateStore } from "./state.mjs";
+
+function parseArgs(argv) {
+  const [command = "help", ...rest] = argv;
+  const flags = {};
+  for (let i = 0; i < rest.length; i++) {
+    const tok = rest[i];
+    if (tok.startsWith("--")) {
+      const key = tok.slice(2);
+      const next = rest[i + 1];
+      if (!next || next.startsWith("--")) {
+        flags[key] = true;
+      } else {
+        flags[key] = next;
+        i++;
+      }
+    }
+  }
+  return { command, flags };
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function printHelp() {
+  console.log(`verifyx-factory — Autonomous containerized software factory for VerifyX
+
+Usage:
+  node src/cli.mjs plan     --repo VerifyX [--epic 541] [--queued-only]
+  node src/cli.mjs run      --repo VerifyX [--epic 541] [--max 5] [--loop] [--queued-only]
+  node src/cli.mjs shepherd --repo VerifyX
+  node src/cli.mjs labels   --repo VerifyX
+  node src/cli.mjs status
+  node src/cli.mjs reset    --repo VerifyX --issue 1137
+`);
+}
+
+async function main() {
+  const { command, flags } = parseArgs(process.argv.slice(2));
+  if (command === "help" || flags.help) {
+    printHelp();
+    return;
+  }
+
+  const config = loadConfig();
+  const state = new StateStore(config.runtime.stateFile);
+  const logger = createLogger({ service: "verifyx-factory" });
+
+  if (command === "status") {
+    console.log(
+      JSON.stringify(
+        {
+          executionMode: config.runtime.executionMode,
+          mergePolicy: config.mergePolicy.mode,
+          drivers: {
+            implementer: `${config.runtime.implementerDriver} (failover: ${config.runtime.implementerFailover})`,
+            verifier: `${config.runtime.verifierDriver} (failover: ${config.runtime.verifierFailover})`,
+          },
+          cooldowns: state.data.driverCooldowns,
+          items: state.listItems(),
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+
+  const repoKey = flags.repo || "VerifyX";
+  const repoConfig = getRepoConfig(config, repoKey);
+  const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+
+  if (command === "labels") {
+    await ensureFactoryLabels(repoConfig.owner, repoConfig.name);
+    console.log(`Synced factory labels on ${repoFull}`);
+    return;
+  }
+
+  if (command === "reset") {
+    const issueNum = Number.parseInt(String(flags.issue || ""), 10);
+    if (!Number.isInteger(issueNum)) {
+      throw new Error("Pass --issue <number> to reset state.");
+    }
+    state.resetItem(repoFull, issueNum);
+    console.log(`Reset local factory state for ${repoFull}#${issueNum}`);
+    return;
+  }
+
+  if (command === "plan") {
+    const epicNumber = flags.epic ? Number.parseInt(String(flags.epic), 10) : null;
+    const { epic, plan } = await loadBacklogPlan({
+      config,
+      repoConfig,
+      epicNumber,
+      requireQueuedLabel: Boolean(flags["queued-only"]),
+    });
+
+    if (epic) {
+      const s = epic.subIssuesSummary;
+      console.log(
+        `\nEpic #${epic.number}: ${epic.title} (${s.completed}/${s.total} done, ${s.percentCompleted}%)`
+      );
+    } else {
+      console.log(`\nRepo queue (${config.labels.queued}) for ${repoFull}`);
+    }
+    console.log(
+      `Execution: ${config.runtime.executionMode} | Merge policy: ${config.mergePolicy.mode}`
+    );
+    console.log(
+      `Drivers: Implementer=${config.runtime.implementerDriver}→${config.runtime.implementerFailover}, Verifier=${config.runtime.verifierDriver}→${config.runtime.verifierFailover}\n`
+    );
+
+    console.log(`Eligible subtasks (${plan.eligible.length}):`);
+    for (const item of plan.eligible) {
+      const tier = selectModelTier(item.issue.labels);
+      const labels = item.issue.labels.join(", ");
+      console.log(`  - #${item.issue.number} [tier:${tier}] ${item.issue.title}`);
+      console.log(`      labels: ${labels || "(none)"}`);
+    }
+
+    const openSkipped = plan.skipped.filter((s) => s.reason !== "already_closed");
+    console.log(`\nSkipped open subtasks (${openSkipped.length}):`);
+    for (const s of openSkipped) {
+      const extra = s.openDeps?.length ? ` (waiting on #${s.openDeps.join(", #")})` : "";
+      console.log(`  - #${s.issue.number} [${s.reason}${extra}] ${s.issue.title}`);
+    }
+    console.log(
+      `\nAlready closed: ${plan.skipped.filter((s) => s.reason === "already_closed").length}`
+    );
+    return;
+  }
+
+  if (command === "shepherd") {
+    const outcomes = await shepherdOpenPrs({ config, repoConfig, state, logger });
+    console.log(JSON.stringify(outcomes, null, 2));
+    return;
+  }
+
+  if (command === "run") {
+    const epicNumber = flags.epic ? Number.parseInt(String(flags.epic), 10) : null;
+    const maxSubtasks = flags.max
+      ? Number.parseInt(String(flags.max), 10)
+      : config.budgets.maxSubtasksPerRun;
+    const pollSec = Number.parseInt(process.env.FACTORY_POLL_INTERVAL_SEC || "300", 10);
+
+    do {
+      const summary = await runFactoryPass({
+        config,
+        repoConfig,
+        epicNumber,
+        requireQueuedLabel: Boolean(flags["queued-only"]),
+        maxSubtasks,
+        state,
+        logger,
+      });
+      logger.info("factory_pass_complete", {
+        repo: repoFull,
+        shepherdCount: summary.shepherdOutcomes.length,
+        processedCount: summary.results.length,
+      });
+
+      if (!flags.loop) break;
+      await sleep(pollSec * 1000);
+    } while (true);
+    return;
+  }
+
+  printHelp();
+  process.exitCode = 1;
+}
+
+main().catch((err) => {
+  console.error(err?.stack || String(err));
+  process.exitCode = 1;
+});

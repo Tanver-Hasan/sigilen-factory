@@ -1,0 +1,35 @@
+# Lightweight VerifyX Factory Orchestrator Image
+# Zero-dependency Node 22+ scheduler, worktree manager, and PR shepherd.
+# Spawns ephemeral verifyx-factory-worker containers via Docker socket (or runs locally in K8s Jobs).
+
+FROM node:22-bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bash \
+    ca-certificates \
+    curl \
+    docker.io \
+    git \
+    gnupg \
+    jq \
+  && mkdir -p -m 755 /etc/apt/keyrings \
+  && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+     -o /etc/apt/keyrings/githubcli-archive-keyring.gpg \
+  && chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg \
+  && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+     > /etc/apt/sources.list.d/github-cli.list \
+  && apt-get update && apt-get install -y --no-install-recommends gh \
+  && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY package.json ./
+COPY config ./config
+COPY prompts ./prompts
+COPY src ./src
+
+ENV FACTORY_REPOS_DIR=/data/repos
+ENV FACTORY_WORKTREES_DIR=/data/worktrees
+ENV FACTORY_STATE_FILE=/state/state.json
+
+ENTRYPOINT ["node", "/app/src/cli.mjs"]
+CMD ["help"]

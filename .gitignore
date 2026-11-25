@@ -1,0 +1,10 @@
+.env
+.env.local
+.factory/
+logs/
+worktrees/
+repos/
+node_modules/
+k8s/secret.yaml
+*.log
+.DS_Store

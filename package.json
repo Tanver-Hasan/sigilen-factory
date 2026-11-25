@@ -1,0 +1,21 @@
+{
+  "name": "verifyx-factory",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Autonomous containerized software factory orchestrator for VerifyX repositories",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "verifyx-factory": "./src/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "plan": "node src/cli.mjs plan",
+    "run": "node src/cli.mjs run",
+    "shepherd": "node src/cli.mjs shepherd",
+    "status": "node src/cli.mjs status",
+    "labels:sync": "node src/cli.mjs labels"
+  }
+}

@@ -1,0 +1,84 @@
+# Scheduled VerifyX Factory CronJob
+# Runs every 10 minutes with `concurrencyPolicy: Forbid` so at most ONE isolated Job Pod
+# executes at a time (ideal for flat-rate Claude + Cursor subscriptions and zero migration clashes).
+# Each pass:
+#   1. Shepherds open factory PRs (VMware CI + Devin Review / Cursor threads -> auto-merge low risk or park)
+#   2. Claims and executes the next unblocked Epic subtask through Implement -> Gate A -> Gate B -> PR
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: verifyx-factory-runner
+  namespace: verifyx-factory
+spec:
+  schedule: "*/10 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 5
+  failedJobsHistoryLimit: 5
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 3600
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            app: verifyx-factory-runner
+        spec:
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1001
+            runAsGroup: 1001
+            fsGroup: 1001
+          containers:
+            - name: factory
+              image: verifyx-factory-worker:latest
+              imagePullPolicy: IfNotPresent
+              command:
+                - /bin/bash
+                - -euo
+                - pipefail
+                - -c
+                - |
+                  node /opt/factory/src/cli.mjs run \
+                    --repo "${FACTORY_REPO}" \
+                    --epic "${FACTORY_EPIC}" \
+                    --max "${FACTORY_MAX_SUBTASKS}"
+              envFrom:
+                - configMapRef:
+                    name: verifyx-factory-config
+                - secretRef:
+                    name: verifyx-factory-secrets
+              resources:
+                requests:
+                  cpu: "2"
+                  memory: "4Gi"
+                limits:
+                  cpu: "4"
+                  memory: "8Gi"
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
+              volumeMounts:
+                - name: repos
+                  mountPath: /data
+                - name: pnpm-store
+                  mountPath: /pnpm-store
+                - name: agent-auth
+                  mountPath: /agent-home
+                - name: state
+                  mountPath: /state
+          volumes:
+            - name: repos
+              persistentVolumeClaim:
+                claimName: verifyx-factory-repos
+            - name: pnpm-store
+              persistentVolumeClaim:
+                claimName: verifyx-factory-pnpm-store
+            - name: agent-auth
+              persistentVolumeClaim:
+                claimName: verifyx-factory-agent-auth
+            - name: state
+              persistentVolumeClaim:
+                claimName: verifyx-factory-state

@@ -1,0 +1,25 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: verifyx-factory-config
+  namespace: verifyx-factory
+data:
+  # Inside a Kubernetes Job Pod, each Pod IS the isolated sandbox (no Docker socket needed).
+  FACTORY_EXECUTION_MODE: "local"
+  FACTORY_REPO: "VerifyX"
+  FACTORY_EPIC: "541"
+  FACTORY_MAX_SUBTASKS: "1"
+  FACTORY_IMPLEMENTER_DRIVER: "claude"
+  FACTORY_IMPLEMENTER_FAILOVER: "cursor"
+  FACTORY_VERIFIER_DRIVER: "cursor"
+  FACTORY_VERIFIER_FAILOVER: "claude"
+  FACTORY_MERGE_POLICY: "auto-low-risk"
+  FACTORY_MAX_FIX_RETRIES: "3"
+  FACTORY_MAX_VERIFY_CYCLES: "2"
+  FACTORY_STEP_TIMEOUT_MIN: "35"
+  FACTORY_RATE_LIMIT_COOLDOWN_MIN: "20"
+  FACTORY_REPOS_DIR: "/data/repos"
+  FACTORY_WORKTREES_DIR: "/data/worktrees"
+  FACTORY_STATE_FILE: "/state/state.json"
+  PNPM_STORE_DIR: "/pnpm-store"
+  HOME: "/agent-home"

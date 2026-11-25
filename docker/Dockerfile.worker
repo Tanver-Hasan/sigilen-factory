@@ -1,0 +1,73 @@
+# Ephemeral VerifyX Factory Worker Image
+# Contains all toolchains needed by VerifyX (Node 26, pnpm 12, Vite+ vp),
+# verifyx-agentd (Go 1.26.11), GitHub CLI (gh), Claude Code CLI, and Cursor CLI.
+# Never bake secrets, tokens, or .dev.vars into this image.
+
+FROM ubuntu:24.04
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG NODE_MAJOR=26
+ARG GO_VERSION=1.26.11
+ARG INSTALL_CURSOR_CLI=true
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bash \
+    ca-certificates \
+    curl \
+    git \
+    gnupg \
+    jq \
+    openssh-client \
+    python3 \
+    ripgrep \
+    unzip \
+    xz-utils \
+  && rm -rf /var/lib/apt/lists/*
+
+# Official GitHub CLI (gh)
+RUN mkdir -p -m 755 /etc/apt/keyrings \
+  && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+     -o /etc/apt/keyrings/githubcli-archive-keyring.gpg \
+  && chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg \
+  && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+     > /etc/apt/sources.list.d/github-cli.list \
+  && apt-get update && apt-get install -y --no-install-recommends gh \
+  && rm -rf /var/lib/apt/lists/*
+
+# Node.js (matches VerifyX/.node-version) + pnpm + Vite+ (vp) + Claude Code CLI
+RUN curl -fsSL "https://deb.nodesource.com/setup_${NODE_MAJOR}.x" | bash - \
+  && apt-get install -y --no-install-recommends nodejs \
+  && rm -rf /var/lib/apt/lists/* \
+  && corepack enable \
+  && corepack prepare pnpm@latest --activate \
+  && npm install -g vite-plus @anthropic-ai/claude-code
+
+# Go toolchain (matches verifyx-agentd go.mod)
+RUN ARCH=$(dpkg --print-architecture) \
+  && curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${ARCH}.tar.gz" -o /tmp/go.tgz \
+  && tar -C /usr/local -xzf /tmp/go.tgz \
+  && rm -f /tmp/go.tgz
+
+ENV PATH="/usr/local/go/bin:/agent-home/.local/bin:${PATH}"
+
+# Non-root user with dedicated /agent-home (mounted as persistent auth volume)
+RUN useradd -m -u 1001 -d /agent-home -s /bin/bash factory \
+  && mkdir -p /agent-home /pnpm-store /workspace \
+  && chown -R factory:factory /agent-home /pnpm-store /workspace
+
+USER factory
+WORKDIR /workspace
+
+COPY --chown=factory:factory package.json /opt/factory/package.json
+COPY --chown=factory:factory config /opt/factory/config
+COPY --chown=factory:factory prompts /opt/factory/prompts
+COPY --chown=factory:factory src /opt/factory/src
+
+# Optional Cursor CLI installation (installed into /agent-home/.local/bin or /usr/local/bin)
+RUN if [ "${INSTALL_CURSOR_CLI}" = "true" ]; then \
+      curl -fsSL https://cursor.com/install | bash || echo "Cursor CLI install skipped; install manually inside worker-shell if needed"; \
+    fi
+
+ENV HOME=/agent-home
+ENV PNPM_STORE_DIR=/pnpm-store
+ENV CI=true

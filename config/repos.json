@@ -1,0 +1,175 @@
+{
+  "labels": {
+    "queued": "factory:queued",
+    "inProgress": "factory:in-progress",
+    "readyForReview": "factory:ready-for-review",
+    "blocked": "factory:blocked",
+    "needsApproval": "needs-owner-approval"
+  },
+  "defaults": {
+    "mergePolicy": {
+      "mode": "auto-low-risk",
+      "mergeMethod": "squash",
+      "deleteBranch": true,
+      "lowRiskLabels": ["documentation", "docs", "test", "tests", "chore"],
+      "lowRiskPriorities": ["priority:P3"],
+      "requireHumanLabels": [
+        "security",
+        "priority:P0",
+        "priority:P1",
+        "vault",
+        "signer",
+        "control-plane",
+        "rbac",
+        "platform-idp",
+        "pricing-billing",
+        "needs-owner-approval"
+      ],
+      "maxAutoMergeFiles": 12,
+      "maxAutoMergeLines": 400
+    },
+    "budgets": {
+      "maxFixRetries": 3,
+      "maxVerifyCycles": 2,
+      "stepTimeoutMin": 35,
+      "maxSubtasksPerRun": 5,
+      "rateLimitCooldownMin": 20
+    },
+    "reviewBots": ["devin-ai-integration", "devin", "cursor", "cursor-bot", "bugbot"]
+  },
+  "repos": {
+    "VerifyX": {
+      "owner": "Tanver-Hasan",
+      "name": "VerifyX",
+      "defaultBranch": "main",
+      "installCmd": "vp install --frozen-lockfile",
+      "gateACommands": [
+        {
+          "name": "migration-numbers",
+          "cmd": "node scripts/check-migration-numbers.mjs"
+        },
+        {
+          "name": "threat-model-check",
+          "cmd": "node scripts/threat-model.mjs check"
+        },
+        {
+          "name": "affected-typecheck",
+          "cmd": "PLAN_OUT=$(mktemp) && GITHUB_OUTPUT=$PLAN_OUT CI_SCOPE=affected BASE_SHA=origin/main HEAD_SHA=HEAD node scripts/ci-package-plan.mjs && eval \"$(sed 's/^/export /' $PLAN_OUT)\" && rm -f $PLAN_OUT && if [ \"${has_packages:-false}\" = \"true\" ] || [ \"${coverage:-}\" = \"all\" ]; then PACKAGE_PLAN=\"$packages\" PACKAGE_COVERAGE=\"$coverage\" PACKAGE_REASON=\"$reason\" node scripts/ci-package-checks.mjs --checks typecheck; fi"
+        },
+        {
+          "name": "lint",
+          "cmd": "vp lint packages/*/src"
+        },
+        {
+          "name": "format-check",
+          "cmd": "vp fmt --check packages/*/src"
+        },
+        {
+          "name": "affected-test",
+          "cmd": "PLAN_OUT=$(mktemp) && GITHUB_OUTPUT=$PLAN_OUT CI_SCOPE=affected BASE_SHA=origin/main HEAD_SHA=HEAD node scripts/ci-package-plan.mjs && eval \"$(sed 's/^/export /' $PLAN_OUT)\" && rm -f $PLAN_OUT && if [ \"${has_packages:-false}\" = \"true\" ]; then PACKAGE_PLAN=\"$packages\" PACKAGE_COVERAGE=\"$coverage\" PACKAGE_REASON=\"$reason\" node scripts/ci-package-checks.mjs --checks test; fi"
+        },
+        {
+          "name": "affected-audits",
+          "cmd": "PLAN_OUT=$(mktemp) && GITHUB_OUTPUT=$PLAN_OUT CI_SCOPE=affected BASE_SHA=origin/main HEAD_SHA=HEAD node scripts/ci-package-plan.mjs && eval \"$(sed 's/^/export /' $PLAN_OUT)\" && rm -f $PLAN_OUT && if [ \"${has_packages:-false}\" = \"true\" ] || [ \"${coverage:-}\" = \"all\" ]; then PACKAGE_PLAN=\"$packages\" PACKAGE_COVERAGE=\"$coverage\" PACKAGE_REASON=\"$reason\" node scripts/ci-package-checks.mjs --checks security,codex; fi"
+        }
+      ],
+      "forbiddenGatePaths": [
+        "scripts/ci-audit-baseline.json",
+        "tsconfig.base.json",
+        "vitest.config.ts",
+        ".github/workflows/",
+        "scripts/hooks/",
+        "scripts/ci-"
+      ],
+      "highRiskPathPrefixes": [
+        "migrations/",
+        "packages/vault/",
+        "packages/signer/",
+        "packages/control-plane/",
+        "packages/server/",
+        "packages/management/",
+        "packages/agent-core/",
+        "packages/agent-gateway/",
+        "infra/",
+        ".github/",
+        "wrangler",
+        "pnpm-lock.yaml",
+        "package.json",
+        "SECURITY.md",
+        "architecture/threat-model/"
+      ],
+      "serializePathPrefixes": ["migrations/"],
+      "requiredCiChecks": ["Verify / Checks"]
+    },
+    "verifyx-agentd": {
+      "owner": "Tanver-Hasan",
+      "name": "verifyx-agentd",
+      "defaultBranch": "main",
+      "installCmd": "go mod download",
+      "gateACommands": [
+        {
+          "name": "gofmt",
+          "cmd": "test -z \"$(gofmt -l .)\""
+        },
+        {
+          "name": "go-vet",
+          "cmd": "go vet ./..."
+        },
+        {
+          "name": "go-test",
+          "cmd": "go test -race ./..."
+        },
+        {
+          "name": "cross-build",
+          "cmd": "for t in linux/amd64 linux/arm64 windows/amd64; do CGO_ENABLED=0 GOOS=${t%/*} GOARCH=${t#*/} go build ./... || exit 1; done"
+        }
+      ],
+      "forbiddenGatePaths": [".github/workflows/", "go.mod", "go.sum"],
+      "highRiskPathPrefixes": [
+        "internal/bridge/",
+        "internal/localfile/",
+        "internal/enroll/",
+        "internal/console/",
+        "third_party/transport/",
+        "Dockerfile",
+        ".github/"
+      ],
+      "serializePathPrefixes": [],
+      "requiredCiChecks": []
+    },
+    "verifyx-playground": {
+      "owner": "Tanver-Hasan",
+      "name": "verifyx-playground",
+      "defaultBranch": "main",
+      "installCmd": "pnpm install --frozen-lockfile",
+      "gateACommands": [
+        { "name": "typecheck", "cmd": "pnpm typecheck" },
+        { "name": "test", "cmd": "pnpm test" },
+        { "name": "lint", "cmd": "pnpm lint" },
+        { "name": "fmt-check", "cmd": "pnpm fmt:check" },
+        { "name": "build", "cmd": "pnpm build" }
+      ],
+      "forbiddenGatePaths": ["tsconfig.json", "vite.config.ts", ".github/workflows/", "pnpm-lock.yaml"],
+      "highRiskPathPrefixes": ["src/security-headers.ts", "src/worker.ts", "public/_headers", "wrangler.toml"],
+      "serializePathPrefixes": [],
+      "requiredCiChecks": []
+    },
+    "verifyx-www": {
+      "owner": "Tanver-Hasan",
+      "name": "verifyx-www",
+      "defaultBranch": "main",
+      "installCmd": "pnpm install --frozen-lockfile",
+      "gateACommands": [
+        { "name": "typecheck", "cmd": "pnpm typecheck" },
+        { "name": "test", "cmd": "pnpm test" },
+        { "name": "lint", "cmd": "pnpm lint" },
+        { "name": "fmt-check", "cmd": "pnpm fmt:check" },
+        { "name": "build", "cmd": "pnpm build" }
+      ],
+      "forbiddenGatePaths": ["tsconfig.json", "vite.config.ts", ".github/workflows/", "pnpm-lock.yaml"],
+      "highRiskPathPrefixes": ["public/_headers", "wrangler.toml"],
+      "serializePathPrefixes": [],
+      "requiredCiChecks": []
+    }
+  }
+}
