@@ -48,63 +48,73 @@ Controlled by `FACTORY_MERGE_POLICY` (`.env` or `k8s/configmap.yaml`):
 
 ---
 
-## Quick Start — Option A: Docker Compose (WSL2 / Docker Desktop)
+## Quick Start — Option A: Docker Desktop on Windows (PowerShell)
 
-Run inside your **WSL2 Ubuntu** terminal on native Linux ext4 (e.g. `~/verifyx-factory`, **never** `/mnt/c/...`).
+No Docker install inside WSL (and no host Node/`gh` install) is needed. All repos, worktrees, `pnpm` store, SQLite WAL DB, and CLI logins live inside **Docker named volumes** (stored on Docker Desktop's fast internal Linux ext4 filesystem, never slow Windows NTFS).
 
-### 1. Configure environment & sync GitHub labels
-```bash
-cp .env.example .env
-# Edit .env: set GH_TOKEN + ANTHROPIC_API_KEY (for lightweight Haiku Director)
-# Optional: set GITHUB_WEBHOOK_SECRET and FACTORY_API_TOKEN
-
-# Preview an Epic's exact task queue (100% read-only)
-node src/cli.mjs plan --repo VerifyX --epic 541
-
-# Create the factory:* labels once on the repo
-node src/cli.mjs labels --repo VerifyX
+### 1. Clone & configure `.env` (PowerShell)
+```powershell
+git clone https://github.com/Tanver-Hasan/verifyx-factory.git C:\dev\verifyx-factory
+cd C:\dev\verifyx-factory
+Copy-Item .env.example .env
+# Edit .env: set GH_TOKEN, ANTHROPIC_API_KEY (for lightweight Haiku Director),
+# FACTORY_REPO=VerifyX, and FACTORY_EPIC=541
 ```
 
 ### 2. Build the worker image & authenticate Claude + Cursor once
-```bash
-docker compose -f docker/docker-compose.yml --profile setup build worker-shell
-docker compose -f docker/docker-compose.yml --profile setup run --rm worker-shell
+```powershell
+docker compose --env-file .env -f docker/docker-compose.yml --profile setup build worker-shell
+docker compose --env-file .env -f docker/docker-compose.yml --profile setup run --rm worker-shell
 
-# Inside the container (saved in the persistent `verifyx-factory-agent-auth` volume):
+# Inside the Linux container (saved to the persistent `verifyx-factory-agent-auth` volume):
 claude login
 agent login
 exit
 ```
 
-### 3. Start the Flue 2.3 Control Plane + Web UI
-```bash
-FACTORY_REPO=VerifyX FACTORY_EPIC=541 \
-  docker compose -f docker/docker-compose.yml up -d --build flue-factory
+### 3. Sync `factory:*` labels & preview the Epic queue (runs inside container)
+```powershell
+docker compose --env-file .env -f docker/docker-compose.yml build flue-factory
+
+# Preview Epic #541 (100% read-only):
+docker compose --env-file .env -f docker/docker-compose.yml run --rm flue-factory `
+  node /app/src/cli.mjs plan --repo VerifyX --epic 541
+
+# Create factory:* labels once on VerifyX:
+docker compose --env-file .env -f docker/docker-compose.yml run --rm flue-factory `
+  node /app/src/cli.mjs labels --repo VerifyX
+```
+
+### 4. Start the Flue 2.3 Control Plane + Web UI
+```powershell
+docker compose --env-file .env -f docker/docker-compose.yml up -d flue-factory
 
 # Open the local Control UI in your browser:
 #   http://127.0.0.1:3000
 #
 # Follow logs:
-docker compose -f docker/docker-compose.yml logs -f flue-factory
+docker compose --env-file .env -f docker/docker-compose.yml logs -f flue-factory
 ```
+
+> **Optional WSL tip:** If you ever want `docker` and `kubectl` inside WSL too, enable **Docker Desktop → Settings → Resources → WSL Integration** for your Ubuntu distro.
 
 ---
 
-## Quick Start — Option B: Kubernetes (Docker Desktop K8s / k3s)
+## Quick Start — Option B: Kubernetes (Docker Desktop K8s, PowerShell)
 
 Deploys the rootless **Flue 2.3 Deployment + Service** with persistent PVCs for SQLite WAL, warm repos, pnpm store, and CLI auth (no Docker socket required inside K8s).
 
-```bash
-# 1. Build the unified worker+Flue image locally
+```powershell
+# 1. Build the unified worker+Flue image locally (Docker Desktop K8s uses this image cache directly)
 docker build -f docker/Dockerfile.worker -t verifyx-factory-worker:latest .
 
 # 2. Deploy namespace, PVCs, ConfigMap, Deployment, and Service
 kubectl apply -k k8s/
 
 # 3. Create the scoped secrets
-kubectl -n verifyx-factory create secret generic verifyx-factory-secrets \
-  --from-literal=GH_TOKEN="ghp_your_scoped_token" \
-  --from-literal=ANTHROPIC_API_KEY="sk-ant-your-key" \
+kubectl -n verifyx-factory create secret generic verifyx-factory-secrets `
+  --from-literal=GH_TOKEN="ghp_your_scoped_token" `
+  --from-literal=ANTHROPIC_API_KEY="sk-ant-your-key" `
   --from-literal=GITHUB_WEBHOOK_SECRET="your-random-secret"
 
 # 4. One-time Claude + Cursor CLI login into the persistent auth PVC
