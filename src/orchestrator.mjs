@@ -968,17 +968,16 @@ export async function runFactoryPass({
     const settled = await Promise.allSettled(
       wave.map((issue, idx) => {
         const assigned = assignments[idx];
-        const issueConfig =
-          assigned && wave.length > 1
-            ? {
-                ...config,
-                runtime: {
-                  ...config.runtime,
-                  implementerDriver: assigned.primary,
-                  implementerFailover: assigned.failover,
-                },
-              }
-            : config;
+        const issueConfig = assigned
+          ? {
+              ...config,
+              runtime: {
+                ...config.runtime,
+                implementerDriver: assigned.primary,
+                implementerFailover: assigned.failover,
+              },
+            }
+          : config;
         return processSingleIssue({
           config: issueConfig,
           repoConfig,

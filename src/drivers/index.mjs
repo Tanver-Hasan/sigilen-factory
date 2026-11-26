@@ -103,7 +103,8 @@ export function selectDistributedDrivers({
     healthy.unshift("claude");
   }
 
-  // Track currently active workers per driver so sequential Resume (Auto) clicks also distribute
+  // Track currently active workers AND pipelines (including pipelines in Gate A) so sequential
+  // Resume / Run Next clicks distribute evenly across all healthy LLMs.
   const busyCounts = new Map();
   if (activeDriverCounts && typeof activeDriverCounts === "object") {
     for (const [drv, cnt] of Object.entries(activeDriverCounts)) {
@@ -111,8 +112,17 @@ export function selectDistributedDrivers({
     }
   } else {
     const snap = getLiveAgentsSnapshot();
+    const countedIssues = new Set();
     for (const w of snap.workers || []) {
       const drv = normalizeDriverName(w.driver);
+      if (drv) {
+        busyCounts.set(drv, (busyCounts.get(drv) || 0) + 1);
+        if (w.issueNumber) countedIssues.add(w.issueNumber);
+      }
+    }
+    for (const p of snap.pipelines || []) {
+      if (p.issueNumber && countedIssues.has(p.issueNumber)) continue;
+      const drv = normalizeDriverName(p.activeDriver);
       if (drv) busyCounts.set(drv, (busyCounts.get(drv) || 0) + 1);
     }
   }
