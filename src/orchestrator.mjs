@@ -948,6 +948,12 @@ export async function runFactoryPass({
   state,
   logger,
 }) {
+  const evalScorecards = config?.runtime?.stateFile
+    ? new LessonsAndEvalsStore(
+        path.join(path.dirname(config.runtime.stateFile), "lessons.json")
+      ).getEvalSummary().byModel
+    : null;
+
   // Direct owner-triggered resume/approval for a specific issue runs immediately without waiting on unrelated PR deploys
   if (Number.isInteger(targetIssueNumber) && targetIssueNumber > 0) {
     const issue = await fetchSingleIssue(repoConfig.owner, repoConfig.name, targetIssueNumber);
@@ -975,6 +981,7 @@ export async function runFactoryPass({
       state,
       count: 1,
       role: "implementer",
+      evalScorecards,
     });
     const assigned = assignments[0];
     const targetConfig =
@@ -1018,6 +1025,7 @@ export async function runFactoryPass({
         state,
         count: 1,
         role: "implementer",
+        evalScorecards,
       });
       const assigned = assignments[0];
       const fixConfig = assigned
@@ -1092,6 +1100,7 @@ export async function runFactoryPass({
       count: 1,
       role: "implementer",
       activeDriverCounts,
+      evalScorecards,
     });
     return assignments[0] || null;
   };
