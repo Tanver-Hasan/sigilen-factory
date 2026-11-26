@@ -1,13 +1,75 @@
 import fs from "node:fs";
 import path from "node:path";
 
-const MAX_LESSONS_PER_REPO = 25;
-const MAX_EVAL_HISTORY = 200;
+const MAX_LESSONS_PER_REPO = 40;
+const MAX_EVAL_HISTORY = 300;
+const STALE_SINGLE_OCCURRENCE_MS = 30 * 24 * 60 * 60 * 1000;
+
+const DOMAIN_PATTERNS = [
+  { domain: "cloudflare-workers", re: /\b(?:worker|isolate|waitUntil|wrangler|durable\s*object|subrequest|queue|kv|r2)\b/i },
+  { domain: "d1-migrations", re: /\b(?:d1|sqlite|migration|sql|schema|table|column)\b/i },
+  { domain: "security-auth", re: /\b(?:tenant|oidc|jwks|jwt|ssrf|csrf|rbac|auth|token|secret|vault|signer)\b/i },
+  { domain: "threat-model", re: /\b(?:threat[- ]model|threats\.json|register\.md)\b/i },
+  { domain: "ci-gates", re: /\b(?:typecheck|lint|format|vitest|affected-test|ci-ensure|gate)\b/i },
+  { domain: "ui-console", re: /\b(?:console|react|tsx|css|component|tailwind|dom)\b/i },
+];
+
+export function sanitizeLessonRule(raw) {
+  return String(raw || "")
+    .replace(/\u001b\[[0-9;]*[a-zA-Z]/g, "")
+    .replace(/\[(?:claude|antigravity|cursor|devin)\/[^\]]+\]\s*/gi, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 280);
+}
+
+export function extractLessonMetadata(text = "", explicitPackages = []) {
+  const pkgSet = new Set(
+    (explicitPackages || []).map((p) => String(p || "").trim()).filter(Boolean)
+  );
+  const str = String(text || "");
+  for (const m of str.matchAll(/\b(?:packages|apps)\/([a-z0-9._-]+)\b/gi)) {
+    pkgSet.add(m[1].toLowerCase());
+  }
+  const domains = [];
+  for (const { domain, re } of DOMAIN_PATTERNS) {
+    if (re.test(str)) domains.push(domain);
+  }
+  return {
+    packages: [...pkgSet],
+    domains,
+  };
+}
+
+function tokenizeRule(text) {
+  return new Set(
+    sanitizeLessonRule(text)
+      .toLowerCase()
+      .replace(/[^a-z0-9/_-]+/g, " ")
+      .split(/\s+/)
+      .filter((w) => w.length >= 3)
+  );
+}
+
+export function ruleSimilarity(a, b) {
+  const setA = tokenizeRule(a);
+  const setB = tokenizeRule(b);
+  if (setA.size === 0 || setB.size === 0) return 0;
+  let intersect = 0;
+  for (const tok of setA) {
+    if (setB.has(tok)) intersect += 1;
+  }
+  const union = setA.size + setB.size - intersect;
+  return union > 0 ? intersect / union : 0;
+}
 
 /**
- * Persistent Cross-Issue Lessons & Factory Evaluation Telemetry Store.
- * Stores distilled lessons from Gate A / Gate B / Devin defects per repository
- * and tracks factory eval metrics (first-pass rate, rework rate, Gate B catch rate, durations).
+ * Persistent Self-Learning Cross-Issue Lessons & Factory Evaluation Telemetry Store.
+ * - Captures clean, ANSI-free, package- & domain-tagged lessons from Gate A, Gate B,
+ *   Devin Review, GitHub Actions CI, and Post-Merge Deploys.
+ * - Deduplicates & clusters near-duplicate defects into reusable engineering rules.
+ * - Tracks full-lifecycle evals (shipped, blocked, approval, first-pass, per-model & per-tier).
+ * - Surfaces graduation candidates ready to be encoded permanently into AGENTS.md.
  */
 export class LessonsAndEvalsStore {
   constructor(filePath) {
@@ -37,18 +99,33 @@ export class LessonsAndEvalsStore {
     fs.renameSync(tmp, this.filePath);
   }
 
-  addLesson(repoFull, { source, rule, issueNumber = null }) {
-    const cleanRule = String(rule || "").replace(/\s+/g, " ").trim().slice(0, 260);
-    if (!cleanRule) return null;
+  addLesson(repoFull, { source, rule, issueNumber = null, packages = [] }) {
+    const cleanRule = sanitizeLessonRule(rule);
+    if (!cleanRule || cleanRule.length < 12) return null;
     if (!this.data.lessons[repoFull]) this.data.lessons[repoFull] = [];
     const list = this.data.lessons[repoFull];
+    const meta = extractLessonMetadata(cleanRule, packages);
+    const nowIso = new Date().toISOString();
 
     const key = cleanRule.toLowerCase();
-    const existing = list.find((l) => l.rule.toLowerCase() === key);
+    const existing = list.find(
+      (l) =>
+        sanitizeLessonRule(l.rule).toLowerCase() === key ||
+        ruleSimilarity(l.rule, cleanRule) >= 0.55
+    );
     if (existing) {
+      existing.rule = sanitizeLessonRule(existing.rule);
       existing.count = (existing.count || 1) + 1;
-      existing.lastSeenAt = new Date().toISOString();
-      if (issueNumber) existing.lastIssue = issueNumber;
+      existing.lastSeenAt = nowIso;
+      if (issueNumber) {
+        existing.lastIssue = issueNumber;
+        const seenIssues = new Set(Array.isArray(existing.issues) ? existing.issues : []);
+        if (existing.lastIssue) seenIssues.add(existing.lastIssue);
+        seenIssues.add(issueNumber);
+        existing.issues = [...seenIssues].slice(-12);
+      }
+      existing.packages = [...new Set([...(existing.packages || []), ...meta.packages])];
+      existing.domains = [...new Set([...(existing.domains || []), ...meta.domains])];
       this._save();
       return existing;
     }
@@ -59,8 +136,12 @@ export class LessonsAndEvalsStore {
       rule: cleanRule,
       count: 1,
       lastIssue: issueNumber,
-      createdAt: new Date().toISOString(),
-      lastSeenAt: new Date().toISOString(),
+      issues: issueNumber ? [issueNumber] : [],
+      packages: meta.packages,
+      domains: meta.domains,
+      graduated: false,
+      createdAt: nowIso,
+      lastSeenAt: nowIso,
     };
     list.push(entry);
     if (list.length > MAX_LESSONS_PER_REPO) {
@@ -71,19 +152,121 @@ export class LessonsAndEvalsStore {
     return entry;
   }
 
+  /**
+   * Deterministic self-cleaning consolidation pass:
+   * - Strips ANSI noise and reviewer tags from legacy lessons
+   * - Backfills package & domain tags
+   * - Merges near-duplicate rules (Jaccard >= 0.55)
+   * - Decays stale single-occurrence lessons older than 30 days
+   */
+  consolidateLessons(repoFull, { nowMs = Date.now() } = {}) {
+    const rawList = this.data.lessons[repoFull] || [];
+    const beforeCount = rawList.length;
+    const merged = [];
+
+    for (const item of rawList) {
+      const clean = sanitizeLessonRule(item.rule);
+      if (!clean || clean.length < 12) continue;
+      const lastMs = Date.parse(item.lastSeenAt || item.createdAt || "") || nowMs;
+      if ((item.count || 1) <= 1 && nowMs - lastMs > STALE_SINGLE_OCCURRENCE_MS) {
+        continue;
+      }
+      const meta = extractLessonMetadata(clean, item.packages || []);
+      const match = merged.find(
+        (m) =>
+          m.rule.toLowerCase() === clean.toLowerCase() ||
+          ruleSimilarity(m.rule, clean) >= 0.55
+      );
+      if (match) {
+        match.count = (match.count || 1) + (item.count || 1);
+        if ((item.lastSeenAt || "") > (match.lastSeenAt || "")) {
+          match.lastSeenAt = item.lastSeenAt;
+          match.lastIssue = item.lastIssue || match.lastIssue;
+        }
+        const issueSet = new Set([
+          ...(match.issues || []),
+          ...(item.issues || []),
+          ...(item.lastIssue ? [item.lastIssue] : []),
+        ]);
+        match.issues = [...issueSet].slice(-12);
+        match.packages = [...new Set([...(match.packages || []), ...meta.packages])];
+        match.domains = [...new Set([...(match.domains || []), ...meta.domains])];
+      } else {
+        const issueSet = new Set([
+          ...(Array.isArray(item.issues) ? item.issues : []),
+          ...(item.lastIssue ? [item.lastIssue] : []),
+        ]);
+        merged.push({
+          ...item,
+          rule: clean,
+          count: item.count || 1,
+          issues: [...issueSet].slice(-12),
+          packages: meta.packages,
+          domains: meta.domains,
+          graduated: Boolean(item.graduated),
+        });
+      }
+    }
+
+    merged.sort(
+      (a, b) =>
+        (b.count || 1) - (a.count || 1) ||
+        String(b.lastSeenAt || "").localeCompare(String(a.lastSeenAt || ""))
+    );
+    this.data.lessons[repoFull] = merged.slice(0, MAX_LESSONS_PER_REPO);
+    this._save();
+    return {
+      beforeCount,
+      afterCount: this.data.lessons[repoFull].length,
+      removed: Math.max(0, beforeCount - this.data.lessons[repoFull].length),
+      graduationCandidates: this.getGraduationCandidates(repoFull),
+    };
+  }
+
+  getGraduationCandidates(repoFull, { minCount = 3 } = {}) {
+    return (this.data.lessons[repoFull] || []).filter(
+      (l) => !l.graduated && ((l.count || 1) >= minCount || (l.issues?.length || 0) >= minCount)
+    );
+  }
+
   listLessons(repoFull = null) {
     if (repoFull) return this.data.lessons[repoFull] || [];
     return this.data.lessons;
   }
 
-  formatLessonsPromptBlock(repoFull) {
+  /**
+   * Package- & domain-scoped memory retrieval:
+   * Ranks lessons matching the target issue's packages/domains ahead of unrelated global rules.
+   */
+  formatLessonsPromptBlock(repoFull, { packages = [], domains = [], limit = 12 } = {}) {
     const list = this.listLessons(repoFull);
     if (!list.length) return "(No recorded repo lessons yet.)";
-    return list
-      .slice()
-      .sort((a, b) => (b.count || 1) - (a.count || 1))
-      .slice(0, 12)
-      .map((l) => `- [${l.source}${l.count > 1 ? ` x${l.count}` : ""}] ${l.rule}`)
+
+    const targetPkgs = new Set((packages || []).map((p) => String(p).toLowerCase()));
+    const targetDomains = new Set((domains || []).map((d) => String(d).toLowerCase()));
+
+    const scored = list.map((l) => {
+      const meta =
+        Array.isArray(l.packages) && Array.isArray(l.domains)
+          ? { packages: l.packages, domains: l.domains }
+          : extractLessonMetadata(l.rule);
+      let score = Math.min(10, l.count || 1);
+      for (const p of meta.packages) {
+        if (targetPkgs.has(String(p).toLowerCase())) score += 20;
+      }
+      for (const d of meta.domains) {
+        if (targetDomains.has(String(d).toLowerCase())) score += 8;
+      }
+      return { lesson: l, meta, score };
+    });
+
+    return scored
+      .sort((a, b) => b.score - a.score || (b.lesson.count || 1) - (a.lesson.count || 1))
+      .slice(0, limit)
+      .map(({ lesson: l, meta }) => {
+        const scopeTag = meta.packages.length > 0 ? `:${meta.packages.slice(0, 2).join(",")}` : "";
+        return `- [${l.source}${scopeTag}${l.count > 1 ? ` x${l.count}` : ""}] ${sanitizeLessonRule(l.rule)}`;
+      })
       .join("\n");
   }
 
@@ -93,6 +276,8 @@ export class LessonsAndEvalsStore {
     outcome,
     driver = null,
     model = null,
+    tier = "standard",
+    packages = [],
     gateARetries = 0,
     gateBCycles = 1,
     gateBDefectsCaught = 0,
@@ -105,6 +290,8 @@ export class LessonsAndEvalsStore {
       outcome,
       driver,
       model,
+      tier,
+      packages: Array.isArray(packages) ? packages.slice(0, 6) : [],
       gateARetries,
       gateBCycles,
       gateBDefectsCaught,
@@ -125,6 +312,8 @@ export class LessonsAndEvalsStore {
       return {
         totalRuns: 0,
         shipped: 0,
+        blocked: 0,
+        shipRatePct: 0,
         firstPassRatePct: 0,
         avgDurationSec: 0,
         totalGateBDefectsCaught: 0,
@@ -132,10 +321,12 @@ export class LessonsAndEvalsStore {
         recent: [],
       };
     }
-    const shipped = runs.filter((r) => ["pr_open", "already_completed", "deployed"].includes(r.outcome)).length;
+    const isShippedOutcome = (o) => ["pr_open", "already_completed", "merged", "deployed"].includes(o);
+    const shipped = runs.filter((r) => isShippedOutcome(r.outcome)).length;
+    const blocked = runs.filter((r) => r.outcome === "blocked").length;
     const firstPass = runs.filter(
       (r) =>
-        ["pr_open", "already_completed", "deployed"].includes(r.outcome) &&
+        isShippedOutcome(r.outcome) &&
         (r.gateARetries || 0) === 0 &&
         (r.gateBCycles || 1) <= 1
     ).length;
@@ -152,14 +343,16 @@ export class LessonsAndEvalsStore {
         model: r.model || "default",
         runs: 0,
         shipped: 0,
+        blocked: 0,
         firstPass: 0,
         defectsCaught: 0,
         totalDurationMs: 0,
       };
       cur.runs += 1;
-      const isShipped = ["pr_open", "already_completed", "deployed"].includes(r.outcome);
-      if (isShipped) cur.shipped += 1;
-      if (isShipped && (r.gateARetries || 0) === 0 && (r.gateBCycles || 1) <= 1) {
+      const ok = isShippedOutcome(r.outcome);
+      if (ok) cur.shipped += 1;
+      if (r.outcome === "blocked") cur.blocked += 1;
+      if (ok && (r.gateARetries || 0) === 0 && (r.gateBCycles || 1) <= 1) {
         cur.firstPass += 1;
       }
       cur.defectsCaught += Number(r.gateBDefectsCaught) || 0;
@@ -174,15 +367,19 @@ export class LessonsAndEvalsStore {
         model: m.model,
         runs: m.runs,
         shipped: m.shipped,
+        blocked: m.blocked,
+        shipRatePct: m.runs > 0 ? Math.round((m.shipped / m.runs) * 100) : 0,
         firstPassRatePct: m.runs > 0 ? Math.round((m.firstPass / m.runs) * 100) : 0,
         avgDurationSec: m.runs > 0 ? Math.round(m.totalDurationMs / m.runs / 1000) : 0,
         defectsCaught: m.defectsCaught,
       }))
-      .sort((a, b) => b.firstPassRatePct - a.firstPassRatePct || b.runs - a.runs);
+      .sort((a, b) => b.shipRatePct - a.shipRatePct || b.firstPassRatePct - a.firstPassRatePct || b.runs - a.runs);
 
     return {
       totalRuns: total,
       shipped,
+      blocked,
+      shipRatePct: Math.round((shipped / total) * 100),
       firstPassRatePct: Math.round((firstPass / total) * 100),
       avgDurationSec: Math.round(avgDurationMs / 1000),
       totalGateBDefectsCaught: totalDefects,
@@ -191,4 +388,3 @@ export class LessonsAndEvalsStore {
     };
   }
 }
-

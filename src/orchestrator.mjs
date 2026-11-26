@@ -52,7 +52,7 @@ import {
   fetchOpenIssuesByLabel,
   fetchSingleIssue,
 } from "./github.mjs";
-import { LessonsAndEvalsStore } from "./lessons.mjs";
+import { extractLessonMetadata, LessonsAndEvalsStore } from "./lessons.mjs";
 import { checkIssueReadiness, clarifyUnclearIssue } from "./planner.mjs";
 import { parseDependencies, planBacklog, selectModelTier } from "./scheduler.mjs";
 import { shepherdOpenPrs } from "./shepherd.mjs";
@@ -383,8 +383,16 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
         epicBody: epic?.body || "",
       }).catch(() => ({ markdown: "(Context pack unavailable.)", packages: [], files: [] }));
 
+      const issueMeta = extractLessonMetadata(
+        `${issue.title || ""}\n${issue.body || ""}`,
+        contextPack.packages || []
+      );
+
       const implPrompt = renderPrompt("implementer", {
-        REPO_LESSONS: lessonsStore.formatLessonsPromptBlock(repoFull),
+        REPO_LESSONS: lessonsStore.formatLessonsPromptBlock(repoFull, {
+          packages: issueMeta.packages,
+          domains: issueMeta.domains,
+        }),
         CONTEXT_PACK: contextPack.markdown,
         EPIC_CONTEXT: epicContext,
         ISSUE_NUMBER: issue.number,
@@ -775,12 +783,15 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
       linesChanged: diffSummary.linesChanged,
     });
 
+    const issuePackages = extractLessonMetadata(`${issue.title || ""}\n${issue.body || ""}`).packages;
     lessonsStore.recordEvalRun({
       repo: repoFull,
       issueNumber: issue.number,
       outcome: "pr_open",
       driver: state.getItem(repoFull, issue.number)?.lastDriver || config.runtime.implementerDriver,
       model: state.getItem(repoFull, issue.number)?.lastModel || null,
+      tier,
+      packages: issuePackages,
       gateARetries: gateARetriesUsed,
       gateBCycles: gateBCyclesUsed,
       gateBDefectsCaught,
@@ -802,6 +813,7 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
 
 async function markBlocked(config, repoConfig, issueNumber, state, detail) {
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+  const item = state.getItem(repoFull, issueNumber);
   await editIssueLabels(repoConfig.owner, repoConfig.name, issueNumber, {
     add: [config.labels.blocked],
     remove: [config.labels.inProgress],
@@ -813,6 +825,23 @@ async function markBlocked(config, repoConfig, issueNumber, state, detail) {
     `### Factory Blocked\n\n${detail}\n\n_Worktree cleaned up; continuing with remaining unblocked subtasks._`
   );
   state.upsertItem(repoFull, issueNumber, { stage: "blocked", reason: String(detail || "").slice(0, 4000) });
+  try {
+    const lessonsStore = new LessonsAndEvalsStore(
+      path.join(path.dirname(config.runtime.stateFile), "lessons.json")
+    );
+    const meta = extractLessonMetadata(`${item?.title || ""}\n${detail || ""}`);
+    lessonsStore.recordEvalRun({
+      repo: repoFull,
+      issueNumber,
+      outcome: "blocked",
+      driver: item?.lastDriver || config.runtime.implementerDriver,
+      model: item?.lastModel || null,
+      tier: selectModelTier(item?.labels || []),
+      packages: meta.packages,
+    });
+  } catch {
+    // Non-fatal eval telemetry recording
+  }
 }
 
 /**
@@ -923,8 +952,12 @@ export async function runFactoryPass({
   if (Number.isInteger(targetIssueNumber) && targetIssueNumber > 0) {
     const issue = await fetchSingleIssue(repoConfig.owner, repoConfig.name, targetIssueNumber);
     if (!issue || issue.state !== "OPEN") {
+      const targetRepoFull = `${repoConfig.owner}/${repoConfig.name}`;
+      if (issue?.state === "CLOSED" && state?.upsertItem) {
+        state.upsertItem(targetRepoFull, targetIssueNumber, { stage: "closed" });
+      }
       logger.warn("target_issue_not_open", {
-        repo: `${repoConfig.owner}/${repoConfig.name}`,
+        repo: targetRepoFull,
         issue: targetIssueNumber,
         state: issue?.state || "NOT_FOUND",
       });
@@ -1120,7 +1153,7 @@ export async function runFactoryPass({
           repo: repoFull,
           issueNumber: primary.issue.number,
           title: primary.issue.title,
-          tier: selectModelTier(primary.issue),
+          tier: selectModelTier(primary.issue.labels),
         });
         if (primary.resumedInterrupted) {
           logger.info("run_next_prioritized_interrupted", {
@@ -1185,7 +1218,7 @@ export async function runFactoryPass({
               repo: repoFull,
               issueNumber: candClaim.issue.number,
               title: candClaim.issue.title,
-              tier: selectModelTier(candClaim.issue),
+              tier: selectModelTier(candClaim.issue.labels),
             });
             if (activeIssues.length === 0 && autoAdvanceEpic && !triedEpics.has(cand.number)) {
               const fromEpic = activeEpicNumber;

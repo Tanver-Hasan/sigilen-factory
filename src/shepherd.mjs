@@ -1,8 +1,12 @@
+import path from "node:path";
 import { sendFactoryAlert } from "./alerts.mjs";
 import { renderPrompt } from "./config.mjs";
+import { assessDevinReview, normalizeDevinReviewComments } from "./devin-review.mjs";
 import { invokeAgent } from "./drivers/index.mjs";
+import { syncPipelinesWithTrackedItems } from "./drivers/stream-tracker.mjs";
 import { runCmd } from "./exec.mjs";
 import { extractFinalJson, runGateA } from "./gates.mjs";
+import { LessonsAndEvalsStore } from "./lessons.mjs";
 import {
   commentOnIssue,
   createIssue,
@@ -13,6 +17,7 @@ import {
   fetchRunFailedLogsById,
   listOpenFactoryPrs,
   mergePullRequest,
+  postPullRequestReview,
   replyToReviewThread,
   rerunFailedWorkflow,
   resolveReviewThread,
@@ -140,14 +145,85 @@ export function evaluateDeployStatus({ mergedAt, deployRuns = [], nowMs = Date.n
   return { status: "verified", runs: relevant, failedRuns: [] };
 }
 
+async function runDevinPullRequestReview({ config, repoConfig, state, logger, pr, issueNumber, saved }) {
+  if (state?.data?.driverHealth?.devin?.status !== "healthy") {
+    logger?.info("devin_review_skipped", { pr: pr.number, reason: "devin_not_healthy" });
+    return { ok: false, rateLimited: false, comments: [] };
+  }
+
+  let wt = null;
+  try {
+    wt = await createIssueWorktree({
+      reposDir: config.runtime.reposDir,
+      worktreesDir: config.runtime.worktreesDir,
+      repoConfig,
+      issueNumber,
+      title: saved?.title || `pr-${pr.number}`,
+    });
+    await runCmd("git", ["fetch", "origin", pr.headRefName], {
+      cwd: wt.worktreePath,
+      timeoutMs: 60_000,
+    });
+    await runCmd("git", ["checkout", "-B", pr.headRefName, `origin/${pr.headRefName}`], {
+      cwd: wt.worktreePath,
+      timeoutMs: 30_000,
+    });
+    const diff = await getDiffSummary(wt.worktreePath, repoConfig.defaultBranch || "main");
+    const prompt = renderPrompt("devin-review", {
+      ISSUE_NUMBER: issueNumber,
+      ISSUE_TITLE: saved?.title || "",
+      PR_NUMBER: pr.number,
+      DIFF: diff.diff || "(empty diff)",
+    });
+    const res = await invokeAgent({
+      config: {
+        ...config,
+        runtime: {
+          ...config.runtime,
+          verifierDriver: "devin",
+          verifierFailover: "",
+        },
+      },
+      state,
+      logger,
+      role: "verifier",
+      tier: "standard",
+      prompt,
+      worktreePath: wt.worktreePath,
+      baseRepoPath: wt.basePath,
+      readOnly: true,
+    });
+    if (res.rateLimited) return { ok: false, rateLimited: true, comments: [] };
+    if (!res.ok) return { ok: false, rateLimited: false, comments: [] };
+    const parsed = extractFinalJson(res.stdout);
+    if (!parsed || !Array.isArray(parsed.comments)) {
+      logger?.warn("devin_review_unparsed", { pr: pr.number });
+      return { ok: false, rateLimited: false, comments: [] };
+    }
+    return { ok: true, rateLimited: false, comments: normalizeDevinReviewComments(parsed.comments) };
+  } catch (err) {
+    logger?.warn("devin_review_failed", {
+      pr: pr.number,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return { ok: false, rateLimited: false, comments: [] };
+  } finally {
+    if (wt) await removeIssueWorktree(wt.basePath, wt.worktreePath);
+  }
+}
+
 /**
  * Inspect all open factory PRs for a repo:
  *  - If CI failed -> fix in worktree, re-run Gate A, push.
  *  - If Devin Review / Cursor / human left unresolved threads -> address & resolve.
- *  - If green + 0 unresolved threads -> auto-merge (low risk) OR park at factory:ready-for-review.
+ *  - Require a Devin review of this commit with no comments before merge.
+ *  - If green + 0 unresolved threads + Devin clear -> auto-merge (low risk) OR park at factory:ready-for-review.
  */
 export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+  const lessonsStore = config?.runtime?.stateFile
+    ? new LessonsAndEvalsStore(path.join(path.dirname(config.runtime.stateFile), "lessons.json"))
+    : null;
   const openPrs = await listOpenFactoryPrs(repoConfig.owner, repoConfig.name);
   const outcomes = [];
 
@@ -265,6 +341,16 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
 
       try {
         if (unresolvedThreads.length > 0) {
+          for (const t of unresolvedThreads.slice(0, 3)) {
+            const firstBody = String(t.comments?.nodes?.[0]?.body || "").split("\n").find((l) => l.trim().length > 15) || "";
+            if (firstBody) {
+              lessonsStore?.addLesson(repoFull, {
+                source: "pr_review",
+                rule: t.path ? `${t.path}: ${firstBody}` : firstBody,
+                issueNumber,
+              });
+            }
+          }
           const prompt = renderPrompt("review-shepherd", {
             PR_NUMBER: pr.number,
             ISSUE_NUMBER: issueNumber,
@@ -338,6 +424,13 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
           }
         } else if (ci.state === "FAILURE") {
           const ciLogs = await fetchFailedRunLogs(repoConfig.owner, repoConfig.name, pr.headRefOid);
+          if (ci.failedChecks.length > 0) {
+            lessonsStore?.addLesson(repoFull, {
+              source: "ci_failure",
+              rule: `CI failed on PR #${pr.number} after Gate A (${ci.failedChecks.join(", ")})`,
+              issueNumber,
+            });
+          }
           const failureDetails = [
             `Failed checks:\n${ci.failedChecks.join("\n")}`,
             ciLogs ? `\n${ciLogs}` : "",
@@ -391,7 +484,79 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
       continue;
     }
 
-    // 2. CI is green & 0 unresolved review threads -> evaluate merge policy
+    // 2. CI is green and review threads are clear. Devin must have reviewed this
+    // commit and left no comments before merge or deploy.
+    const devinAssessment = assessDevinReview({ pr, saved });
+    if (devinAssessment.status !== "clear") {
+      if (!issueNumber) {
+        outcomes.push({ pr: pr.number, issue: issueNumber, action: "devin_review_pending" });
+        continue;
+      }
+      const review = await runDevinPullRequestReview({
+        config,
+        repoConfig,
+        state,
+        logger,
+        pr,
+        issueNumber,
+        saved,
+      });
+      if (review.rateLimited) {
+        outcomes.push({ pr: pr.number, issue: issueNumber, action: "rate_limited" });
+        continue;
+      }
+      if (!review.ok) {
+        state.upsertItem(repoFull, issueNumber, {
+          devinReview: { headOid: pr.headRefOid, cleared: false, commentCount: 0, pending: true, comments: [] },
+        });
+        outcomes.push({ pr: pr.number, issue: issueNumber, action: "devin_review_pending" });
+        continue;
+      }
+      if (review.comments.length > 0) {
+        try {
+          await postPullRequestReview(repoConfig.owner, repoConfig.name, pr.number, {
+            commitId: pr.headRefOid,
+            body: "Devin review found comments that must be resolved before merge.",
+            comments: review.comments,
+            event: "COMMENT",
+          });
+        } catch (err) {
+          logger?.warn("devin_review_post_failed", {
+            repo: repoFull,
+            pr: pr.number,
+            error: err instanceof Error ? err.message : String(err),
+          });
+          await commentOnIssue(
+            repoConfig.owner,
+            repoConfig.name,
+            issueNumber,
+            `Devin review on PR #${pr.number} left comments:\n\n${review.comments
+              .map((comment) => `- \`${comment.path}:${comment.line ?? "?"}\` ${comment.body}`)
+              .join("\n")}`
+          ).catch(() => {});
+        }
+        state.upsertItem(repoFull, issueNumber, {
+          devinReview: {
+            headOid: pr.headRefOid,
+            cleared: false,
+            commentCount: review.comments.length,
+            pending: false,
+            comments: review.comments,
+          },
+        });
+        outcomes.push({
+          pr: pr.number,
+          issue: issueNumber,
+          action: "devin_review_comments",
+          comments: review.comments.length,
+        });
+        continue;
+      }
+      const cleared = { headOid: pr.headRefOid, cleared: true, commentCount: 0, pending: false, comments: [] };
+      state.upsertItem(repoFull, issueNumber, { devinReview: cleared });
+      if (saved) saved.devinReview = cleared;
+    }
+
     const verifierPassed =
       Boolean(saved?.verifierPassed) ||
       (Boolean(saved?.gateAResults?.passed) && pr.headRefName?.startsWith("factory/issue-"));
@@ -404,6 +569,7 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
       ciGreen: true,
       verifierPassed,
       unresolvedThreads: 0,
+      devinReviewClear: true,
     });
 
     if (decision.action === "wait") {
@@ -632,6 +798,11 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
             deployFixIssueUrl: fixIssueUrl,
             reason: `Deploy workflow failed (${classification.category}): ${deploy.failedRuns.map((r) => r.name).join(", ")}`,
           });
+          lessonsStore?.addLesson(repoFull, {
+            source: "deploy_failure",
+            rule: `Post-merge deploy failed (${classification.category}): ${deploy.failedRuns.map((r) => r.name).join(", ")}`,
+            issueNumber: item.issueNumber,
+          });
           outcomes.push({
             pr: item.prNumber,
             issue: item.issueNumber,
@@ -662,6 +833,13 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
           `### Post-Merge Deployment Verified (PR #${item.prNumber})\n\n${links || "No deploy workflow triggered for this change."}${canarySummary}\n\n_Deployment healthy; factory continuing to the next backlog item._`
         ).catch(() => {});
         state.upsertItem(repoFull, item.issueNumber, { stage: "deployed" });
+        lessonsStore?.recordEvalRun({
+          repo: repoFull,
+          issueNumber: item.issueNumber,
+          outcome: "deployed",
+          driver: item.lastDriver || config?.runtime?.implementerDriver || null,
+          model: item.lastModel || null,
+        });
         logger.info("shepherd_deploy_verified", {
           repo: repoFull,
           issue: item.issueNumber,
@@ -672,5 +850,6 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
     }
   }
 
+  syncPipelinesWithTrackedItems(state.listItems?.() || []);
   return outcomes;
 }

@@ -45,7 +45,13 @@ import { closeIssue, commentOnIssue, editIssueLabels, fetchOpenEpics } from "./g
 import { LessonsAndEvalsStore } from "./lessons.mjs";
 import { clearRecentLogs, createLogger, getRecentLogs } from "./logger.mjs";
 import { loadControlBands, runMaintainCheck } from "./maintain.mjs";
-import { loadBacklogPlan, runFactoryPass, selectBootResumeItems } from "./orchestrator.mjs";
+import {
+  loadBacklogPlan,
+  releaseGlobalIssueClaim,
+  reserveGlobalIssueClaim,
+  runFactoryPass,
+  selectBootResumeItems,
+} from "./orchestrator.mjs";
 import { buildPlannerRuntimeConfig, confirmUnansweredInstructions, publishPlanToGitHub, runPlannerChatTurn, runResearchAndPlan } from "./planner.mjs";
 import { selectModelTier } from "./scheduler.mjs";
 import { runManualSecurityReview, SecurityAuditLog } from "./security-gate.mjs";
@@ -199,6 +205,65 @@ function isIssueAlreadyRunning(repoFull: string, issueNumber: number): boolean {
   }
   const liveSnap = getLiveAgentsSnapshot();
   return liveSnap.pipelines.some((p) => p.repo === repoFull && p.issueNumber === issueNumber);
+}
+
+function buildLiveAgentsWithStartingRuns(state: StateStore) {
+  syncPipelinesWithTrackedItems(state.listItems());
+  const snap = getLiveAgentsSnapshot();
+  const pipelines = [...snap.pipelines];
+  const seenKeys = new Set(pipelines.map((p) => p.key));
+  const activePassRuns = activeRuns.filter((r) => r.kind === "pass");
+
+  // 1. Ensure targeted single-issue runs appear immediately before worktree/GitHub init finishes
+  for (const run of activePassRuns) {
+    if (!Number.isInteger(run.issueNumber) || !run.issueNumber) continue;
+    const key = `${run.repo}#${run.issueNumber}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    const tracked = state.getItem(run.repo, run.issueNumber);
+    pipelines.push({
+      key,
+      repo: run.repo,
+      issueNumber: run.issueNumber,
+      title: tracked?.title || `Starting issue #${run.issueNumber}…`,
+      tier: "high",
+      phase: "implementing",
+      currentStep: "Initializing agent & syncing repo…",
+      activeDriver: run.driver && run.driver !== "auto" ? run.driver : undefined,
+      startedAt: run.startedAt,
+      updatedAt: new Date().toISOString(),
+      checks: [],
+    });
+  }
+
+  // 2. Ensure untargeted "Run Next" passes show a live slot card while scanning the backlog
+  const activeCodingPipelines = pipelines.filter((p) => p.phase !== "awaiting_deploy").length;
+  let missingStartingSlots = Math.max(0, activePassRuns.length - activeCodingPipelines);
+  if (missingStartingSlots > 0) {
+    for (const run of activePassRuns) {
+      if (missingStartingSlots <= 0) break;
+      if (Number.isInteger(run.issueNumber) && run.issueNumber) continue;
+      missingStartingSlots -= 1;
+      pipelines.push({
+        key: `starting-${run.id}`,
+        repo: run.repo,
+        issueNumber: 0,
+        title: run.epic ? `Claiming next issue in Epic #${run.epic}…` : "Claiming next queued issue…",
+        tier: "high",
+        phase: "implementing",
+        currentStep: "Scanning backlog & selecting next issue…",
+        activeDriver: run.driver && run.driver !== "auto" ? run.driver : undefined,
+        startedAt: run.startedAt,
+        updatedAt: new Date().toISOString(),
+        checks: [],
+      });
+    }
+  }
+
+  return {
+    ...snap,
+    pipelines,
+  };
 }
 let sharedStateStore: StateStore | null = null;
 function getSharedStateStore() {
@@ -461,7 +526,7 @@ app.get("/api/status", async (c) => {
     models: config.runtime.models,
     skills: discoverLoadedSkills(),
     mcp: getConfiguredMcpServers(),
-    liveAgents: (syncPipelinesWithTrackedItems(state.listItems()), getLiveAgentsSnapshot()),
+    liveAgents: buildLiveAgentsWithStartingRuns(state),
     driverHealth: (state.data as Record<string, unknown>).driverHealth || {},
     cooldowns: state.data.driverCooldowns,
     items: state.listItems(),
@@ -719,7 +784,7 @@ async function submitOwnerApproval({
 
   const maxSlots = config.runtime.concurrency || 2;
   let runStarted = false;
-  if (triggerRun && activeRuns.length < maxSlots && !isIssueAlreadyRunning(repoFull, issueNumber)) {
+  if (triggerRun && activeRuns.length < maxSlots && !isIssueAlreadyRunning(repoFull, issueNumber) && reserveGlobalIssueClaim(repoFull, issueNumber)) {
     const focus = getFocusTarget();
     const runEntry: ActiveRun = {
       id: `appr-${Date.now().toString(36)}`,
@@ -757,6 +822,7 @@ async function submitOwnerApproval({
       } catch (err) {
         logger.error("approval_pass_failed", { error: err instanceof Error ? err.message : String(err) });
       } finally {
+        releaseGlobalIssueClaim(repoFull, issueNumber);
         const idx = activeRuns.findIndex((r) => r.id === runEntry.id);
         if (idx >= 0) activeRuns.splice(idx, 1);
       }
@@ -848,7 +914,7 @@ app.post("/api/issues/:number/resume", async (c) => {
     const repoKey = body.repo || focus.repo || "VerifyX";
     const repoConfig = getRepoConfig(config, repoKey);
     const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
-    if (isIssueAlreadyRunning(repoFull, issueNumber)) {
+    if (isIssueAlreadyRunning(repoFull, issueNumber) || !reserveGlobalIssueClaim(repoFull, issueNumber)) {
       return c.json({ error: `Issue #${issueNumber} is already running in an active pipeline` }, 409);
     }
     const epicNum =
@@ -891,6 +957,7 @@ app.post("/api/issues/:number/resume", async (c) => {
         remove: [config.labels.inProgress, config.labels.blocked],
       });
     } catch (labelErr) {
+      releaseGlobalIssueClaim(repoFull, issueNumber);
       const idx = activeRuns.findIndex((r) => r.id === runEntry.id);
       if (idx >= 0) activeRuns.splice(idx, 1);
       throw labelErr;
@@ -915,6 +982,7 @@ app.post("/api/issues/:number/resume", async (c) => {
       } catch (err) {
         logger.error("resume_pass_failed", { issue: issueNumber, error: err instanceof Error ? err.message : String(err) });
       } finally {
+        releaseGlobalIssueClaim(repoFull, issueNumber);
         const idx = activeRuns.findIndex((r) => r.id === runEntry.id);
         if (idx >= 0) activeRuns.splice(idx, 1);
       }
@@ -1407,7 +1475,28 @@ app.get("/api/evals", (c) => {
     repo: repoFull,
     evals: store.getEvalSummary(),
     lessons: store.listLessons(repoFull),
+    graduationCandidates: store.getGraduationCandidates(repoFull),
     bands: loadControlBands(),
+  });
+});
+
+app.post("/api/evals/consolidate", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { repo?: string };
+  const config = loadConfig();
+  const repoKey = body.repo || getFocusTarget().repo || "VerifyX";
+  const repoConfig = getRepoConfig(config, repoKey);
+  const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+  const store = new LessonsAndEvalsStore(
+    path.join(path.dirname(config.runtime.stateFile), "lessons.json")
+  );
+  const report = store.consolidateLessons(repoFull);
+  logger.info("lessons_consolidated", { repo: repoFull, ...report });
+  return c.json({
+    ok: true,
+    repo: repoFull,
+    ...report,
+    evals: store.getEvalSummary(),
+    lessons: store.listLessons(repoFull),
   });
 });
 
@@ -1934,6 +2023,31 @@ if (process.env.FACTORY_MAINTAIN_CRON_ENABLED !== "false") {
   logger.info("maintain_cron_armed", { schedule: maintainSchedule });
 }
 
+// Daily self-learning lessons consolidation cron (cleans noise, merges near-duplicates, decays stale rules)
+if (process.env.FACTORY_LESSONS_CONSOLIDATE_CRON !== "false") {
+  new Cron(
+    process.env.FACTORY_LESSONS_CONSOLIDATE_SCHEDULE || "0 3 * * *",
+    { protect: true },
+    () => {
+      try {
+        const config = loadConfig();
+        const focus = getFocusTarget();
+        const repoConfig = getRepoConfig(config, focus.repo);
+        const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+        const store = new LessonsAndEvalsStore(
+          path.join(path.dirname(config.runtime.stateFile), "lessons.json")
+        );
+        const report = store.consolidateLessons(repoFull);
+        logger.info("lessons_daily_consolidation_complete", { repo: repoFull, ...report });
+      } catch (err) {
+        logger.warn("lessons_daily_consolidation_failed", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  );
+}
+
 // Automatically discover which subscriptions have valid quota shortly after boot,
 // and optionally auto-resume any pipelines interrupted mid-flight by a container restart.
 armQuotaReopens();
@@ -1990,7 +2104,7 @@ if (process.env.FACTORY_AUTO_PROBE !== "false") {
               const repoKey = String(item.repo || "").split("/").pop() || focus.repo;
               const itemRepoConfig = getRepoConfig(config, repoKey);
               const itemRepoFull = `${itemRepoConfig.owner}/${itemRepoConfig.name}`;
-              if (isIssueAlreadyRunning(itemRepoFull, item.issueNumber)) return;
+              if (isIssueAlreadyRunning(itemRepoFull, item.issueNumber) || !reserveGlobalIssueClaim(itemRepoFull, item.issueNumber)) return;
               const runEntry: ActiveRun = {
                 id: `boot-resume-${item.issueNumber}-${Date.now().toString(36)}`,
                 kind: "pass",
@@ -2031,6 +2145,7 @@ if (process.env.FACTORY_AUTO_PROBE !== "false") {
                     error: err instanceof Error ? err.message : String(err),
                   });
                 } finally {
+                  releaseGlobalIssueClaim(itemRepoFull, item.issueNumber);
                   const i = activeRuns.findIndex((r) => r.id === runEntry.id);
                   if (i >= 0) activeRuns.splice(i, 1);
                 }

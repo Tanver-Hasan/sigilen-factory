@@ -2,15 +2,20 @@ import { buildAntigravityInvocation } from "./antigravity.mjs";
 import { buildClaudeInvocation } from "./claude.mjs";
 import { buildCursorInvocation } from "./cursor.mjs";
 import { buildDevinInvocation } from "./devin.mjs";
+import { assessDevinQuota, devinQuotaDetail, readDevinQuota } from "./devin-quota.mjs";
+import { quotaCooldownUntil } from "./quota-reset.mjs";
 import { runInSandbox } from "./sandbox.mjs";
 import { createWorkerStreamTracker, getLiveAgentsSnapshot } from "./stream-tracker.mjs";
 
 const RATE_LIMIT_PATTERNS = [
   /rate[\s_-]?limit/i,
-  /usage limit reached/i,
+  /usage limit/i,
+  /individual quota/i,
   /5[- ]hour limit/i,
   /weekly limit/i,
   /quota exceeded/i,
+  /quota[_\s-]?exhausted/i,
+  /usage quota has been exhausted/i,
   /resource_exhausted/i,
   /too many requests/i,
   /\b429\b/,
@@ -80,6 +85,7 @@ export function selectDistributedDrivers({
   count = 1,
   role = "implementer",
   activeDriverCounts = null,
+  evalScorecards = null,
 }) {
   state?.pruneExpiredCooldowns?.();
   const isVerifier = role === "verifier";
@@ -98,8 +104,8 @@ export function selectDistributedDrivers({
     if (state?.isDriverCoolingDown?.(name)) return false;
     const healthStatus = state?.data?.driverHealth?.[name]?.status;
     if (healthStatus && unhealthyStatuses.has(healthStatus)) return false;
-    // Skip devin automatically until configured
-    if (name === "devin" && !healthStatus && !process.env.DEVIN_API_KEY) return false;
+    // Devin joins the pool only after a CLI login probe marks it healthy.
+    if (name === "devin" && healthStatus !== "healthy") return false;
     return true;
   });
 
@@ -134,17 +140,37 @@ export function selectDistributedDrivers({
     }
   }
 
+  // Optional eval-driven tie-breaker: map driver -> empirical score (shipRate*0.6 + firstPass*0.4)
+  // only when a driver has >= 2 recorded runs so cold-start drivers aren't penalized.
+  const driverEvalScore = new Map();
+  if (Array.isArray(evalScorecards)) {
+    for (const card of evalScorecards) {
+      const drv = normalizeDriverName(card?.driver);
+      if (!drv || (card?.runs || 0) < 2) continue;
+      const ship = Number(card.shipRatePct ?? card.firstPassRatePct ?? 0);
+      const fp = Number(card.firstPassRatePct ?? 0);
+      const score = ship * 0.6 + fp * 0.4;
+      if (!driverEvalScore.has(drv) || score > driverEvalScore.get(drv)) {
+        driverEvalScore.set(drv, score);
+      }
+    }
+  }
+
   const pool = healthy.length > 0 ? healthy : ordered;
   const assignments = [];
   for (let i = 0; i < Math.max(1, count); i++) {
-    // Pick the healthy provider with the fewest currently active workers (breaking ties by pool priority: claude first)
+    // Pick the healthy provider with the fewest currently active workers;
+    // break load ties by empirical eval score (if available), then pool priority.
     let chosen = pool[0];
     let minLoad = busyCounts.get(chosen) || 0;
+    let bestScore = driverEvalScore.get(chosen) ?? -1;
     for (const candidate of pool) {
       const load = busyCounts.get(candidate) || 0;
-      if (load < minLoad) {
+      const score = driverEvalScore.get(candidate) ?? -1;
+      if (load < minLoad || (load === minLoad && score > bestScore)) {
         chosen = candidate;
         minLoad = load;
+        bestScore = score;
       }
     }
     busyCounts.set(chosen, minLoad + 1);
@@ -153,7 +179,7 @@ export function selectDistributedDrivers({
         if (d === chosen) return false;
         const hs = state?.data?.driverHealth?.[d]?.status;
         if (hs === "unconfigured") return false;
-        if (d === "devin" && !process.env.DEVIN_API_KEY && !process.env.DEVIN_CLI_BIN) return false;
+        if (d === "devin" && hs !== "healthy") return false;
         return true;
       })
       .join(",");
@@ -201,10 +227,7 @@ export async function invokeAgent({
   let lastResult = null;
 
   for (const driverName of candidates) {
-    if (
-      state?.data?.driverHealth?.[driverName]?.status === "unconfigured" ||
-      (driverName === "devin" && !process.env.DEVIN_API_KEY && !process.env.DEVIN_CLI_BIN)
-    ) {
+    if (state?.data?.driverHealth?.[driverName]?.status === "unconfigured") {
       logger?.info("driver_unconfigured_skip", { driver: driverName, role });
       continue;
     }
@@ -338,11 +361,12 @@ export async function invokeAgent({
       const reason = isLimit ? "subscription_rate_limit" : "auth_or_credit_error";
       const combinedErr = `${result.stderr || ""}\n${result.stdout || ""}`;
       const isWeeklyCap = /weekly\s+limit/i.test(combinedErr);
-      const cooldownMin = isWeeklyCap
+      const fallbackMin = isWeeklyCap
         ? Math.max(config.budgets.rateLimitCooldownMin, 360)
         : config.budgets.rateLimitCooldownMin;
-      const cooldownMs = cooldownMin * 60 * 1000;
-      const until = new Date(Date.now() + cooldownMs).toISOString();
+      const until = isLimit
+        ? quotaCooldownUntil(combinedErr, Date.now(), fallbackMin * 60 * 1000)
+        : new Date(Date.now() + config.budgets.rateLimitCooldownMin * 60 * 1000).toISOString();
       state?.setDriverCooldown(driverName, until, reason);
       if (state?.data) {
         if (!state.data.driverHealth) state.data.driverHealth = {};
@@ -400,15 +424,52 @@ export async function probeDrivers({
 
   await Promise.all(
     drivers.map(async (driverName) => {
-      if (driverName === "devin" && !process.env.DEVIN_API_KEY && !process.env.DEVIN_CLI_BIN) {
-        results[driverName] = {
-          status: "unconfigured",
-          model: config.runtime.models[driverName]?.fast ?? "default",
-          durationMs: 0,
-          checkedAt,
-          detail: "Set DEVIN_API_KEY in .env (or install Devin CLI) to enable Devin",
-        };
-        return;
+      if (driverName === "devin") {
+        const auth = await sandboxRunner({
+          runtime: config.runtime,
+          worktreePath,
+          baseRepoPath,
+          command: process.env.DEVIN_CLI_BIN || "devin",
+          args: ["auth", "status", "--process-model", "in-process"],
+          stdin: null,
+          readOnly: true,
+          timeoutMs: 20_000,
+        });
+        const authText = `${auth.stdout || ""}\n${auth.stderr || ""}`;
+        if (isDriverMissingError(auth) || /not logged in/i.test(authText)) {
+          results[driverName] = {
+            status: "unconfigured",
+            model: config.runtime.models[driverName]?.fast ?? "default",
+            durationMs: auth.durationMs ?? 0,
+            checkedAt,
+            detail: isDriverMissingError(auth)
+              ? "Devin CLI is not installed in the worker image"
+              : "Not logged in. Use Login with Devin CLI in Subscriptions.",
+          };
+          return;
+        }
+        const quota = await readDevinQuota({
+          sandboxRunner,
+          runtime: config.runtime,
+          worktreePath,
+          baseRepoPath,
+        }).catch(() => null);
+        const assessment = assessDevinQuota(quota);
+        if (assessment.limited) {
+          const resetMs = assessment.resetUnix ? assessment.resetUnix * 1000 : 0;
+          const fallbackMs = config.budgets.rateLimitCooldownMin * 60 * 1000;
+          const until = new Date(resetMs > Date.now() ? resetMs : Date.now() + fallbackMs).toISOString();
+          state?.setDriverCooldown(driverName, until, "subscription_rate_limit");
+          results[driverName] = {
+            status: "rate_limited",
+            model: config.runtime.models[driverName]?.fast ?? "default",
+            durationMs: auth.durationMs ?? 0,
+            checkedAt,
+            cooldownUntil: until,
+            detail: devinQuotaDetail(assessment),
+          };
+          return;
+        }
       }
       const model = config.runtime.models[driverName]?.fast ?? null;
       const inv = buildDriverInvocation(driverName, {
@@ -439,11 +500,11 @@ export async function probeDrivers({
           model,
           durationMs: res.durationMs,
           checkedAt,
-          detail: "Valid auth & quota",
+          detail: driverName === "devin" ? "Logged in" : "Valid auth & quota",
         };
       } else if (isRateLimitError(res)) {
-        const cooldownMs = config.budgets.rateLimitCooldownMin * 60 * 1000;
-        const until = new Date(Date.now() + cooldownMs).toISOString();
+        const detail = (res.stderr || res.stdout || "Rate limit reached").trim().slice(0, 500);
+        const until = quotaCooldownUntil(detail, Date.now(), config.budgets.rateLimitCooldownMin * 60 * 1000);
         state?.setDriverCooldown(driverName, until, "subscription_rate_limit");
         results[driverName] = {
           status: "rate_limited",
@@ -451,7 +512,15 @@ export async function probeDrivers({
           durationMs: res.durationMs,
           checkedAt,
           cooldownUntil: until,
-          detail: (res.stderr || res.stdout || "Rate limit reached").trim().slice(0, 220),
+          detail: detail.slice(0, 220),
+        };
+      } else if (isDriverMissingError(res)) {
+        results[driverName] = {
+          status: "unconfigured",
+          model,
+          durationMs: res.durationMs,
+          checkedAt,
+          detail: (res.stderr || res.stdout || `${driverName} CLI is not installed in the worker image`).trim().slice(0, 220),
         };
       } else if (isAuthOrCreditError(res)) {
         const until = new Date(Date.now() + 60 * 60 * 1000).toISOString();

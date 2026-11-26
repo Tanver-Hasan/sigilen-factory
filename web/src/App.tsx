@@ -405,12 +405,14 @@ export function App() {
         model: string;
         runs: number;
         shipped: number;
+        blocked?: number;
+        shipRatePct?: number;
         firstPassRatePct: number;
         avgDurationSec: number;
         defectsCaught: number;
       }>;
     };
-    lessons?: Array<{ id: string; source: string; rule: string; count: number; lastIssue?: number | null }>;
+    lessons?: Array<{ id: string; source: string; rule: string; count: number; lastIssue?: number | null; packages?: string[]; domains?: string[] }>;
     bands?: { maxLatencyMs: number; services: Array<{ name: string; enabled: boolean }> };
   } | null>(null);
   const [securityAudit, setSecurityAudit] = useState<{
@@ -2870,6 +2872,7 @@ export function App() {
                             <tr>
                               <th className="pb-1 pr-2 font-semibold">Driver / Model</th>
                               <th className="pb-1 px-1.5 text-right font-semibold">Runs</th>
+                              <th className="pb-1 px-1.5 text-right font-semibold">Ship %</th>
                               <th className="pb-1 px-1.5 text-right font-semibold">1st Pass</th>
                               <th className="pb-1 px-1.5 text-right font-semibold">Avg</th>
                               <th className="pb-1 pl-1.5 text-right font-semibold">Defects</th>
@@ -2880,6 +2883,7 @@ export function App() {
                               <tr key={m.key}>
                                 <td className="py-1 pr-2 text-blue-300">{m.key}</td>
                                 <td className="py-1 px-1.5 text-right tabular-nums">{m.runs}</td>
+                                <td className="py-1 px-1.5 text-right tabular-nums text-sky-300">{m.shipRatePct ?? m.firstPassRatePct}%</td>
                                 <td className="py-1 px-1.5 text-right tabular-nums text-emerald-300">{m.firstPassRatePct}%</td>
                                 <td className="py-1 px-1.5 text-right tabular-nums text-slate-400">{m.avgDurationSec}s</td>
                                 <td className="py-1 pl-1.5 text-right tabular-nums text-amber-300">{m.defectsCaught}</td>
@@ -2890,10 +2894,32 @@ export function App() {
                       </div>
                     </div>
                   )}
-                  <div className="text-[11px] font-semibold text-slate-300">Auto-Injected Repo Lessons ({evalsData?.lessons?.length ?? 0})</div>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-[11px] font-semibold text-slate-300">
+                      Auto-Injected Repo Lessons ({evalsData?.lessons?.length ?? 0})
+                    </div>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const res = await fetch("/api/evals/consolidate", {
+                          method: "POST",
+                          headers: { "content-type": "application/json" },
+                          body: JSON.stringify({ repo }),
+                        });
+                        const data = await res.json();
+                        if (res.ok) {
+                          flash(`Consolidated lessons: ${data.beforeCount} → ${data.afterCount} (${data.removed} merged/cleaned)`);
+                          await loadEvals();
+                        }
+                      }}
+                      className="rounded-md border border-violet-500/35 bg-violet-500/15 px-2 py-0.5 text-[10px] font-semibold text-violet-200 hover:bg-violet-500/25"
+                    >
+                      Consolidate &amp; Clean
+                    </button>
+                  </div>
                   {(evalsData?.lessons?.length ?? 0) === 0 ? (
                     <p className="mt-1.5 rounded-lg border border-dashed border-white/10 p-3 text-xs text-slate-500">
-                      Lessons will populate automatically as Gate A &amp; Gate B catch recurring patterns.
+                      Lessons will populate automatically as Gate A, Gate B, Devin Review, CI &amp; Deploys catch recurring patterns.
                     </p>
                   ) : (
                     <ul className="factory-scroll mt-2 max-h-[220px] space-y-1.5 overflow-y-auto pr-1" role="list">
@@ -2902,6 +2928,16 @@ export function App() {
                           <span className="mr-1.5 rounded bg-violet-500/20 px-1.5 py-0.5 font-mono text-[10px] text-violet-200">
                             {l.source}{l.count > 1 ? ` ×${l.count}` : ""}
                           </span>
+                          {(l.packages?.length ?? 0) > 0 && (
+                            <span className="mr-1.5 rounded bg-blue-500/15 px-1.5 py-0.5 font-mono text-[10px] text-blue-300">
+                              {l.packages!.slice(0, 2).join(",")}
+                            </span>
+                          )}
+                          {l.count >= 3 && (
+                            <span className="mr-1.5 rounded bg-emerald-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
+                              AGENTS.md candidate
+                            </span>
+                          )}
                           {l.rule}
                         </li>
                       ))}
