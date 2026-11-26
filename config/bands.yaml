@@ -1,0 +1,16 @@
+# Phase 6 AI-Native SDLC Operational Control Bands (bands.yaml)
+# Evaluated by src/maintain.mjs against live VerifyX deployments.
+# Any breach outside these deterministic control bands can automatically open a
+# remediation issue (intent.md format) back into Phase 1.
+
+repo: VerifyX
+max_latency_ms: 2500
+require_https_hsts: true
+services:
+  - name: platform-idp
+    enabled: true
+  - name: control-plane
+    enabled: true
+  - name: console
+    enabled: true
+

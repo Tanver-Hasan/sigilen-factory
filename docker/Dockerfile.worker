@@ -10,6 +10,7 @@ ARG DEBIAN_FRONTEND=noninteractive
 ARG NODE_MAJOR=26
 ARG GO_VERSION=1.26.11
 ARG INSTALL_CURSOR_CLI=true
+ARG INSTALL_ANTIGRAVITY_CLI=true
 ARG INSTALL_CLOUDFLARE_SKILLS=true
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -36,13 +37,20 @@ RUN mkdir -p -m 755 /etc/apt/keyrings \
   && apt-get update && apt-get install -y --no-install-recommends gh \
   && rm -rf /var/lib/apt/lists/*
 
-# Node.js (matches VerifyX/.node-version) + pnpm + Vite+ (vp) + Cloudflare `cf` CLI + `wrangler` + Claude Code CLI
+# Node.js (matches VerifyX/.node-version) + pnpm + Vite+ (vp) + Cloudflare `cf` CLI + `wrangler` + Claude Code CLI + Playwright MCP
 RUN curl -fsSL "https://deb.nodesource.com/setup_${NODE_MAJOR}.x" | bash - \
   && apt-get install -y --no-install-recommends nodejs \
   && rm -rf /var/lib/apt/lists/* \
+  && npm install -g corepack vite-plus cf wrangler @anthropic-ai/claude-code playwright @playwright/mcp \
   && corepack enable \
-  && corepack prepare pnpm@latest --activate \
-  && npm install -g vite-plus cf wrangler @anthropic-ai/claude-code
+  && corepack prepare pnpm@latest --activate
+
+# Headless Chromium + OS deps for live browser E2E & Playwright MCP testing inside worker containers
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers
+RUN mkdir -p "${PLAYWRIGHT_BROWSERS_PATH}" \
+  && npx playwright install --with-deps chromium \
+  && chmod -R a+rX "${PLAYWRIGHT_BROWSERS_PATH}" \
+  && rm -rf /var/lib/apt/lists/*
 
 # Go toolchain (matches verifyx-agentd go.mod)
 RUN ARCH=$(dpkg --print-architecture) \
@@ -58,7 +66,12 @@ RUN useradd -m -u 1001 -d /agent-home -s /bin/bash factory \
   && chown -R factory:factory /agent-home /pnpm-store /workspace /opt/factory
 
 COPY docker/worker-entrypoint.sh /usr/local/bin/worker-entrypoint.sh
-RUN chmod +x /usr/local/bin/worker-entrypoint.sh
+RUN sed -i 's/\r$//' /usr/local/bin/worker-entrypoint.sh && chmod +x /usr/local/bin/worker-entrypoint.sh
+
+# Layer 3: Non-overridable enterprise managed settings (root-owned, read-only for worker user)
+RUN mkdir -p /etc/claude-code
+COPY config/managed-settings.json /etc/claude-code/managed-settings.json
+RUN chmod 0644 /etc/claude-code/managed-settings.json
 
 USER factory
 WORKDIR /opt/factory
@@ -66,10 +79,11 @@ WORKDIR /opt/factory
 COPY --chown=factory:factory package.json package-lock.json /opt/factory/
 RUN npm ci
 
-COPY --chown=factory:factory flue.config.ts vite.config.ts tsconfig.json /opt/factory/
+COPY --chown=factory:factory flue.config.ts vite.config.ts vite.ui.config.ts tsconfig.json /opt/factory/
 COPY --chown=factory:factory config /opt/factory/config
 COPY --chown=factory:factory prompts /opt/factory/prompts
 COPY --chown=factory:factory skills /opt/factory/skills
+COPY --chown=factory:factory web /opt/factory/web
 COPY --chown=factory:factory src /opt/factory/src
 
 RUN npm run build
@@ -85,6 +99,11 @@ WORKDIR /workspace
 # Optional Cursor CLI installation (installed into /agent-home/.local/bin)
 RUN if [ "${INSTALL_CURSOR_CLI}" = "true" ]; then \
       curl -fsSL https://cursor.com/install | bash || echo "Cursor CLI install skipped; install manually inside worker-shell if needed"; \
+    fi
+
+# Optional Google Antigravity CLI (`agy`) installation (Pro subscription auth persists in /agent-home)
+RUN if [ "${INSTALL_ANTIGRAVITY_CLI}" = "true" ]; then \
+      curl -fsSL https://antigravity.google/cli/install.sh | bash || echo "Antigravity CLI install skipped; install manually inside worker-shell if needed"; \
     fi
 
 ENV HOME=/agent-home

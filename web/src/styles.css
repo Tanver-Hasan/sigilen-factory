@@ -1,0 +1,495 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: dark;
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --surface-canvas: #06090f;
+  --surface-panel: #0b101b;
+  --surface-elevated: #111827;
+  --surface-control: #131b2c;
+  --border-subtle: rgba(148, 163, 184, 0.14);
+  --border-strong: rgba(148, 163, 184, 0.28);
+
+  --brand-accent: #60a5fa;
+  --scrollbar-thumb: #475569;
+  --scrollbar-track: #0b101b;
+
+  accent-color: var(--brand-accent);
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+html {
+  scroll-padding-top: calc(4.5rem + env(safe-area-inset-top, 0px));
+  scroll-padding-bottom: calc(5rem + env(safe-area-inset-bottom, 0px));
+}
+
+body {
+  font-family: var(--font-sans);
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  background-color: var(--surface-canvas);
+  overflow-wrap: break-word;
+}
+
+img,
+video,
+svg {
+  max-inline-size: 100%;
+}
+
+:where(a, code) {
+  overflow-wrap: anywhere;
+}
+
+h1,
+h2,
+h3 {
+  text-wrap: balance;
+}
+
+p,
+li {
+  text-wrap: pretty;
+}
+
+.mobile-safe-top {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.mobile-bottom-nav {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom, 0px));
+  padding-left: max(0.5rem, env(safe-area-inset-left, 0px));
+  padding-right: max(0.5rem, env(safe-area-inset-right, 0px));
+}
+
+code,
+pre,
+.font-mono {
+  font-family: var(--font-mono);
+}
+
+/* Subtle architectural grid canvas */
+.factory-canvas {
+  background-color: var(--surface-canvas);
+  background-image:
+    radial-gradient(ellipse 75% 42% at 18% -8%, rgba(59, 130, 246, 0.15), transparent 65%),
+    radial-gradient(ellipse 55% 36% at 84% -6%, rgba(139, 92, 246, 0.11), transparent 65%),
+    radial-gradient(rgba(148, 163, 184, 0.08) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 24px 24px;
+}
+
+/* Elevated Mission Control panel surface with hairline specular highlight */
+.panel-surface {
+  background: linear-gradient(180deg, rgba(16, 23, 38, 0.92) 0%, rgba(11, 16, 27, 0.96) 100%);
+  border: 1px solid var(--border-subtle);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 8px 24px -8px rgba(0, 0, 0, 0.45);
+}
+
+.panel-surface-interactive {
+  background: linear-gradient(180deg, rgba(16, 23, 38, 0.92) 0%, rgba(11, 16, 27, 0.96) 100%);
+  border: 1px solid var(--border-subtle);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 8px 24px -8px rgba(0, 0, 0, 0.45);
+  transition: border-color 160ms ease, transform 160ms ease, box-shadow 160ms ease;
+}
+
+.panel-surface-interactive:hover {
+  border-color: var(--border-strong);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.09),
+    0 12px 28px -8px rgba(0, 0, 0, 0.55);
+}
+
+/* Unified form controls with accessible contrast boundaries */
+.control-input {
+  background-color: var(--surface-control);
+  border: 1px solid color-mix(in oklab, #94a3b8 24%, transparent);
+  color: #f1f5f9;
+  transition: border-color 150ms ease, background-color 150ms ease, box-shadow 150ms ease;
+}
+
+.control-input:hover {
+  border-color: color-mix(in oklab, #94a3b8 42%, transparent);
+  background-color: color-mix(in oklab, var(--surface-control) 88%, white 12%);
+}
+
+.control-input:focus-visible {
+  border-color: var(--brand-accent);
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--brand-accent) 22%, transparent);
+}
+
+/* Standard thin scrollbars with >= 3:1 thumb contrast and safe legacy fallback */
+.factory-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+@supports not (scrollbar-color: auto) {
+  .factory-scroll {
+    scrollbar-width: auto;
+  }
+  .factory-scroll::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  .factory-scroll::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 6px;
+  }
+  .factory-scroll::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+}
+
+.squircle {
+  corner-shape: squircle;
+}
+
+@keyframes gate-glow {
+  0%, 100% {
+    box-shadow: 0 0 14px rgba(16, 185, 129, 0.28), inset 0 0 8px rgba(16, 185, 129, 0.12);
+  }
+  50% {
+    box-shadow: 0 0 24px rgba(52, 211, 153, 0.52), inset 0 0 12px rgba(52, 211, 153, 0.2);
+  }
+}
+
+@keyframes sdlc-dash-flow {
+  to {
+    stroke-dashoffset: -26;
+  }
+}
+
+@keyframes sdlc-node-pulse {
+  0%, 100% {
+    stroke-opacity: 0.25;
+  }
+  50% {
+    stroke-opacity: 0.75;
+  }
+}
+
+.sdlc-flow-line {
+  animation: sdlc-dash-flow 1.4s linear infinite;
+}
+
+.sdlc-node-pulse {
+  animation: sdlc-node-pulse 2s ease-in-out infinite;
+}
+
+.active-gate-glow {
+  animation: gate-glow 2.2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .active-gate-glow,
+  .sdlc-flow-line,
+  .sdlc-node-pulse,
+  .animate-pulse,
+  .animate-ping,
+  .slack-msg-in,
+  .slack-typing-dot {
+    animation: none !important;
+  }
+  .panel-surface-interactive {
+    transition: none;
+  }
+}
+
+/* Slack-style scrollable transcript with scroll-state shadow hints (zero JS listeners) */
+.slack-chat-scroll {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  container-type: scroll-state;
+}
+
+.slack-chat-scroll::before,
+.slack-chat-scroll::after {
+  content: "";
+  display: block;
+  position: sticky;
+  block-size: 0.85rem;
+  z-index: 2;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.2s ease;
+}
+
+.slack-chat-scroll::before {
+  inset-block-start: 0;
+  margin-block-end: -0.85rem;
+  background: radial-gradient(farthest-side at 50% 0, rgb(0 0 0 / 0.45), transparent);
+}
+
+.slack-chat-scroll::after {
+  inset-block-end: 0;
+  margin-block-start: -0.85rem;
+  background: radial-gradient(farthest-side at 50% 100%, rgb(0 0 0 / 0.45), transparent);
+}
+
+@container scroll-state(scrollable: block-start) {
+  .slack-chat-scroll::before {
+    opacity: 1;
+  }
+}
+
+@container scroll-state(scrollable: block-end) {
+  .slack-chat-scroll::after {
+    opacity: 1;
+  }
+}
+
+@supports not (container-type: scroll-state) {
+  .slack-chat-scroll::before,
+  .slack-chat-scroll::after {
+    animation: slack-scroll-shadow linear both;
+    animation-timeline: scroll();
+  }
+
+  .slack-chat-scroll::before {
+    animation-range: 0 2rem;
+  }
+
+  .slack-chat-scroll::after {
+    animation-direction: reverse;
+    animation-range: calc(100% - 2rem) 100%;
+  }
+}
+
+@keyframes slack-scroll-shadow {
+  to {
+    opacity: 1;
+  }
+}
+
+/* Auto-growing Slack-style message composer */
+.slack-composer-input {
+  field-sizing: content;
+  height: auto;
+  width: 100%;
+  min-block-size: 2.5lh;
+  max-block-size: 10lh;
+}
+
+@keyframes slack-msg-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.slack-msg-in {
+  animation: slack-msg-enter 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes slack-typing-bounce {
+  0%, 80%, 100% {
+    transform: translateY(0);
+    opacity: 0.45;
+  }
+  40% {
+    transform: translateY(-3px);
+    opacity: 1;
+  }
+}
+
+.slack-typing-dot {
+  animation: slack-typing-bounce 1.2s ease-in-out infinite;
+}
+
+/* Native <details> accordions with animated chevron marker & smooth intrinsic-size slide */
+.factory-accordion > summary.factory-accordion-summary {
+  list-style: none;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  user-select: none;
+}
+
+.factory-accordion > summary.factory-accordion-summary::-webkit-details-marker {
+  display: none;
+}
+
+.factory-accordion > summary.factory-accordion-summary::before {
+  content: "";
+  inline-size: 0.9em;
+  block-size: 0.9em;
+  flex-shrink: 0;
+  background-color: currentColor;
+  opacity: 0.7;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") no-repeat center / contain;
+  rotate: -90deg;
+}
+
+.factory-accordion[open] > summary.factory-accordion-summary::before {
+  rotate: 0deg;
+  opacity: 1;
+}
+
+.factory-accordion::details-content {
+  interpolate-size: allow-keywords;
+  overflow: clip;
+  contain: layout;
+}
+
+.factory-accordion:not([open])::details-content {
+  block-size: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .factory-accordion > summary.factory-accordion-summary::before {
+    transition: rotate 0.2s ease, opacity 0.2s ease;
+  }
+
+  .factory-accordion::details-content {
+    transition: block-size, content-visibility, display;
+    transition-duration: 0.24s;
+    transition-timing-function: ease-in-out;
+    transition-behavior: allow-discrete;
+  }
+}
+
+/* Responsive Security Audit Table (container-query stacked layout + sticky headers) */
+.sec-table-wrapper {
+  overflow: auto;
+  max-inline-size: 100%;
+  max-block-size: min(420px, 65vh);
+  container-type: inline-size;
+}
+
+.sec-audit-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  --label-1: "Timestamp";
+  --label-2: "Target";
+  --label-3: "Event";
+  --label-4: "Reviewer";
+  --label-5: "Outcome";
+}
+
+.sec-audit-table thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 2;
+  background: #0d1424;
+}
+
+.sec-audit-table tbody th {
+  position: sticky;
+  inset-inline-start: 0;
+  z-index: 1;
+  background: #0b1120;
+  text-align: left;
+  font-weight: 500;
+}
+
+@container (width < 600px) {
+  .sec-audit-table,
+  .sec-audit-table thead,
+  .sec-audit-table tbody,
+  .sec-audit-table tr,
+  .sec-audit-table th,
+  .sec-audit-table td {
+    display: block;
+  }
+
+  .sec-audit-table thead {
+    display: none;
+  }
+
+  .sec-audit-table tr {
+    margin-block-end: 0.75rem;
+    border: 1px solid rgba(148, 163, 184, 0.14);
+    border-radius: 0.75rem;
+    overflow: hidden;
+    background: #0d1424;
+  }
+
+  .sec-audit-table tbody th {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 2;
+    background: #121b30;
+    padding: 0.5rem 0.75rem;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.1);
+  }
+
+  .sec-audit-table td {
+    padding: 0.45rem 0.75rem;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.06);
+  }
+
+  .sec-audit-table td:last-child {
+    border-bottom: none;
+  }
+
+  .sec-audit-table td::before {
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: #94a3b8;
+    margin-inline-end: 0.5rem;
+  }
+
+  .sec-audit-table td:nth-child(2)::before { content: var(--label-2) ": "; }
+  .sec-audit-table td:nth-child(3)::before { content: var(--label-3) ": "; }
+  .sec-audit-table td:nth-child(4)::before { content: var(--label-4) ": "; }
+  .sec-audit-table td:nth-child(5)::before { content: var(--label-5) ": "; }
+}
+
+.skip-link:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}
+
+:where(a:any-link, button, input, select, textarea):focus-visible {
+  outline: 2px solid var(--brand-accent);
+  outline-offset: 2px;
+}
+
+:root {
+  --target-size: 24px;
+}
+
+@media (pointer: coarse) {
+  :root {
+    --target-size: 44px;
+  }
+  :where(button, select, input:not([type="checkbox"], [type="radio"]), [role="button"]) {
+    min-block-size: var(--target-size);
+    min-inline-size: var(--target-size);
+  }
+}
+
+/* Forced Colors Mode (Windows High Contrast) fallbacks */
+@media (forced-colors: active) {
+  .panel-surface,
+  .panel-surface-interactive,
+  .control-input {
+    border: 1px solid CanvasText;
+    box-shadow: none;
+    background: Canvas;
+    color: CanvasText;
+  }
+  :where(a:any-link, button, input, select, textarea):focus-visible {
+    outline: 2px solid Highlight;
+  }
+}

@@ -74,6 +74,53 @@ export class StateStore {
     this.save();
   }
 
+  /**
+   * End cooldown for the named drivers so the next pass can use them.
+   * A rate-limit or auth health flag on the same store is cleared with the cooldown.
+   */
+  clearDriverCooldowns(driverNames) {
+    if (!this.data.driverCooldowns) this.data.driverCooldowns = {};
+    const cleared = [];
+    for (const name of driverNames) {
+      if (!this.data.driverCooldowns[name]) continue;
+      delete this.data.driverCooldowns[name];
+      const health = this.data.driverHealth?.[name];
+      if (health && (health.status === "rate_limited" || health.status === "auth_error")) {
+        this.data.driverHealth[name] = {
+          ...health,
+          status: "ready",
+          detail: "Cooldown ended manually",
+          checkedAt: new Date().toISOString(),
+        };
+      }
+      cleared.push(name);
+    }
+    if (cleared.length > 0) this.save();
+    return cleared;
+  }
+
+  pruneExpiredCooldowns(nowMs = Date.now()) {
+    if (!this.data.driverCooldowns) return [];
+    const expired = [];
+    for (const [name, entry] of Object.entries(this.data.driverCooldowns)) {
+      if (!entry?.until || Date.parse(entry.until) <= nowMs) {
+        delete this.data.driverCooldowns[name];
+        const health = this.data.driverHealth?.[name];
+        if (health && (health.status === "rate_limited" || health.status === "auth_error")) {
+          this.data.driverHealth[name] = {
+            ...health,
+            status: "ready",
+            detail: "Cooldown expired — ready",
+            checkedAt: new Date(nowMs).toISOString(),
+          };
+        }
+        expired.push(name);
+      }
+    }
+    if (expired.length > 0) this.save();
+    return expired;
+  }
+
   isDriverCoolingDown(driverName, nowMs = Date.now()) {
     const entry = this.data.driverCooldowns[driverName];
     if (!entry?.until) return false;

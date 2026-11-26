@@ -1,0 +1,65 @@
+# VerifyX Factory + CI Runner Auto-Start Bootstrap
+# Triggered at Windows logon by the VerifyX-Factory-AutoStart scheduled task.
+# Ensures Docker Desktop is running, waits for the engine to become ready, and
+# guarantees flue-factory, cloudflared, and both verifyx-runner CI containers are Up.
+
+$ErrorActionPreference = "Continue"
+$LogDir = "C:\dev\verifyx-factory\.factory"
+if (-not (Test-Path $LogDir)) { New-Item -ItemType Directory -Path $LogDir -Force | Out-Null }
+$LogFile = Join-Path $LogDir "autostart.log"
+
+function Write-Log($msg) {
+    $ts = (Get-Date).ToString("yyyy-MM-ddTHH:mm:ss")
+    Add-Content -Path $LogFile -Value "[$ts] $msg"
+}
+
+Write-Log "Auto-start bootstrap triggered."
+
+# 1. Start Docker Desktop if not already running
+$dockerExe = "C:\Program Files\Docker\Docker\Docker Desktop.exe"
+if (-not (Get-Process -Name "Docker Desktop" -ErrorAction SilentlyContinue)) {
+    if (Test-Path $dockerExe) {
+        Write-Log "Launching Docker Desktop..."
+        Start-Process -FilePath $dockerExe -WindowStyle Minimized
+    } else {
+        Write-Log "ERROR: Docker Desktop not found at $dockerExe"
+        exit 1
+    }
+}
+
+# 2. Wait up to 3 minutes for the Docker daemon (WSL2) to accept requests
+$ready = $false
+for ($i = 0; $i -lt 36; $i++) {
+    $null = docker info 2>$null
+    if ($LASTEXITCODE -eq 0) {
+        $ready = $true
+        break
+    }
+    Start-Sleep -Seconds 5
+}
+
+if (-not $ready) {
+    Write-Log "ERROR: Docker Engine did not become ready within 180s."
+    exit 1
+}
+Write-Log "Docker Engine is ready."
+
+# 3. Ensure VerifyX Factory (flue-factory + cloudflared sidecar) is running
+$factoryCompose = "C:\dev\verifyx-factory\docker\docker-compose.yml"
+if (Test-Path $factoryCompose) {
+    Write-Log "Ensuring verifyx-factory stack (flue-factory + cloudflared) is up..."
+    docker compose -f $factoryCompose up -d --no-recreate flue-factory cloudflared 2>&1 | Out-String | ForEach-Object { Write-Log $_.Trim() }
+}
+
+# 4. Ensure VerifyX CI Runners are running (preserving multi-replica containers)
+$runnerContainers = @(docker ps -a --filter "name=verifyx-runner" --format "{{.Names}}" 2>$null)
+if ($runnerContainers.Count -gt 0) {
+    Write-Log "Ensuring CI runner containers are started: $($runnerContainers -join ', ')"
+    docker start $runnerContainers 2>&1 | Out-String | ForEach-Object { Write-Log $_.Trim() }
+} elseif (Test-Path "C:\dev\verifyx-runner\docker-compose.yml") {
+    Write-Log "No existing runner containers found; starting via docker-compose..."
+    docker compose -f "C:\dev\verifyx-runner\docker-compose.yml" up -d --no-recreate 2>&1 | Out-String | ForEach-Object { Write-Log $_.Trim() }
+}
+
+Write-Log "Auto-start bootstrap completed."
+

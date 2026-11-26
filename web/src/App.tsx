@@ -1,0 +1,3096 @@
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import {
+  Activity,
+  Bot,
+  CheckCircle2,
+  Cpu,
+  ExternalLink,
+  GitBranch,
+  Layers,
+  Menu,
+  Play,
+  RefreshCw,
+  Send,
+  ShieldAlert,
+  Sparkles,
+  Terminal,
+  Trash2,
+  Workflow,
+  Wrench,
+  X,
+} from "lucide-react";
+import { SdlcLiveDiagram } from "./components/SdlcLiveDiagram";
+import { PlannerSlackChat } from "./components/PlannerSlackChat";
+import { SecurityCenterView } from "./components/SecurityCenterView";
+
+type ViewId = "overview" | "backlog" | "agents" | "planner" | "sdlc" | "security" | "subscriptions" | "shell" | "capabilities";
+
+interface EpicSummary {
+  number: number;
+  title: string;
+  url: string;
+  labels: string[];
+  progress: { total: number; completed: number; percentCompleted: number };
+}
+
+interface BacklogItem {
+  number: number;
+  title: string;
+  tier: string;
+  labels: string[];
+}
+
+interface SkippedItem {
+  number: number;
+  title: string;
+  reason: string;
+  openDeps: number[];
+  conflictingAreas?: string[];
+}
+
+interface PipelineCheck {
+  name: string;
+  status: "pending" | "running" | "passed" | "failed";
+  durationMs: number | null;
+}
+
+interface LivePipeline {
+  key: string;
+  repo: string;
+  issueNumber: number;
+  title: string;
+  tier: string;
+  phase: "implementing" | "gate_a" | "gate_b" | "creating_pr";
+  currentStep: string;
+  activeDriver?: string | null;
+  activeModel?: string | null;
+  activeRole?: string | null;
+  securityElevated?: boolean;
+  reworkNote?: string | null;
+  gateBSummary?: string | null;
+  gateBDefects?: Array<{ severity: string; file?: string; issue: string }>;
+  startedAt: string;
+  updatedAt: string;
+  checks: PipelineCheck[];
+}
+
+interface TrackedItem {
+  repo: string;
+  issueNumber: number;
+  title: string;
+  stage: string;
+  reason?: string | null;
+  branch?: string;
+  prNumber?: number | null;
+  prUrl?: string | null;
+  lastDriver?: string | null;
+  lastModel?: string | null;
+  updatedAt?: string;
+}
+
+interface SubagentEntry {
+  id: string;
+  parentWorkerId: string;
+  driver: string;
+  toolName: string;
+  role: string;
+  description: string;
+  status: string;
+  startedAt: string;
+  completedAt: string | null;
+}
+
+interface WorkerActivity {
+  ts: string;
+  kind: "thinking" | "text" | "tool" | "subagent";
+  text: string;
+  detail?: string;
+}
+
+interface LiveWorker {
+  id: string;
+  driver: string;
+  model: string;
+  role: string;
+  readOnly: boolean;
+  issueNumber?: number | null;
+  repo?: string | null;
+  startedAt: string;
+  status: string;
+  currentAction: string;
+  subagents: SubagentEntry[];
+  activity?: WorkerActivity[];
+}
+
+interface StatusPayload {
+  executionMode: string;
+  mergePolicy: string;
+  focus?: { repo: string; epic: number | null; focusIssues: number[] };
+  cron?: { enabled: boolean; direct: boolean; schedule: string; repo: string; epic: string };
+  activeRun?: { id?: string; kind: string; repo: string; epic: number | null; driver?: string; startedAt: string } | null;
+  activeRuns?: Array<{ id: string; kind: string; repo: string; epic: number | null; driver?: string; startedAt: string }>;
+  concurrency?: number;
+  drivers?: { implementer: string; verifier: string };
+  models?: Record<string, { high: string; standard: string; fast: string }>;
+  skills?: Array<{ name: string; description: string; source: string }>;
+  mcp?: Array<{ name: string; url: string; status: string; auth: string }>;
+  liveAgents?: { workers: LiveWorker[]; pipelines?: LivePipeline[]; recentSubagents: SubagentEntry[] };
+  driverHealth?: Record<
+    string,
+    { status: string; model?: string; durationMs?: number; checkedAt?: string; detail?: string }
+  >;
+  cooldowns?: Record<string, { until: string; reason: string }>;
+  items?: TrackedItem[];
+}
+
+interface CompletedItem {
+  number: number;
+  title: string;
+  url: string;
+  labels: string[];
+}
+
+interface PlanPayload {
+  repo: string;
+  concurrency?: number;
+  epic: { number: number; title: string; progress: { total: number; completed: number; percentCompleted: number } } | null;
+  eligible: BacklogItem[];
+  skipped: SkippedItem[];
+  completed?: CompletedItem[];
+  closedCount: number;
+}
+
+interface LogEntry {
+  ts: string;
+  level: string;
+  event: string;
+  [key: string]: unknown;
+}
+
+interface ShellMessage {
+  ts: string;
+  role: "user" | "assistant" | "system";
+  text: string;
+  driver?: string;
+}
+
+const REPOS = ["VerifyX", "verifyx-agentd", "verifyx-playground", "verifyx-www"];
+
+function cleanReadableText(raw: unknown, maxLen = 320): string {
+  const str = String(raw ?? "")
+    .replace(/\u001b\[[0-9;]*[a-zA-Z]/g, "")
+    .replace(/query=\s*[\s\S]*?(?=\s+-f\s|\s+-F\s|\s+->\s+exit)/g, "query=<graphql>")
+    .replace(/\\r\\n|\\n|\r\n|\n/g, " · ")
+    .replace(/\s+/g, " ")
+    .trim();
+  // Deduplicate repeated identical segments separated by " · " or " | "
+  const parts = str.split(/\s+[·|]\s+/).filter(Boolean);
+  const unique: string[] = [];
+  for (const p of parts) {
+    if (unique[unique.length - 1] !== p) unique.push(p);
+  }
+  const out = unique.join(" · ");
+  return out.length > maxLen ? `${out.slice(0, maxLen - 1)}…` : out;
+}
+
+function formatDurationShort(ms: unknown): string {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n < 0) return "";
+  return n >= 1000 ? `${(n / 1000).toFixed(1)}s` : `${Math.round(n)}ms`;
+}
+
+function formatLogSummary(entry: LogEntry): { badges: string[]; message: string } {
+  const badges: string[] = [];
+  if (entry.issue !== undefined && entry.issue !== null) badges.push(`#${entry.issue}`);
+  if (entry.pr !== undefined && entry.pr !== null) badges.push(`PR #${entry.pr}`);
+  if (entry.driver) {
+    badges.push(`${entry.driver}${entry.model ? `/${entry.model}` : ""}`);
+  }
+  if (entry.role) badges.push(String(entry.role));
+  if (entry.durationMs !== undefined) badges.push(formatDurationShort(entry.durationMs));
+
+  const ev = String(entry.event || "");
+  if (ev === "worker_tool") {
+    return { badges, message: `⚙ ${entry.tool || "tool"}${entry.target ? ` — ${cleanReadableText(entry.target, 220)}` : ""}` };
+  }
+  if (ev === "worker_tool_done") {
+    return { badges, message: `✓ ${entry.tool || "tool"}${entry.output ? ` → ${cleanReadableText(entry.output, 220)}` : ""}` };
+  }
+  if (ev === "worker_thinking") {
+    return { badges, message: `💭 ${cleanReadableText(entry.text, 560)}` };
+  }
+  if (ev === "worker_text") {
+    return { badges, message: `💬 ${cleanReadableText(entry.text, 560)}` };
+  }
+  if (ev === "worker_result") {
+    return { badges, message: `📋 ${cleanReadableText(entry.text, 560)}` };
+  }
+  if (ev === "gate_a_check_start") {
+    return { badges, message: `Running Gate A check: ${entry.check}` };
+  }
+  if (ev === "gate_a_check_done") {
+    return { badges, message: `${entry.passed ? "✓ Passed" : "✕ Failed"} Gate A check: ${entry.check}` };
+  }
+  if (ev === "gate_b_rejected_rework") {
+    return { badges, message: `Cycle ${entry.cycle}: ${entry.defects} defect(s) — ${cleanReadableText(entry.summary, 240)}` };
+  }
+  if (entry.error) {
+    return { badges, message: cleanReadableText(entry.error, 340) };
+  }
+
+  const ignored = new Set(["ts", "level", "event", "service", "repo", "issue", "pr", "driver", "model", "role", "durationMs", "workerId"]);
+  const kv = Object.entries(entry)
+    .filter(([k, v]) => !ignored.has(k) && v !== undefined && v !== null && v !== "")
+    .map(([k, v]) => `${k}: ${typeof v === "object" ? JSON.stringify(v) : cleanReadableText(v, 160)}`);
+  return { badges, message: kv.join(" · ") };
+}
+
+function formatCooldownRemaining(until: string): string {
+  const ms = Date.parse(until) - Date.now();
+  if (!Number.isFinite(ms) || ms <= 0) return "expired";
+  const minutes = Math.ceil(ms / 60_000);
+  if (minutes < 60) return `${minutes}m left`;
+  const hours = Math.floor(minutes / 60);
+  const rem = minutes % 60;
+  return rem === 0 ? `${hours}h left` : `${hours}h ${rem}m left`;
+}
+
+function stageBadgeClass(stage: string) {
+  switch (stage) {
+    case "pr_open":
+    case "auto_merged":
+    case "approved":
+    case "completed":
+    case "connected":
+      return "bg-emerald-500/15 text-emerald-300 border-emerald-500/35";
+    case "implementing":
+    case "queued":
+    case "running":
+    case "standard":
+      return "bg-blue-500/15 text-blue-300 border-blue-500/35";
+    case "needs_owner_approval":
+    case "ready_for_review":
+    case "unconfigured":
+      return "bg-amber-500/15 text-amber-300 border-amber-500/35";
+    case "blocked":
+    case "failed":
+    case "high":
+      return "bg-rose-500/15 text-rose-300 border-rose-500/35";
+    default:
+      return "bg-slate-500/15 text-slate-300 border-slate-500/35";
+  }
+}
+
+export function App() {
+  const [view, setView] = useState<ViewId>("backlog");
+  const [mobileControlsOpen, setMobileControlsOpen] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [repo, setRepo] = useState("VerifyX");
+  const [epic, setEpic] = useState("541");
+  const [epics, setEpics] = useState<EpicSummary[]>([]);
+  const [plan, setPlan] = useState<PlanPayload | null>(null);
+  const [status, setStatus] = useState<StatusPayload | null>(null);
+  const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [logFilter, setLogFilter] = useState<"all" | "info" | "warn" | "error">("all");
+  const [logIssueFilter, setLogIssueFilter] = useState<string>("all");
+  const [selectedPipelineKey, setSelectedPipelineKey] = useState<string | null>(null);
+  const [runDriver, setRunDriver] = useState<string>("auto");
+  const [autoScroll, setAutoScroll] = useState(true);
+  const [shellMessages, setShellMessages] = useState<ShellMessage[]>([]);
+  const [shellInput, setShellInput] = useState("");
+  const [shellDriver, setShellDriver] = useState("auto");
+  const [shellBusy, setShellBusy] = useState(false);
+  const [approvalNotes, setApprovalNotes] = useState<Record<number, string>>({});
+  const [approvingIssue, setApprovingIssue] = useState<number | null>(null);
+  const [probingDrivers, setProbingDrivers] = useState(false);
+  const [clearingCooldown, setClearingCooldown] = useState<string | null>(null);
+  const [plannerMessages, setPlannerMessages] = useState<
+    Array<{ ts: string; role: "user" | "assistant"; text: string; driver?: string; model?: string }>
+  >([]);
+  const [plannerInput, setPlannerInput] = useState("");
+  const [plannerBusy, setPlannerBusy] = useState(false);
+  const [plannerPublishing, setPlannerPublishing] = useState(false);
+  const [plannerWorkspaceTab, setPlannerWorkspaceTab] = useState<"chat" | "plan">("chat");
+  const [plannerPreviewTab, setPlannerPreviewTab] = useState<"subtasks" | "intent" | "spec">("subtasks");
+  const [plannerDraft, setPlannerDraft] = useState<{
+    driver?: string;
+    model?: string;
+    intent_md?: string;
+    spec_md?: string;
+    epic?: { title: string; body?: string; labels?: string[] };
+    subtasks?: Array<{ id?: string; title: string; labels?: string[]; depends_on?: string[]; body?: string }>;
+  } | null>(null);
+  const [plannerPublished, setPlannerPublished] = useState<{
+    epic?: { number: number; url: string } | null;
+    subtasks?: Array<{ id?: string | null; number: number; title: string; url: string }>;
+  } | null>(null);
+  const [plannerFrontier, setPlannerFrontier] = useState<{ driver: string; model: string }>({
+    driver: "claude",
+    model: "claude-fable-5-2",
+  });
+  const [evalsData, setEvalsData] = useState<{
+    evals?: { totalRuns: number; shipped: number; firstPassRatePct: number; avgDurationSec: number; totalGateBDefectsCaught: number };
+    lessons?: Array<{ id: string; source: string; rule: string; count: number; lastIssue?: number | null }>;
+    bands?: { maxLatencyMs: number; services: Array<{ name: string; enabled: boolean }> };
+  } | null>(null);
+  const [securityAudit, setSecurityAudit] = useState<{
+    totalEvents: number;
+    secretBlocks: number;
+    supplyChainBlocks: number;
+    securityReviewsPassed: number;
+    securityReviewsFailed: number;
+    controls?: {
+      containerHardening: string;
+      managedPolicy: string;
+      supplyChainGuard: string;
+      securitySkills: string[];
+    };
+    recent?: Array<{ ts: string; event: string; issue?: number; pr?: number | null; passed?: boolean; secretCount?: number; supplyChainCount?: number }>;
+  } | null>(null);
+  const [secPrInput, setSecPrInput] = useState("");
+  const [secScopeInput, setSecScopeInput] = useState("");
+  const [secSelectedDrivers, setSecSelectedDrivers] = useState<string[]>(["claude", "antigravity"]);
+  const [secReviewBusy, setSecReviewBusy] = useState(false);
+  const [secReviewResult, setSecReviewResult] = useState<{
+    passed: boolean;
+    verdict: string;
+    driver?: string;
+    model?: string;
+    reviewers?: Array<{ driver: string; model: string; verdict: string; passed: boolean }>;
+    target?: string;
+    report?: string;
+    diffScan?: { passed: boolean; secretFindings: Array<{ rule: string; file: string; detail: string }>; supplyChainFindings: Array<{ rule: string; file: string; detail: string }> };
+  } | null>(null);
+  const [maintainBusy, setMaintainBusy] = useState(false);
+  const [maintainReport, setMaintainReport] = useState<{
+    ok: boolean;
+    checkedAt: string;
+    reports: Array<{ service: string; verdict: string; durationMs: number; reasons: string[] }>;
+    createdIssues?: Array<{ number: number; url: string }>;
+  } | null>(null);
+  const [toast, setToast] = useState("");
+
+  const logBoxRef = useRef<HTMLDivElement | null>(null);
+  const chatBoxRef = useRef<HTMLDivElement | null>(null);
+
+  const flash = useCallback((msg: string) => {
+    setToast(msg);
+    window.setTimeout(() => setToast((cur) => (cur === msg ? "" : cur)), 5000);
+  }, []);
+
+  const loadEpics = useCallback(async (targetRepo: string, keepSelected = false) => {
+    try {
+      const res = await fetch(`/api/epics?repo=${encodeURIComponent(targetRepo)}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      setEpics(data.epics || []);
+      if (!keepSelected && data.focus?.repo === targetRepo && data.focus?.epic) {
+        setEpic(String(data.focus.epic));
+      }
+    } catch {
+      // Ignore transient network errors
+    }
+  }, []);
+
+  const loadPlanAndStatus = useCallback(async () => {
+    try {
+      const qs = new URLSearchParams({ repo });
+      if (epic) qs.set("epic", epic);
+      const [planRes, statusRes] = await Promise.all([
+        fetch(`/api/plan?${qs.toString()}`),
+        fetch("/api/status"),
+      ]);
+      if (planRes.ok) setPlan(await planRes.json());
+      if (statusRes.ok) setStatus(await statusRes.json());
+    } catch {
+      // Ignore transient polling errors
+    }
+  }, [repo, epic]);
+
+  const loadLogs = useCallback(async () => {
+    try {
+      const res = await fetch("/api/logs?limit=500");
+      if (!res.ok) return;
+      const data = await res.json();
+      setLogs(data.logs || []);
+    } catch {
+      // Ignore transient polling errors
+    }
+  }, []);
+
+  const clearCooldown = useCallback(async (driver: string) => {
+    setClearingCooldown(driver);
+    try {
+      const res = await fetch("/api/drivers/cooldown/clear", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ driver }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string; cleared?: string[] };
+      if (!res.ok) {
+        flash(data.error || "Failed to end cooldown");
+        return;
+      }
+      const cleared = data.cleared?.length ? data.cleared.join(", ") : "";
+      flash(cleared ? `Ended cooldown for ${cleared}` : "No active cooldown");
+      await Promise.all([loadPlanAndStatus(), loadLogs()]);
+    } finally {
+      setClearingCooldown(null);
+    }
+  }, [flash, loadPlanAndStatus, loadLogs]);
+
+  const loadEvals = useCallback(async () => {
+    try {
+      const [evalsRes, secRes] = await Promise.all([
+        fetch(`/api/evals?repo=${encodeURIComponent(repo)}`),
+        fetch("/api/security/audit"),
+      ]);
+      if (evalsRes.ok) setEvalsData(await evalsRes.json());
+      if (secRes.ok) setSecurityAudit(await secRes.json());
+    } catch {
+      // Ignore transient polling errors
+    }
+  }, [repo]);
+
+  const loadShell = useCallback(async () => {
+    try {
+      const res = await fetch("/api/agent/chat");
+      if (!res.ok) return;
+      const data = await res.json();
+      setShellMessages(data.messages || []);
+    } catch {
+      // Ignore transient polling errors
+    }
+  }, []);
+
+  const loadPlannerChat = useCallback(async () => {
+    try {
+      const res = await fetch(`/api/planner/chat?driver=${encodeURIComponent(runDriver)}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      setPlannerMessages(data.messages || []);
+      setPlannerDraft(data.draftPlan || null);
+      setPlannerPublished(data.published || null);
+      if (data.frontier?.driver && data.frontier?.model) {
+        setPlannerFrontier({ driver: data.frontier.driver, model: data.frontier.model });
+      }
+    } catch {
+      // Ignore transient network errors
+    }
+  }, [runDriver]);
+
+  const sendPlannerMessage = async (textOverride?: string) => {
+    const msg = (textOverride ?? plannerInput).trim();
+    if (!msg || plannerBusy) return;
+    if (!textOverride) setPlannerInput("");
+    setPlannerBusy(true);
+    setPlannerMessages((prev) => [...prev, { ts: new Date().toISOString(), role: "user", text: msg }]);
+    try {
+      const res = await fetch("/api/planner/chat", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ repo, message: msg, driver: runDriver }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setPlannerMessages(data.messages || []);
+        setPlannerDraft(data.draftPlan || null);
+        setPlannerPublished(data.published || null);
+        if (data.planUpdated) {
+          flash("Draft plan updated — review in the Approval panel before publishing");
+        }
+      } else {
+        flash(data.error || "Research planner request failed");
+      }
+    } finally {
+      setPlannerBusy(false);
+    }
+  };
+
+  const handleApprovePublishPlan = async () => {
+    if (!plannerDraft || plannerPublishing) return;
+    setPlannerPublishing(true);
+    try {
+      const res = await fetch("/api/planner/publish", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ repo }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setPlannerPublished(data.published || data.created || null);
+        flash(
+          data.created?.epic?.number
+            ? `Approved & published Epic #${data.created.epic.number} with ${data.created.subtasks?.length ?? 0} subtasks`
+            : "Plan published to GitHub"
+        );
+        await Promise.all([loadEpics(repo, true), loadPlanAndStatus(), loadShell()]);
+      } else {
+        flash(data.error || "Failed to publish plan");
+      }
+    } finally {
+      setPlannerPublishing(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadEpics(repo);
+  }, [repo, loadEpics]);
+
+  useEffect(() => {
+    if (view === "sdlc") {
+      void loadEvals();
+    } else if (view === "planner") {
+      void loadPlannerChat();
+    }
+  }, [view, loadEvals, loadPlannerChat]);
+
+  useEffect(() => {
+    void loadPlanAndStatus();
+    void loadLogs();
+    void loadShell();
+    void loadEvals();
+    const logTimer = window.setInterval(() => void loadLogs(), 2500);
+    const statusTimer = window.setInterval(() => void loadPlanAndStatus(), 6000);
+    return () => {
+      window.clearInterval(logTimer);
+      window.clearInterval(statusTimer);
+    };
+  }, [loadPlanAndStatus, loadLogs, loadShell, loadEvals]);
+
+  useEffect(() => {
+    if (autoScroll && logBoxRef.current) {
+      logBoxRef.current.scrollTop = logBoxRef.current.scrollHeight;
+    }
+  }, [logs, autoScroll]);
+
+  useEffect(() => {
+    if (chatBoxRef.current) {
+      chatBoxRef.current.scrollTop = chatBoxRef.current.scrollHeight;
+    }
+  }, [shellMessages]);
+
+  const handleSetFocus = async () => {
+    const res = await fetch("/api/focus", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ repo, epic: epic || null }),
+    });
+    if (res.ok) {
+      flash(`Active focus saved: ${repo}${epic ? ` Epic #${epic}` : " (all queued)"}`);
+      await Promise.all([loadPlanAndStatus(), loadShell()]);
+    }
+  };
+
+  const handleRunNext = async () => {
+    const res = await fetch("/api/run", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ repo, epic: epic || null, maxSubtasks: 1, driver: runDriver }),
+    });
+    const data = await res.json();
+    flash(res.ok ? `Started pass on ${repo}${epic ? ` #${epic}` : ""} (${runDriver})` : data.error || "Failed to start");
+    if (res.ok) setView("agents");
+    await Promise.all([loadPlanAndStatus(), loadLogs()]);
+  };
+
+  const handleShepherd = async () => {
+    const res = await fetch("/api/shepherd", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ repo }),
+    });
+    const data = await res.json();
+    flash(res.ok ? `Started PR shepherd on ${repo}` : data.error || "Failed to start");
+    await loadLogs();
+  };
+
+  const handleApprove = async (issueNumber: number, triggerRun: boolean) => {
+    setApprovingIssue(issueNumber);
+    try {
+      const res = await fetch(`/api/issues/${issueNumber}/approve`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          repo,
+          comment: approvalNotes[issueNumber] || "",
+          triggerRun,
+        }),
+      });
+      const data = await res.json();
+      flash(
+        res.ok
+          ? `Approved #${issueNumber}${data.runStarted ? ` & resumed on ${data.driver}` : " & queued (all parallel slots currently busy)"}`
+          : data.error || "Approval failed"
+      );
+      if (res.ok) {
+        setApprovalNotes((prev) => ({ ...prev, [issueNumber]: "" }));
+        await Promise.all([loadPlanAndStatus(), loadLogs(), loadShell()]);
+      }
+    } finally {
+      setApprovingIssue(null);
+    }
+  };
+
+  const handleResumeIssue = async (issueNumber: number, itemRepo?: string) => {
+    setApprovingIssue(issueNumber);
+    try {
+      const repoName = itemRepo ? itemRepo.split("/").pop() || repo : repo;
+      const res = await fetch(`/api/issues/${issueNumber}/resume`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          repo: repoName,
+          epic: epic || null,
+          driver: runDriver,
+        }),
+      });
+      const data = await res.json();
+      flash(
+        res.ok
+          ? `Resumed #${issueNumber} from preserved worktree (${runDriver})`
+          : data.error || "Resume failed"
+      );
+      if (res.ok) {
+        setView("agents");
+        await Promise.all([loadPlanAndStatus(), loadLogs()]);
+      }
+    } finally {
+      setApprovingIssue(null);
+    }
+  };
+
+  const handleCloseIssue = async (issueNumber: number, runNext: boolean) => {
+    setApprovingIssue(issueNumber);
+    try {
+      const res = await fetch(`/api/issues/${issueNumber}/close`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          repo,
+          comment: approvalNotes[issueNumber] || "",
+          runNext,
+        }),
+      });
+      const data = await res.json();
+      flash(
+        res.ok
+          ? `Closed #${issueNumber}${data.runStarted ? " & started next item" : ""}`
+          : data.error || "Close failed"
+      );
+      if (res.ok) {
+        setApprovalNotes((prev) => ({ ...prev, [issueNumber]: "" }));
+        await Promise.all([loadPlanAndStatus(), loadLogs(), loadShell(), loadEpics(repo, true)]);
+      }
+    } finally {
+      setApprovingIssue(null);
+    }
+  };
+
+  const handleShellSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const text = shellInput.trim();
+    if (!text || shellBusy) return;
+    setShellInput("");
+    setShellBusy(true);
+    try {
+      const res = await fetch("/api/agent/chat", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ message: text, repo, driver: shellDriver }),
+      });
+      const data = await res.json();
+      if (data.messages) setShellMessages(data.messages);
+      if (data.focus?.epic) setEpic(String(data.focus.epic));
+      await Promise.all([loadPlanAndStatus(), loadLogs()]);
+    } finally {
+      setShellBusy(false);
+    }
+  };
+
+  const repoFull = plan?.repo || `Tanver-Hasan/${repo}`;
+  const liveWorkers = status?.liveAgents?.workers || [];
+  const livePipelines = status?.liveAgents?.pipelines || [];
+  const recentSubagents = status?.liveAgents?.recentSubagents || [];
+  const activeRunsList = status?.activeRuns || (status?.activeRun ? [status.activeRun] : []);
+  const maxSlots = status?.concurrency || plan?.concurrency || 2;
+  const slotsFull = activeRunsList.length >= maxSlots;
+  const totalActiveSubagents = liveWorkers.reduce((acc, w) => acc + w.subagents.filter((s) => s.status === "running").length, 0);
+  const logIssues = Array.from(
+    new Set(logs.map((l) => (l.issue != null ? String(l.issue) : null)).filter((x): x is string => Boolean(x)))
+  );
+  const filteredLogs = logs.filter((l) => {
+    if (logFilter !== "all" && l.level !== logFilter) return false;
+    if (logIssueFilter !== "all" && String(l.issue ?? "") !== logIssueFilter) return false;
+    return true;
+  });
+  const trackedItems = [...(status?.items || [])].sort((a, b) =>
+    String(b.updatedAt || "").localeCompare(String(a.updatedAt || ""))
+  );
+  const isRunning = Boolean(status?.activeRun || liveWorkers.length > 0 || livePipelines.length > 0);
+  const epicPct = plan?.epic?.progress?.percentCompleted ?? 0;
+
+  const explainSkipReason = (s: SkippedItem) => {
+    if (s.reason === "area_overlap_with_active_worker") {
+      return `Parallel guard: shares area (${(s.conflictingAreas || []).join(", ")}) with an active worker to avoid merge conflicts.`;
+    }
+    if (s.reason === "waiting_on_dependencies") {
+      return `Blocked by open dependency: ${s.openDeps.map((d) => `#${d}`).join(", ")} must close first.`;
+    }
+    if (s.reason === "already_in_progress") {
+      return "Currently being worked on by an active factory pipeline.";
+    }
+    if (s.reason === "factory_blocked") {
+      return "Paused after exhausting retries — check Tracked Factory Runs for exact error & retry button.";
+    }
+    if (s.reason === "needs_owner_approval") {
+      return "Waiting for your architecture/product decision (approve inline in Tracked Runs or Agent Shell).";
+    }
+    return "";
+  };
+
+  return (
+    <div className="factory-canvas min-h-screen text-slate-100">
+      <a
+        href="#main-content"
+        className="skip-link fixed left-3 top-3 z-50 rounded-lg bg-blue-600 px-3 py-2 text-xs font-semibold text-white shadow-lg"
+      >
+        Skip to main content
+      </a>
+
+      {/* Top Command Bar */}
+      <header className="mobile-safe-top sticky top-0 z-30 border-b border-white/[0.08] bg-[#070b14]/90 backdrop-blur-xl shadow-[0_8px_32px_rgba(0,0,0,0.45)]">
+        <div className="mx-auto flex max-w-[1800px] flex-wrap items-center justify-between gap-2.5 px-3 py-2.5 sm:px-5 sm:py-3">
+          <div className="flex min-w-0 items-center gap-2 sm:gap-3.5">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              aria-label="Open navigation menu"
+              aria-expanded={mobileMenuOpen}
+              className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/12 bg-[#111827] text-slate-200 transition hover:border-white/25 hover:bg-[#1a243b] lg:hidden"
+            >
+              <Menu className="h-5 w-5" aria-hidden="true" />
+            </button>
+            <div
+              className="squircle relative flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-blue-500 via-indigo-500 to-violet-600 text-xs font-black tracking-tight text-white ring-1 ring-white/20 shadow-[0_0_28px_rgba(59,130,246,0.4)] sm:h-10 sm:w-10 sm:text-sm"
+              aria-hidden="true"
+            >
+              VX
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h1 className="truncate text-sm font-bold tracking-tight text-white sm:text-[15px]">VerifyX Factory</h1>
+                <span className="hidden rounded-md border border-blue-400/25 bg-blue-500/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-blue-300 sm:inline-block">
+                  Flue 2.3
+                </span>
+              </div>
+              <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-slate-400 sm:text-xs">
+                <span
+                  className={`inline-block h-2 w-2 shrink-0 rounded-full ${
+                    isRunning
+                      ? "animate-pulse bg-emerald-400 shadow-[0_0_10px_rgba(52,211,153,0.85)]"
+                      : "bg-emerald-400/80"
+                  }`}
+                  aria-hidden="true"
+                />
+                <span className="truncate">
+                  {isRunning
+                    ? `Running · ${liveWorkers.length}w${totalActiveSubagents > 0 ? ` +${totalActiveSubagents}s` : ""}`
+                    : "Subscription Mode Ready"}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {/* Mobile Quick Actions (visible < md) */}
+          <div className="flex items-center gap-1.5 md:hidden">
+            <button
+              type="button"
+              onClick={() => setMobileControlsOpen((v) => !v)}
+              aria-expanded={mobileControlsOpen}
+              className={`inline-flex min-h-9 items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-semibold transition ${
+                mobileControlsOpen
+                  ? "border-blue-400/50 bg-blue-500/20 text-blue-100"
+                  : "border-white/12 bg-[#111827] text-slate-200"
+              }`}
+            >
+              <Wrench className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Controls</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleRunNext}
+              disabled={slotsFull}
+              className="inline-flex min-h-9 items-center gap-1 rounded-lg bg-gradient-to-r from-blue-600 to-indigo-600 px-3 py-1 text-xs font-semibold text-white shadow-sm ring-1 ring-white/15 disabled:opacity-45"
+            >
+              <Play className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Run ({activeRunsList.length}/{maxSlots})</span>
+            </button>
+          </div>
+
+          <div
+            className={`${
+              mobileControlsOpen ? "flex" : "hidden"
+            } w-full flex-col gap-2 pt-1 md:flex md:w-auto md:flex-row md:flex-wrap md:items-center md:gap-2.5 md:pt-0`}
+          >
+            {/* Target Focus Cluster */}
+            <div className="flex flex-col gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.025] p-1.5 sm:flex-row sm:flex-wrap sm:items-center sm:p-1">
+              <label htmlFor="repo-select" className="sr-only">
+                Target repository
+              </label>
+              <select
+                id="repo-select"
+                value={repo}
+                onChange={(e) => {
+                  setRepo(e.target.value);
+                  setEpic("");
+                }}
+                className="control-input min-h-9 w-full rounded-lg px-2.5 py-1 text-xs font-medium sm:min-h-8 sm:w-auto"
+              >
+                {REPOS.map((r) => (
+                  <option key={r} value={r}>
+                    {r}
+                  </option>
+                ))}
+              </select>
+
+              <label htmlFor="epic-select" className="sr-only">
+                Target Epic
+              </label>
+              <select
+                id="epic-select"
+                value={epic}
+                onChange={(e) => setEpic(e.target.value)}
+                className="control-input min-h-9 w-full rounded-lg px-2.5 py-1 text-xs font-medium sm:min-h-8 sm:w-auto sm:max-w-[270px]"
+              >
+                <option value="">All queued issues (no epic)</option>
+                {(() => {
+                  const activeEpics = epics.filter((ep) => ep.progress.total > 0 && ep.progress.completed < ep.progress.total);
+                  const doneEpics = epics.filter((ep) => ep.progress.total > 0 && ep.progress.completed >= ep.progress.total);
+                  const emptyEpics = epics.filter((ep) => ep.progress.total === 0);
+                  return (
+                    <>
+                      {activeEpics.length > 0 && (
+                        <optgroup label={`Active Epics (${activeEpics.length})`}>
+                          {activeEpics.map((ep) => (
+                            <option key={ep.number} value={String(ep.number)}>
+                              ● #{ep.number} {ep.title.slice(0, 38)} ({ep.progress.completed}/{ep.progress.total})
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                      {doneEpics.length > 0 && (
+                        <optgroup label={`Completed Epics (${doneEpics.length})`}>
+                          {doneEpics.map((ep) => (
+                            <option key={ep.number} value={String(ep.number)}>
+                              ✓ [DONE] #{ep.number} {ep.title.slice(0, 32)} ({ep.progress.completed}/{ep.progress.total})
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                      {emptyEpics.length > 0 && (
+                        <optgroup label={`No Sub-Issues / Parked (${emptyEpics.length})`}>
+                          {emptyEpics.map((ep) => (
+                            <option key={ep.number} value={String(ep.number)}>
+                              ○ [0 items] #{ep.number} {ep.title.slice(0, 30)}
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
+                    </>
+                  );
+                })()}
+              </select>
+
+              <button
+                type="button"
+                onClick={handleSetFocus}
+                className="min-h-8 rounded-lg border border-white/10 bg-[#141c2e] px-2.5 py-1 text-xs font-semibold text-slate-200 transition hover:border-white/25 hover:bg-[#1c2740]"
+              >
+                Set Focus
+              </button>
+            </div>
+
+            {/* Execution Action Cluster */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => void Promise.all([loadPlanAndStatus(), loadLogs(), loadShell(), loadEpics(repo, true)])}
+                aria-label="Refresh factory data"
+                className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-white/10 bg-[#111827] px-3 py-1.5 text-xs font-semibold text-slate-200 transition hover:border-white/25 hover:bg-[#1a243b]"
+              >
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                Refresh
+              </button>
+              <label htmlFor="run-driver-select" className="sr-only">
+                Coding provider
+              </label>
+              <select
+                id="run-driver-select"
+                value={runDriver}
+                onChange={(e) => setRunDriver(e.target.value)}
+                className="control-input min-h-9 rounded-lg px-2.5 py-1.5 text-xs font-medium"
+              >
+                <option value="auto">Provider: Auto</option>
+                <option value="claude">Provider: Claude</option>
+                <option value="antigravity">Provider: Antigravity</option>
+                <option value="cursor">Provider: Cursor</option>
+                <option value="devin">Provider: Devin</option>
+              </select>
+
+              <button
+                type="button"
+                onClick={handleShepherd}
+                disabled={slotsFull}
+                className="min-h-9 rounded-lg border border-white/10 bg-[#111827] px-3 py-1.5 text-xs font-semibold text-slate-200 transition hover:border-white/25 hover:bg-[#1a243b] disabled:opacity-45"
+              >
+                Shepherd PRs
+              </button>
+              <button
+                type="button"
+                onClick={handleRunNext}
+                disabled={slotsFull}
+                className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-gradient-to-r from-blue-600 to-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-[0_4px_16px_rgba(37,99,235,0.35)] ring-1 ring-white/15 transition hover:from-blue-500 hover:to-indigo-500 disabled:opacity-45"
+              >
+                <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                Run Next ({activeRunsList.length}/{maxSlots})
+              </button>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <div className="mx-auto grid max-w-[1800px] grid-cols-1 gap-4 px-3 py-3 pb-24 sm:gap-5 sm:px-5 sm:py-5 lg:grid-cols-[248px_minmax(0,1fr)] lg:pb-6 xl:grid-cols-[248px_minmax(0,1fr)_324px]">
+        {/* Sidebar Navigation (desktop; mobile uses slide-over drawer + bottom bar) */}
+        <aside className="hidden min-w-0 flex-col gap-4 lg:flex">
+          <nav aria-label="Primary" className="panel-surface squircle flex flex-col gap-1 rounded-2xl p-2">
+            {(
+              [
+                { id: "overview", label: "SDLC & Security", icon: GitBranch, count: 7 },
+                { id: "planner", label: "Research & Plan", icon: Sparkles, count: plannerDraft?.subtasks?.length ?? plannerMessages.length },
+                { id: "backlog", label: "Build", icon: Layers, count: plan?.eligible?.length ?? 0 },
+                { id: "agents", label: "Live Agents & Logs", icon: Activity, count: liveWorkers.length + totalActiveSubagents },
+                { id: "sdlc", label: "Deploys & Maintain", icon: Workflow, count: evalsData?.lessons?.length ?? 0 },
+                { id: "security", label: "Security", icon: ShieldAlert, count: securityAudit?.totalEvents ?? 0 },
+                { id: "subscriptions", label: "Subscriptions", icon: Cpu, count: Object.keys(status?.models || {}).length || 4 },
+                { id: "shell", label: "Agent Shell", icon: Terminal, count: shellMessages.length },
+                { id: "capabilities", label: "Skills & MCP", icon: Wrench, count: (status?.skills?.length ?? 0) + (status?.mcp?.length ?? 0) },
+              ] as const
+            ).map((item) => {
+              const Icon = item.icon;
+              const active = view === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  aria-current={active ? "page" : undefined}
+                  onClick={() => setView(item.id)}
+                  className={`relative flex min-h-10 items-center justify-between gap-2.5 rounded-xl border px-3 py-2 text-left text-xs font-semibold transition ${
+                    active
+                      ? "border-blue-500/40 bg-gradient-to-r from-blue-500/20 to-indigo-500/10 text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]"
+                      : "border-transparent bg-transparent text-slate-400 hover:bg-white/[0.04] hover:text-slate-200"
+                  }`}
+                >
+                  {active && (
+                    <span
+                      className="absolute inset-y-2 left-0 hidden w-0.5 rounded-full bg-blue-400 lg:block"
+                      aria-hidden="true"
+                    />
+                  )}
+                  <span className="flex items-center gap-2.5">
+                    <Icon className={`h-4 w-4 shrink-0 ${active ? "text-blue-300" : "text-slate-500"}`} aria-hidden="true" />
+                    <span className="whitespace-nowrap">{item.label}</span>
+                  </span>
+                  <span
+                    className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold tabular-nums ${
+                      active ? "bg-blue-500/25 text-blue-200" : "bg-white/[0.06] text-slate-400"
+                    }`}
+                  >
+                    {item.count}
+                  </span>
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* Compact Runtime Summary Card */}
+          <div className="panel-surface squircle hidden rounded-2xl p-4 lg:flex lg:flex-col lg:gap-3">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Runtime</span>
+              <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" aria-hidden="true" />
+                online
+              </span>
+            </div>
+            <div className="space-y-2 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="text-slate-400">Mode</span>
+                <span className="font-mono text-slate-200">{status?.executionMode || "docker"}</span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-slate-400">Merge</span>
+                <span className="font-mono text-violet-300">{status?.mergePolicy || "auto-low-risk"}</span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-slate-400">Cron</span>
+                <span className="font-mono text-emerald-300">
+                  {status?.cron?.direct ? "$0 direct" : status?.cron?.schedule || "—"}
+                </span>
+              </div>
+            </div>
+            <div className="border-t border-white/[0.07] pt-3 text-[11px] text-slate-400">
+              <div className="font-semibold text-slate-300">Implementer chain</div>
+              <div className="mt-0.5 font-mono text-blue-300">{status?.drivers?.implementer || "—"}</div>
+              <div className="mt-2 font-semibold text-slate-300">Verifier chain</div>
+              <div className="mt-0.5 font-mono text-emerald-300">{status?.drivers?.verifier || "—"}</div>
+            </div>
+          </div>
+        </aside>
+
+        {/* Main Workspace */}
+        <main id="main-content" tabIndex={-1} className="flex flex-col gap-5 outline-none">
+          {/* Status Toast (Polite Live Region) */}
+          <div aria-live="polite" className="min-h-0">
+            {toast && (
+              <div className="flex items-center gap-2 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-xs font-medium text-emerald-200 shadow-lg">
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" aria-hidden="true" />
+                <span>{toast}</span>
+              </div>
+            )}
+          </div>
+
+          {/* VIEW 0: SDLC & SECURITY ARCHITECTURE OVERVIEW */}
+          {view === "overview" && (
+            <SdlcLiveDiagram
+              metrics={{
+                planMessages: plannerMessages.length,
+                planBusy: plannerBusy,
+                draftSubtasks: plannerDraft?.subtasks?.length ?? 0,
+                queuedCount: plan?.eligible?.length ?? 0,
+                implementingIssues: livePipelines.filter((p) => p.phase === "implementing").map((p) => p.issueNumber),
+                verifyingIssues: livePipelines
+                  .filter((p) => p.phase === "gate_a" || p.phase === "gate_b" || p.phase === "creating_pr")
+                  .map((p) => p.issueNumber),
+                securityElevatedCount: livePipelines.filter((p) => p.securityElevated).length,
+                secBlocks: (securityAudit?.secretBlocks ?? 0) + (securityAudit?.supplyChainBlocks ?? 0),
+                secPassed: securityAudit?.securityReviewsPassed ?? 0,
+                openPrIssues: (status?.trackedItems || [])
+                  .filter((it) => it.stage === "pr_open" || it.stage === "ready_for_review")
+                  .map((it) => it.prNumber || it.issueNumber),
+                deployingCount: (status?.trackedItems || []).filter((it) => it.stage === "merged").length,
+                deployedCount: (status?.trackedItems || []).filter((it) => it.stage === "deployed").length,
+                evalRuns: evalsData?.evals?.totalRuns ?? 0,
+                firstPassPct: evalsData?.evals?.firstPassRatePct ?? 0,
+                lessonsCount: evalsData?.lessons?.length ?? 0,
+                maintainDrift: Boolean(maintainReport && !maintainReport.ok),
+              }}
+              onOpenWorkspace={(step) => {
+                const map: Record<number, { target: ViewId; sectionId: string }> = {
+                  1: { target: "planner", sectionId: "sdlc-stage-plan" },
+                  2: { target: "planner", sectionId: "sdlc-stage-design" },
+                  3: { target: "backlog", sectionId: "main-content" },
+                  4: { target: "security", sectionId: "main-content" },
+                  5: { target: "backlog", sectionId: "main-content" },
+                  6: { target: "sdlc", sectionId: "sdlc-stage-deploy" },
+                  7: { target: "sdlc", sectionId: "sdlc-stage-evals" },
+                };
+                const dest = map[step];
+                if (!dest) return;
+                setView(dest.target);
+                if (step === 1) setPlannerWorkspaceTab("chat");
+                if (step === 2) {
+                  setPlannerWorkspaceTab("plan");
+                  setPlannerPreviewTab("spec");
+                }
+                window.setTimeout(() => {
+                  document.getElementById(dest.sectionId)?.scrollIntoView({ behavior: "smooth", block: "start" });
+                }, 60);
+              }}
+            />
+          )}
+
+          {/* Top KPI Strip + Active Execution Pipelines (Build view only) */}
+          {view === "backlog" && (
+          <>
+          <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
+            {/* Multi-Epic Progress Card */}
+            <div className="panel-surface-interactive squircle rounded-2xl p-4">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                  Active Epics
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <span className="rounded-full bg-blue-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-blue-300">
+                    {epics.filter((ep) => ep.progress.total > 0 && ep.progress.completed < ep.progress.total).length} active
+                  </span>
+                  <Layers className="h-3.5 w-3.5 text-blue-400" aria-hidden="true" />
+                </div>
+              </div>
+              <div className="mt-2 flex items-baseline justify-between gap-2">
+                <span className="truncate font-mono text-lg font-bold tracking-tight text-white tabular-nums">
+                  {plan?.epic ? `#${plan.epic.number} ${plan.epic.title.slice(0, 34)}` : "All Queued"}
+                </span>
+                <span className="shrink-0 font-mono text-xs font-semibold tabular-nums text-emerald-300">
+                  {plan?.epic?.progress
+                    ? `${plan.epic.progress.completed}/${plan.epic.progress.total} (${epicPct}%)`
+                    : `${plan?.eligible?.length ?? 0} ready`}
+                </span>
+              </div>
+              <progress
+                value={epicPct}
+                max={100}
+                aria-label="Epic completion progress"
+                className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full [&::-moz-progress-bar]:bg-emerald-400 [&::-webkit-progress-bar]:bg-slate-800/90 [&::-webkit-progress-value]:bg-gradient-to-r [&::-webkit-progress-value]:from-blue-500 [&::-webkit-progress-value]:to-emerald-400"
+              />
+              {(() => {
+                const openActiveEpics = epics.filter(
+                  (ep) => ep.progress.total > 0 && ep.progress.completed < ep.progress.total
+                );
+                if (openActiveEpics.length <= 1) return null;
+                return (
+                  <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                    {openActiveEpics.slice(0, 6).map((ep) => {
+                      const isCur = String(ep.number) === String(epic);
+                      return (
+                        <button
+                          key={ep.number}
+                          type="button"
+                          onClick={() => setEpic(String(ep.number))}
+                          title={ep.title}
+                          className={`rounded-md border px-2 py-0.5 font-mono text-[10px] font-semibold transition ${
+                            isCur
+                              ? "border-blue-400/60 bg-blue-500/20 text-blue-200"
+                              : "border-white/10 bg-white/[0.03] text-slate-400 hover:border-white/25 hover:text-slate-200"
+                          }`}
+                        >
+                          #{ep.number} ({ep.progress.completed}/{ep.progress.total})
+                        </button>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
+            </div>
+
+            <div className="panel-surface-interactive squircle rounded-2xl p-4">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Live Pipelines</span>
+                <Activity className={`h-3.5 w-3.5 ${livePipelines.length > 0 ? "text-emerald-400" : "text-slate-500"}`} aria-hidden="true" />
+              </div>
+              <div className="mt-2 flex items-baseline gap-2 tabular-nums">
+                <span className="font-mono text-xl font-bold tracking-tight text-white">
+                  {livePipelines.length}/{plan?.concurrency || 4}
+                </span>
+                <span className="text-[11px] text-slate-400">slots ·</span>
+                <span className="font-mono text-base font-bold text-violet-300">{liveWorkers.length}</span>
+                <span className="text-[11px] text-slate-400">LLMs ·</span>
+                <span className="font-mono text-base font-bold text-cyan-300">{totalActiveSubagents}</span>
+                <span className="text-[11px] text-slate-400">sub</span>
+              </div>
+              <div className="mt-2 truncate text-xs text-slate-400">
+                {livePipelines[0]
+                  ? `#${livePipelines[0].issueNumber}: ${livePipelines[0].currentStep}`
+                  : liveWorkers[0]
+                    ? `${liveWorkers[0].driver}/${liveWorkers[0].model} · ${liveWorkers[0].currentAction}`
+                    : `Idle — ready for up to ${plan?.concurrency || 4} parallel issues`}
+              </div>
+            </div>
+          </div>
+
+          {/* LIVE PIPELINE STEPPER BANNER (visible whenever any issue is actively executing) */}
+          {livePipelines.length > 0 && (() => {
+            const activeSelectedPipeline =
+              livePipelines.find((p) => p.key === selectedPipelineKey) || livePipelines[0];
+            const selectedIssueStr = String(activeSelectedPipeline.issueNumber);
+            const selectedPipelineWorkers = liveWorkers.filter(
+              (w) =>
+                w.issueNumber === activeSelectedPipeline.issueNumber ||
+                (w.issueNumber == null && livePipelines.length === 1)
+            );
+            const selectedPipelineLogs = logs
+              .filter((entry) => String(entry.issue ?? "") === selectedIssueStr)
+              .slice(-200);
+
+            return (
+            <section className="squircle rounded-2xl border border-emerald-500/30 bg-gradient-to-b from-[#0d161b] to-[#0a0f18] p-5 shadow-[inset_0_1px_0_rgba(255,255,255,0.05),0_12px_36px_rgba(0,0,0,0.4)]">
+              <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <span className="relative flex h-2.5 w-2.5" aria-hidden="true">
+                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                    <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-emerald-400" />
+                  </span>
+                  <h2 className="text-xs font-bold uppercase tracking-wider text-emerald-200">
+                    Active Execution Pipelines
+                  </h2>
+                  <span className="rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold tabular-nums text-emerald-200">
+                    {livePipelines.length}/{maxSlots} slots
+                  </span>
+                </div>
+                <span className="text-xs text-slate-400">
+                  Click any pipeline card to view its dedicated logs &amp; live worker output
+                </span>
+              </div>
+              <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-2">
+                {livePipelines.map((p) => {
+                  const stages = [
+                    { id: "implementing", label: "1. Implement" },
+                    { id: "gate_a", label: "2. Gate A" },
+                    { id: "gate_b", label: "3. Gate B" },
+                    { id: "creating_pr", label: "4. Open PR" },
+                  ] as const;
+                  const curIdx = stages.findIndex((s) => s.id === p.phase);
+                  const isSelected = activeSelectedPipeline.key === p.key;
+                  const selectThis = () => {
+                    setSelectedPipelineKey(p.key);
+                    setLogIssueFilter(String(p.issueNumber));
+                  };
+                  return (
+                    <div
+                      key={p.key}
+                      role="button"
+                      tabIndex={0}
+                      aria-pressed={isSelected}
+                      onClick={selectThis}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          selectThis();
+                        }
+                      }}
+                      className={`cursor-pointer rounded-xl border p-4 text-left transition ${
+                        isSelected
+                          ? "border-emerald-400/75 bg-[#0a131a] ring-1 ring-emerald-400/50 shadow-[0_0_24px_rgba(16,185,129,0.14)]"
+                          : "border-white/[0.08] bg-[#080c14] hover:border-white/20 hover:bg-[#0b111c]"
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <span className="truncate text-sm font-semibold text-white" title={`#${p.issueNumber} ${p.title}`}>
+                              #{p.issueNumber} {p.title}
+                            </span>
+                            {isSelected && (
+                              <span className="shrink-0 rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-emerald-300">
+                                Inspecting
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs text-slate-400">
+                            <span className="truncate">{p.repo}</span>
+                            {p.activeDriver && (
+                              <span className="inline-flex max-w-full items-center gap-1 truncate rounded-md border border-violet-500/35 bg-violet-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-violet-200">
+                                <Bot className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                <span className="truncate">{p.activeDriver}/{p.activeModel || "default"}</span>
+                              </span>
+                            )}
+                            {p.securityElevated && (
+                              <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-emerald-200">
+                                <ShieldAlert className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                Gate B-Sec
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div
+                        title={p.currentStep}
+                        className="active-gate-glow mt-2.5 flex items-center gap-2 rounded-lg border border-emerald-400/45 bg-emerald-500/10 px-2.5 py-1.5 font-mono text-[11px] font-semibold text-emerald-200"
+                      >
+                        <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-300" aria-hidden="true" />
+                        <span className="min-w-0 truncate">{p.currentStep}</span>
+                      </div>
+
+                      <div className="mt-3.5 grid grid-cols-4 gap-2">
+                        {stages.map((st, idx) => {
+                          const isDone = idx < curIdx;
+                          const isActive = idx === curIdx;
+                          const cls = isActive
+                            ? "active-gate-glow border-emerald-400/70 bg-emerald-500/20 text-emerald-100"
+                            : isDone
+                              ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300/90"
+                              : "border-white/[0.07] bg-white/[0.02] text-slate-500";
+                          return (
+                            <div
+                              key={st.id}
+                              className={`flex items-center justify-center gap-1.5 rounded-lg border px-2 py-1.5 text-[11px] font-semibold tracking-tight transition ${cls}`}
+                            >
+                              {isActive && (
+                                <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
+                                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                                  <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-300" />
+                                </span>
+                              )}
+                              {isDone && <span aria-hidden="true">✓</span>}
+                              <span className="truncate">{st.label}</span>
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      {(p.reworkNote || (p.gateBDefects && p.gateBDefects.length > 0)) && (
+                        <div className="mt-3 rounded-xl border border-amber-500/35 bg-amber-500/[0.08] p-3 text-xs">
+                          <div className="flex items-center gap-1.5 font-semibold text-amber-200">
+                            <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-300" aria-hidden="true" />
+                            <span>{p.reworkNote || "Gate B fixing defects — will re-verify Gate A"}</span>
+                          </div>
+                          {p.gateBSummary && (
+                            <p className="mt-1 text-[11px] leading-relaxed text-amber-100/85">
+                              {p.gateBSummary}
+                            </p>
+                          )}
+                          {p.gateBDefects && p.gateBDefects.length > 0 && (
+                            <ul className="mt-2 space-y-1" role="list">
+                              {p.gateBDefects.map((d, i) => (
+                                <li key={`${d.file || "defect"}-${i}`} className="flex items-start gap-2 text-[11px] text-slate-200">
+                                  <span className="mt-0.5 shrink-0 rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-amber-200">
+                                    {d.severity}
+                                  </span>
+                                  <span className="min-w-0">
+                                    {d.file && <code className="mr-1.5 text-amber-300">{d.file}</code>}
+                                    {d.issue}
+                                  </span>
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      )}
+
+                      {p.checks.length > 0 && (
+                        <div className="mt-3 flex flex-wrap gap-1.5 border-t border-white/[0.07] pt-3">
+                          {p.checks.map((ck) => {
+                            const cls =
+                              ck.status === "running"
+                                ? "active-gate-glow border-emerald-400/75 bg-emerald-500/20 text-emerald-100"
+                                : ck.status === "passed"
+                                  ? "border-emerald-500/30 bg-emerald-500/[0.08] text-emerald-300"
+                                  : ck.status === "failed"
+                                    ? "border-rose-500/50 bg-rose-500/15 text-rose-200"
+                                    : "border-white/[0.07] bg-white/[0.02] text-slate-500";
+                            return (
+                              <span
+                                key={ck.name}
+                                className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-mono text-[11px] tabular-nums ${cls}`}
+                              >
+                                {ck.status === "running" ? (
+                                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-300" aria-hidden="true" />
+                                ) : ck.status === "passed" ? (
+                                  <span aria-hidden="true">✓</span>
+                                ) : ck.status === "failed" ? (
+                                  <span aria-hidden="true">✗</span>
+                                ) : (
+                                  <span aria-hidden="true">·</span>
+                                )}
+                                <span>{ck.name}</span>
+                                {ck.durationMs != null && (
+                                  <span className="opacity-75">{(ck.durationMs / 1000).toFixed(1)}s</span>
+                                )}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Isolated Live Logs & Worker Stream for the Selected Pipeline */}
+              <div className="mt-4 rounded-xl border border-white/[0.08] bg-[#06090f] p-3.5">
+                <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <span className="font-bold text-emerald-300">
+                      Pipeline #{activeSelectedPipeline.issueNumber} Live Stream
+                    </span>
+                    {activeSelectedPipeline.activeDriver && (
+                      <span className="rounded bg-violet-500/15 px-2 py-0.5 font-mono text-[11px] text-violet-200">
+                        {activeSelectedPipeline.activeDriver}/{activeSelectedPipeline.activeModel || "default"}
+                      </span>
+                    )}
+                    <span className="text-[11px] text-slate-400">
+                      {selectedPipelineLogs.length} events
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLogIssueFilter(selectedIssueStr);
+                      setView("agents");
+                    }}
+                    className="rounded-lg border border-white/10 bg-[#141c2e] px-2.5 py-1 text-[11px] font-semibold text-slate-200 hover:bg-[#1a243b]"
+                  >
+                    Open Full Logs for #{activeSelectedPipeline.issueNumber}
+                  </button>
+                </div>
+
+                {selectedPipelineWorkers.length > 0 && (
+                  <div className="mb-2.5 flex flex-wrap items-center gap-2 rounded-lg border border-blue-500/20 bg-blue-500/[0.06] px-3 py-1.5 text-[11px]">
+                    <span className="font-semibold text-blue-200">
+                      {selectedPipelineWorkers[0].driver}/{selectedPipelineWorkers[0].model} ({selectedPipelineWorkers[0].role})
+                    </span>
+                    <span className="truncate font-mono text-cyan-300">
+                      {selectedPipelineWorkers[0].currentAction}
+                    </span>
+                  </div>
+                )}
+
+                <div className="factory-scroll max-h-[320px] space-y-1 overflow-y-auto font-mono text-[11px] leading-relaxed">
+                  {selectedPipelineLogs.length === 0 ? (
+                    <div className="py-4 text-center text-slate-500">
+                      Waiting for log events from #{activeSelectedPipeline.issueNumber}…
+                    </div>
+                  ) : (
+                    selectedPipelineLogs.map((entry, idx) => {
+                      const time = String(entry.ts || "").slice(11, 19);
+                      const { badges, message } = formatLogSummary(entry);
+                      const lvlColor =
+                        entry.level === "error"
+                          ? "text-rose-400"
+                          : entry.level === "warn"
+                            ? "text-amber-300"
+                            : "text-blue-400";
+                      const msgColor =
+                        entry.level === "error"
+                          ? "text-rose-200"
+                          : entry.level === "warn"
+                            ? "text-amber-200/90"
+                            : entry.event === "worker_thinking"
+                              ? "italic text-slate-400"
+                              : entry.event === "worker_tool"
+                                ? "text-cyan-300"
+                                : entry.event === "worker_tool_done"
+                                  ? "text-emerald-300/90"
+                                  : "text-slate-300";
+                      return (
+                        <div key={`${entry.ts}-${idx}`} className="grid grid-cols-[60px_42px_1fr] items-baseline gap-2 rounded px-1 py-0.5 hover:bg-white/[0.03]">
+                          <span className="tabular-nums text-slate-500">{time}</span>
+                          <span className={`font-bold uppercase ${lvlColor}`}>{entry.level}</span>
+                          <div className="min-w-0 break-words">
+                            <span className="font-semibold text-slate-100">{entry.event}</span>
+                            {badges.map((b, bi) => (
+                              <span
+                                key={`${b}-${bi}`}
+                                className="ml-1.5 inline-block rounded bg-white/[0.07] px-1.5 py-0.5 text-[10px] font-semibold text-slate-200"
+                              >
+                                {b}
+                              </span>
+                            ))}
+                            {message && <span className={`ml-2 ${msgColor}`}>{message}</span>}
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            </section>
+            );
+          })()}
+          </>
+          )}
+
+          {/* VIEW 1: BACKLOG & TRACKED RUNS */}
+          {view === "backlog" && (
+            <div className="grid grid-cols-1 gap-5 xl:grid-cols-2">
+              {/* Eligible Backlog + Skipped */}
+              <div className="flex flex-col gap-5">
+                <section className="panel-surface squircle rounded-2xl p-5">
+                  <div className="mb-3 flex items-center justify-between">
+                    <h2 className="text-xs font-bold uppercase tracking-wider text-slate-300">Eligible Backlog</h2>
+                    <span className="rounded-full border border-blue-500/35 bg-blue-500/15 px-2.5 py-0.5 text-xs font-semibold text-blue-300">
+                      {plan?.eligible?.length ?? 0} ready
+                    </span>
+                  </div>
+                  <ul className="factory-scroll flex max-h-[380px] flex-col gap-2.5 overflow-y-auto pr-1" role="list">
+                    {(plan?.eligible || []).length === 0 ? (
+                      <li className="rounded-xl border border-dashed border-white/10 p-5 text-center text-xs text-slate-400">
+                        No eligible subtasks right now.
+                      </li>
+                    ) : (
+                      (plan?.eligible || []).map((item) => (
+                        <li
+                          key={item.number}
+                          className="rounded-xl border border-white/[0.07] bg-[#121827] p-3.5 transition hover:border-white/15"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <a
+                              href={`https://github.com/${repoFull}/issues/${item.number}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-100 hover:text-blue-300"
+                            >
+                              <span>#{item.number} {item.title}</span>
+                              <ExternalLink className="h-3.5 w-3.5 shrink-0 opacity-60" aria-hidden="true" />
+                            </a>
+                            <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${stageBadgeClass(item.tier)}`}>
+                              {item.tier}
+                            </span>
+                          </div>
+                          <div className="mt-2 flex flex-wrap gap-1.5">
+                            {item.labels.map((l) => (
+                              <span key={l} className="rounded-md bg-white/[0.06] px-2 py-0.5 text-[11px] text-slate-400">
+                                {l}
+                              </span>
+                            ))}
+                          </div>
+                        </li>
+                      ))
+                    )}
+                  </ul>
+                </section>
+
+                <section className="panel-surface squircle rounded-2xl p-5">
+                  <div className="mb-3 flex items-center justify-between">
+                    <h2 className="text-xs font-bold uppercase tracking-wider text-slate-300">Skipped / Waiting</h2>
+                    <span className="rounded-full border border-amber-500/35 bg-amber-500/15 px-2.5 py-0.5 text-xs font-semibold text-amber-300">
+                      {plan?.skipped?.length ?? 0}
+                    </span>
+                  </div>
+                  <ul className="factory-scroll flex max-h-[280px] flex-col gap-2.5 overflow-y-auto pr-1" role="list">
+                    {(plan?.skipped || []).length === 0 ? (
+                      <li className="rounded-xl border border-dashed border-white/10 p-4 text-center text-xs text-slate-400">
+                        None skipped.
+                      </li>
+                    ) : (
+                      (plan?.skipped || []).map((s) => (
+                        <li key={s.number} className="rounded-xl border border-white/[0.07] bg-[#121827] p-3">
+                          <div className="flex items-start justify-between gap-2">
+                            <a
+                              href={`https://github.com/${repoFull}/issues/${s.number}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-xs font-semibold text-slate-200 hover:text-blue-300"
+                            >
+                              #{s.number} {s.title}
+                            </a>
+                            <span className="shrink-0 rounded-full border border-amber-500/35 bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-300">
+                              {s.reason}
+                            </span>
+                          </div>
+                          {explainSkipReason(s) && (
+                            <div className="mt-1.5 text-[11px] text-slate-400">
+                              {explainSkipReason(s)}
+                            </div>
+                          )}
+                        </li>
+                      ))
+                    )}
+                  </ul>
+                </section>
+              </div>
+
+              {/* Tracked Factory Runs with Reasons & Inline Approvals */}
+              <section className="panel-surface squircle rounded-2xl p-5">
+                <div className="mb-3 flex items-center justify-between">
+                  <h2 className="text-xs font-bold uppercase tracking-wider text-slate-300">Tracked Factory Runs</h2>
+                  <span className="rounded-full border border-white/10 bg-white/[0.05] px-2.5 py-0.5 text-xs font-semibold text-slate-300">
+                    {trackedItems.length} tracked
+                  </span>
+                </div>
+                <ul className="factory-scroll flex max-h-[700px] flex-col gap-3 overflow-y-auto pr-1" role="list">
+                  {trackedItems.length === 0 ? (
+                    <li className="rounded-xl border border-dashed border-white/10 p-6 text-center text-xs text-slate-400">
+                      No runs tracked yet. Click &ldquo;Run Next Subtask&rdquo; to start.
+                    </li>
+                  ) : (
+                    trackedItems.map((it) => {
+                      const needsAction = it.stage === "needs_owner_approval" || it.stage === "blocked";
+                      return (
+                        <li key={`${it.repo}#${it.issueNumber}`} className="rounded-xl border border-white/[0.08] bg-[#121827] p-4">
+                          <div className="flex items-start justify-between gap-2">
+                            <a
+                              href={`https://github.com/${it.repo}/issues/${it.issueNumber}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-sm font-semibold text-white hover:text-blue-300"
+                            >
+                              #{it.issueNumber} {it.title}
+                            </a>
+                            <span className={`shrink-0 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${stageBadgeClass(it.stage)}`}>
+                              {it.stage}
+                            </span>
+                          </div>
+
+                          <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-slate-400">
+                            {it.lastDriver && (
+                              <span className="inline-flex items-center gap-1 rounded-full border border-violet-500/35 bg-violet-500/15 px-2 py-0.5 text-[11px] font-semibold text-violet-200">
+                                <Bot className="h-3 w-3" aria-hidden="true" />
+                                {it.lastDriver}{it.lastModel ? `/${it.lastModel}` : ""}
+                              </span>
+                            )}
+                            {it.branch && (
+                              <span className="inline-flex items-center gap-1 font-mono text-[11px] text-blue-300">
+                                <GitBranch className="h-3 w-3" aria-hidden="true" />
+                                {it.branch}
+                              </span>
+                            )}
+                            {it.prUrl && (
+                              <a href={it.prUrl} target="_blank" rel="noopener noreferrer" className="font-semibold text-emerald-300 hover:underline">
+                                PR #{it.prNumber}
+                              </a>
+                            )}
+                          </div>
+
+                          {it.reason && (
+                            <div className="mt-3 rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs leading-relaxed text-rose-100 whitespace-pre-wrap">
+                              <div className="mb-1 flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-rose-300">
+                                <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />
+                                Details
+                              </div>
+                              {it.reason}
+                            </div>
+                          )}
+
+                          {["implementing", "gate_a_passed", "paused_rate_limit"].includes(it.stage) &&
+                            !livePipelines.some((p) => p.issueNumber === it.issueNumber) && (
+                              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/[0.08] px-3 py-2 text-xs">
+                                <span className="text-amber-200">
+                                  Interrupted — worktree &amp; checkpoint preserved
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={approvingIssue === it.issueNumber || slotsFull}
+                                  onClick={() => void handleResumeIssue(it.issueNumber, it.repo)}
+                                  className="inline-flex min-h-8 items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-45"
+                                >
+                                  <Play className="h-3 w-3" aria-hidden="true" />
+                                  Resume ({runDriver === "auto" ? "Auto" : runDriver})
+                                </button>
+                              </div>
+                            )}
+
+                          {needsAction && (
+                            <div className="mt-3 border-t border-white/[0.08] pt-3">
+                              <label
+                                htmlFor={`approval-${it.issueNumber}`}
+                                className="mb-1.5 block text-xs font-semibold text-slate-300"
+                              >
+                                Owner approval / instructions for #{it.issueNumber}
+                              </label>
+                              <textarea
+                                id={`approval-${it.issueNumber}`}
+                                value={approvalNotes[it.issueNumber] || ""}
+                                onChange={(e) =>
+                                  setApprovalNotes((prev) => ({ ...prev, [it.issueNumber]: e.target.value }))
+                                }
+                                placeholder="Enter decisions or instructions (posted to GitHub & sent to the coding LLM)..."
+                                className="min-h-[64px] w-full resize-y rounded-lg border border-white/10 bg-[#090d16] p-2.5 text-xs text-slate-100 placeholder:text-slate-500"
+                              />
+                              <div className="mt-2 flex flex-wrap justify-end gap-2">
+                                <button
+                                  type="button"
+                                  disabled={approvingIssue === it.issueNumber}
+                                  onClick={() => void handleCloseIssue(it.issueNumber, false)}
+                                  className="min-h-8 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-1.5 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/20 disabled:opacity-50"
+                                >
+                                  Close Issue
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={approvingIssue === it.issueNumber}
+                                  onClick={() => void handleCloseIssue(it.issueNumber, true)}
+                                  className="min-h-8 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                                >
+                                  Close &amp; Run Next
+                                </button>
+                                {!/already merged|in-repository deliverables/i.test(it.reason || "") && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      disabled={approvingIssue === it.issueNumber}
+                                      onClick={() => void handleApprove(it.issueNumber, false)}
+                                      className="min-h-8 rounded-lg border border-white/15 bg-[#182136] px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-[#202c46] disabled:opacity-50"
+                                    >
+                                      Approve &amp; Queue
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={approvingIssue === it.issueNumber}
+                                      onClick={() => void handleApprove(it.issueNumber, true)}
+                                      className="min-h-8 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
+                                    >
+                                      Approve &amp; Run ({runDriver === "auto" ? "Auto" : runDriver})
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+                          )}
+                        </li>
+                      );
+                    })
+                  )}
+                </ul>
+              </section>
+            </div>
+          )}
+
+          {/* VIEW 2: LIVE AGENTS, SUBAGENTS & TERMINAL LOGS */}
+          {view === "agents" && (
+            <div id="sdlc-stage-build" className="scroll-mt-24 grid grid-cols-1 gap-5 xl:grid-cols-[0.9fr_1.3fr]">
+              <section className="panel-surface squircle rounded-2xl p-5">
+                <div className="mb-3 flex items-center justify-between">
+                  <h2 className="text-xs font-bold uppercase tracking-wider text-slate-300">
+                    Active Workers &amp; Subagents (stream-json)
+                  </h2>
+                  <span className="rounded-full border border-violet-500/35 bg-violet-500/15 px-2.5 py-0.5 text-xs font-semibold text-violet-200">
+                    {liveWorkers.length} live
+                  </span>
+                </div>
+
+                {liveWorkers.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-white/10 p-6 text-center text-xs text-slate-400">
+                    No active worker containers right now. When a worker spawns internal subagents (Claude Agent/Task, Antigravity subagents), they appear live in this tree.
+                  </div>
+                ) : (
+                  <ul className="flex flex-col gap-3" role="tree" aria-label="Active workers and subagents">
+                    {liveWorkers.map((w) => (
+                      <li key={w.id} role="treeitem" aria-expanded={true} className="rounded-xl border border-blue-500/30 bg-blue-500/[0.07] p-3.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="flex items-center gap-2 text-xs font-bold text-white">
+                            <Workflow className="h-4 w-4 text-blue-400" aria-hidden="true" />
+                            {w.driver}/{w.model} · {w.role}
+                          </span>
+                          <span className="rounded-full bg-blue-500/20 px-2 py-0.5 font-mono text-[11px] text-blue-200">
+                            {w.currentAction}
+                          </span>
+                        </div>
+                        {w.activity && w.activity.length > 0 && (
+                          <div className="factory-scroll mt-2.5 max-h-[210px] space-y-1.5 overflow-y-auto rounded-lg border border-white/[0.06] bg-[#070b13] p-2.5 text-[11px]">
+                            {w.activity.slice(-12).map((act, i) => (
+                              <div key={`${act.ts}-${i}`} className="flex items-start gap-2 leading-snug">
+                                <span className="shrink-0 font-mono text-[10px] text-slate-500">
+                                  {act.ts.slice(11, 19)}
+                                </span>
+                                {act.kind === "thinking" ? (
+                                  <span className="italic text-slate-400">💭 {act.text}</span>
+                                ) : act.kind === "tool" ? (
+                                  <span className="font-mono text-cyan-300">
+                                    ⚙ {act.text}{act.detail ? <span className="text-slate-400"> {act.detail}</span> : null}
+                                  </span>
+                                ) : act.kind === "subagent" ? (
+                                  <span className="font-semibold text-violet-300">
+                                    ↳ {act.text}{act.detail ? ` — ${act.detail}` : ""}
+                                  </span>
+                                ) : (
+                                  <span className="text-slate-200">{act.text}</span>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                        {w.subagents.length > 0 && (
+                          <ul className="mt-2.5 space-y-2 border-l border-violet-500/40 pl-3" role="group">
+                            {w.subagents.map((s) => (
+                              <li key={s.id} role="treeitem" className="rounded-lg bg-[#0b101b] p-2.5 text-xs">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-semibold text-violet-200">
+                                    ↳ {s.role} ({s.toolName})
+                                  </span>
+                                  <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${stageBadgeClass(s.status)}`}>
+                                    {s.status}
+                                  </span>
+                                </div>
+                                {s.description && <p className="mt-1 text-[11px] text-slate-400">{s.description}</p>}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+
+                {recentSubagents.length > 0 && (
+                  <div className="mt-5">
+                    <h3 className="mb-2 text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                      Recent Subagents ({recentSubagents.length})
+                    </h3>
+                    <ul className="factory-scroll flex max-h-[240px] flex-col gap-2 overflow-y-auto pr-1" role="list">
+                      {recentSubagents
+                        .slice()
+                        .reverse()
+                        .map((s) => (
+                          <li key={s.id} className="rounded-lg border border-white/[0.07] bg-[#121827] p-2.5 text-xs">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-semibold text-slate-200">
+                                {s.driver} → {s.role}
+                              </span>
+                              <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${stageBadgeClass(s.status)}`}>
+                                {s.status}
+                              </span>
+                            </div>
+                            {s.description && <p className="mt-1 text-[11px] text-slate-400">{s.description}</p>}
+                          </li>
+                        ))}
+                    </ul>
+                  </div>
+                )}
+              </section>
+
+              <section className="panel-surface squircle rounded-2xl p-5">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-xs font-bold uppercase tracking-wider text-slate-300">Live Factory Logs</h2>
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    {logIssues.length > 0 && (
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setLogIssueFilter("all")}
+                          className={`rounded-md px-2 py-1 text-[11px] font-semibold ${
+                            logIssueFilter === "all" ? "bg-violet-600 text-white" : "bg-white/[0.06] text-slate-400 hover:text-white"
+                          }`}
+                        >
+                          All issues
+                        </button>
+                        {logIssues.map((iss) => (
+                          <button
+                            key={iss}
+                            type="button"
+                            onClick={() => setLogIssueFilter(iss)}
+                            className={`rounded-md px-2 py-1 text-[11px] font-semibold ${
+                              logIssueFilter === iss ? "bg-violet-600 text-white" : "bg-white/[0.06] text-slate-400 hover:text-white"
+                            }`}
+                          >
+                            #{iss}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    {(["all", "info", "warn", "error"] as const).map((lvl) => (
+                      <button
+                        key={lvl}
+                        type="button"
+                        onClick={() => setLogFilter(lvl)}
+                        className={`rounded-md px-2 py-1 text-[11px] font-semibold uppercase ${
+                          logFilter === lvl ? "bg-blue-600 text-white" : "bg-white/[0.06] text-slate-400 hover:text-white"
+                        }`}
+                      >
+                        {lvl}
+                      </button>
+                    ))}
+                    <label htmlFor="autoscroll-toggle" className="inline-flex cursor-pointer items-center gap-1.5 text-slate-300">
+                      <input
+                        id="autoscroll-toggle"
+                        type="checkbox"
+                        checked={autoScroll}
+                        onChange={(e) => setAutoScroll(e.target.checked)}
+                      />
+                      Auto-scroll
+                    </label>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await fetch("/api/logs/clear", { method: "POST" });
+                        await loadLogs();
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.05] px-2 py-1 text-[11px] font-semibold text-slate-300 hover:bg-white/10"
+                    >
+                      <Trash2 className="h-3 w-3" aria-hidden="true" />
+                      Clear
+                    </button>
+                  </div>
+                </div>
+
+                <div
+                  ref={logBoxRef}
+                  className="factory-scroll h-[520px] overflow-y-auto rounded-xl border border-white/[0.08] bg-[#06090f] p-3 font-mono text-xs leading-relaxed"
+                >
+                  {filteredLogs.length === 0 ? (
+                    <div className="p-6 text-center text-slate-500">No log events matching filter.</div>
+                  ) : (
+                    filteredLogs.map((entry, idx) => {
+                      const time = String(entry.ts || "").slice(11, 19);
+                      const { badges, message } = formatLogSummary(entry);
+                      const lvlColor =
+                        entry.level === "error"
+                          ? "text-rose-400"
+                          : entry.level === "warn"
+                            ? "text-amber-300"
+                            : "text-blue-400";
+                      const msgColor =
+                        entry.level === "error"
+                          ? "text-rose-200"
+                          : entry.level === "warn"
+                            ? "text-amber-200/90"
+                            : entry.event === "worker_thinking"
+                              ? "italic text-slate-400"
+                              : entry.event === "worker_tool"
+                                ? "text-cyan-300"
+                                : entry.event === "worker_tool_done"
+                                  ? "text-emerald-300/90"
+                                  : "text-slate-300";
+                      return (
+                        <div key={`${entry.ts}-${idx}`} className="grid grid-cols-[64px_44px_1fr] items-baseline gap-2 rounded px-1.5 py-1 hover:bg-white/[0.03]">
+                          <span className="tabular-nums text-slate-500">{time}</span>
+                          <span className={`font-bold uppercase ${lvlColor}`}>{entry.level}</span>
+                          <div className="min-w-0 break-words">
+                            <span className="font-semibold text-slate-100">{entry.event}</span>
+                            {badges.map((b, bi) => (
+                              <span
+                                key={`${b}-${bi}`}
+                                className="ml-1.5 inline-block rounded bg-white/[0.07] px-1.5 py-0.5 text-[10px] font-semibold text-slate-200"
+                              >
+                                {b}
+                              </span>
+                            ))}
+                            {message && <span className={`ml-2 ${msgColor}`}>{message}</span>}
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </section>
+            </div>
+          )}
+
+          {/* VIEW 3: AGENT SHELL & APPROVALS */}
+          {view === "shell" && (
+            <section className="squircle flex flex-col gap-4 rounded-2xl border border-white/[0.08] bg-[#0d121d] p-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-bold text-white">Subscription Agent Shell</h2>
+                  <p className="text-xs text-slate-400">
+                    Talk directly to the exact LLM coding your issue ($0 metered API) or run{" "}
+                    <code className="text-blue-300">/focus epic 1128</code>,{" "}
+                    <code className="text-blue-300">/focus issue 538</code>,{" "}
+                    <code className="text-blue-300">/approve 538 &lt;decision&gt;</code>.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <label htmlFor="shell-driver" className="text-xs font-medium text-slate-400">
+                    LLM
+                  </label>
+                  <select
+                    id="shell-driver"
+                    value={shellDriver}
+                    onChange={(e) => setShellDriver(e.target.value)}
+                    className="min-h-9 rounded-lg border border-white/10 bg-[#121827] px-3 py-1.5 text-xs font-semibold text-slate-100"
+                  >
+                    <option value="auto">Auto (exact coding LLM → failover)</option>
+                    <option value="claude">Claude Code</option>
+                    <option value="antigravity">Antigravity Pro</option>
+                    <option value="cursor">Cursor CLI</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                {[
+                  { label: "Focus Epic #541", cmd: "/focus epic 541" },
+                  { label: "Focus Epic #1128", cmd: "/focus epic 1128" },
+                  { label: "Audit #537 status", cmd: "Summarize what is left on #537 in this repo." },
+                ].map((chip) => (
+                  <button
+                    key={chip.label}
+                    type="button"
+                    onClick={() => setShellInput(chip.cmd)}
+                    className="rounded-full border border-white/10 bg-white/[0.04] px-3 py-1 text-xs text-slate-300 hover:border-blue-500/40 hover:text-white"
+                  >
+                    {chip.label}
+                  </button>
+                ))}
+              </div>
+
+              <div
+                ref={chatBoxRef}
+                className="factory-scroll flex h-[430px] flex-col gap-3 overflow-y-auto rounded-xl border border-white/[0.08] bg-[#06090f] p-4 text-xs"
+              >
+                {shellMessages.length === 0 ? (
+                  <div className="my-auto text-center text-slate-500">
+                    Ask your subscription agent anything about <span className="font-mono text-slate-300">{repoFull}</span>, or run a <span className="font-mono text-blue-300">/focus</span> or <span className="font-mono text-emerald-300">/approve</span> command.
+                  </div>
+                ) : (
+                  shellMessages.map((m, idx) => (
+                    <div
+                      key={`${m.ts}-${idx}`}
+                      className={`max-w-[90%] whitespace-pre-wrap break-words rounded-xl px-3.5 py-2.5 leading-relaxed ${
+                        m.role === "user"
+                          ? "self-end bg-blue-600/25 border border-blue-500/40 text-blue-50"
+                          : m.role === "system"
+                            ? "self-start bg-emerald-500/10 border border-emerald-500/30 text-emerald-200"
+                            : "self-start bg-[#121827] border border-white/[0.08] text-slate-100"
+                      }`}
+                    >
+                      <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                        {m.role} {m.driver ? `· ${m.driver}` : ""}
+                      </div>
+                      {m.text}
+                    </div>
+                  ))
+                )}
+              </div>
+
+              <form onSubmit={handleShellSubmit} className="flex flex-wrap gap-2">
+                <label htmlFor="shell-input" className="sr-only">
+                  Message or command for Agent Shell
+                </label>
+                <input
+                  id="shell-input"
+                  type="text"
+                  value={shellInput}
+                  onChange={(e) => setShellInput(e.target.value)}
+                  placeholder="Ask agent, or type: /focus epic 1128 · /focus issue 538 · /approve 538 <decision>"
+                  className="min-h-10 min-w-[240px] flex-1 rounded-xl border border-white/10 bg-[#090d16] px-3.5 py-2 text-xs text-slate-100 placeholder:text-slate-500"
+                />
+                <button
+                  type="submit"
+                  disabled={shellBusy || !shellInput.trim()}
+                  className="inline-flex min-h-10 items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-45"
+                >
+                  <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                  {shellBusy ? "Thinking..." : "Send"}
+                </button>
+              </form>
+            </section>
+          )}
+
+          {/* VIEW 4: INTERACTIVE FRONTIER RESEARCH & PLANNING STUDIO (FLAT TAB ARCHITECTURE) */}
+          {view === "planner" && (
+            <div className="flex flex-col gap-4">
+              {/* Top Middle Workspace Tab Bar */}
+              <div
+                role="tablist"
+                aria-label="Research and Planning workspace tabs"
+                className="panel-surface squircle flex flex-wrap items-center justify-between gap-2 rounded-2xl p-2"
+              >
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={plannerWorkspaceTab === "chat"}
+                    onClick={() => setPlannerWorkspaceTab("chat")}
+                    className={`inline-flex min-h-9 items-center gap-2 rounded-xl border px-3.5 py-1.5 text-xs font-semibold transition ${
+                      plannerWorkspaceTab === "chat"
+                        ? "border-violet-500/45 bg-gradient-to-r from-violet-500/20 to-indigo-500/15 text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]"
+                        : "border-transparent text-slate-400 hover:bg-white/[0.04] hover:text-slate-200"
+                    }`}
+                  >
+                    <Sparkles className="h-3.5 w-3.5 text-violet-300" aria-hidden="true" />
+                    <span>Interactive Research &amp; Architecture Chat</span>
+                    <span className="rounded-full bg-white/[0.08] px-2 py-0.5 font-mono text-[10px] tabular-nums text-slate-200">
+                      {plannerMessages.length}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={plannerWorkspaceTab === "plan"}
+                    onClick={() => setPlannerWorkspaceTab("plan")}
+                    className={`inline-flex min-h-9 items-center gap-2 rounded-xl border px-3.5 py-1.5 text-xs font-semibold transition ${
+                      plannerWorkspaceTab === "plan"
+                        ? "border-emerald-500/45 bg-gradient-to-r from-emerald-500/20 to-teal-500/15 text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]"
+                        : "border-transparent text-slate-400 hover:bg-white/[0.04] hover:text-slate-200"
+                    }`}
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5 text-emerald-300" aria-hidden="true" />
+                    <span>Draft Plan &amp; Owner Approval</span>
+                    <span
+                      className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                        plannerPublished?.epic
+                          ? "bg-emerald-500/25 text-emerald-200"
+                          : plannerDraft
+                            ? "bg-amber-500/25 text-amber-200"
+                            : "bg-white/[0.08] text-slate-400"
+                      }`}
+                    >
+                      {plannerPublished?.epic
+                        ? `#${plannerPublished.epic.number}`
+                        : plannerDraft
+                          ? `${plannerDraft.subtasks?.length ?? 0} ready`
+                          : "empty"}
+                    </span>
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={plannerBusy || (plannerMessages.length === 0 && !plannerDraft)}
+                  onClick={async () => {
+                    await fetch(`/api/planner/chat?repo=${encodeURIComponent(repo)}`, { method: "DELETE" });
+                    setPlannerMessages([]);
+                    setPlannerDraft(null);
+                    setPlannerPublished(null);
+                    setPlannerWorkspaceTab("chat");
+                    flash("Started a new research session");
+                  }}
+                  className="rounded-lg border border-white/10 bg-[#141c2e] px-2.5 py-1.5 text-[11px] font-semibold text-slate-300 transition hover:border-white/25 hover:bg-[#1c2740] disabled:opacity-40"
+                >
+                  New Session
+                </button>
+              </div>
+
+              {/* TAB 1: Full-Width Slack-Style Interactive Research Chat */}
+              {plannerWorkspaceTab === "chat" && (
+                <PlannerSlackChat
+                  repo={repo}
+                  messages={plannerMessages}
+                  input={plannerInput}
+                  onInputChange={setPlannerInput}
+                  onSend={sendPlannerMessage}
+                  busy={plannerBusy}
+                  frontierDriver={plannerFrontier.driver}
+                  frontierModel={plannerFrontier.model}
+                  hasDraft={Boolean(plannerDraft)}
+                  draftSubtaskCount={plannerDraft?.subtasks?.length ?? 0}
+                  onOpenDraftTab={() => setPlannerWorkspaceTab("plan")}
+                />
+              )}
+
+              {/* TAB 2: Full-Width Draft Plan Review & Human Approval Gate */}
+              {plannerWorkspaceTab === "plan" && (
+              <section id="sdlc-stage-design" role="tabpanel" className="scroll-mt-24 panel-surface squircle flex min-h-[640px] flex-col overflow-hidden rounded-2xl">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] px-5 py-3.5">
+                  <div>
+                    <h2 className="text-xs font-bold uppercase tracking-wider text-slate-100">
+                      Draft Plan &amp; Owner Approval
+                    </h2>
+                    <p className="mt-0.5 text-[11px] text-slate-400">
+                      Review proposed Epic, subtasks, <code className="text-slate-300">intent.md</code> &amp; <code className="text-slate-300">spec.md</code> before creating GitHub issues.
+                    </p>
+                  </div>
+                  <span
+                    className={`rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${
+                      plannerPublished?.epic
+                        ? stageBadgeClass("completed")
+                        : plannerDraft
+                          ? stageBadgeClass("needs_owner_approval")
+                          : "border-white/10 bg-white/[0.04] text-slate-400"
+                    }`}
+                  >
+                    {plannerPublished?.epic
+                      ? `Published #${plannerPublished.epic.number}`
+                      : plannerDraft
+                        ? "Ready for Approval"
+                        : "Awaiting Draft"}
+                  </span>
+                </div>
+
+                {!plannerDraft ? (
+                  <div className="flex flex-1 flex-col items-center justify-center p-6 text-center">
+                    <div className="max-w-xs space-y-2">
+                      <p className="text-xs font-semibold text-slate-300">No draft plan generated yet</p>
+                      <p className="text-[11px] text-slate-500">
+                        Chat with the researcher on the left until you align on an approach, then click <strong>Draft Epic &amp; Subtasks Plan</strong> to review and approve it here.
+                      </p>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <div className="border-b border-white/[0.07] bg-white/[0.02] px-5 py-3">
+                      <div className="text-xs font-bold text-white">{plannerDraft.epic?.title}</div>
+                      <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
+                        <span>{plannerDraft.subtasks?.length ?? 0} atomic subtasks</span>
+                        {plannerDraft.driver && (
+                          <span className="font-mono text-violet-300">
+                            · {plannerDraft.driver}/{plannerDraft.model || "frontier"}
+                          </span>
+                        )}
+                      </div>
+                      <div className="mt-2.5 flex items-center gap-1.5">
+                        {(
+                          [
+                            { id: "subtasks", label: `Subtasks (${plannerDraft.subtasks?.length ?? 0})` },
+                            { id: "intent", label: "intent.md" },
+                            { id: "spec", label: "spec.md" },
+                          ] as const
+                        ).map((t) => (
+                          <button
+                            key={t.id}
+                            type="button"
+                            onClick={() => setPlannerPreviewTab(t.id)}
+                            className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
+                              plannerPreviewTab === t.id
+                                ? "border-violet-500/40 bg-violet-500/20 text-violet-200"
+                                : "border-white/10 bg-white/[0.03] text-slate-400 hover:text-slate-200"
+                            }`}
+                          >
+                            {t.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="factory-scroll flex-1 overflow-y-auto p-4 text-xs">
+                      {plannerPreviewTab === "subtasks" && (
+                        <ul className="space-y-2.5" role="list">
+                          {(plannerDraft.subtasks || []).map((st, idx) => {
+                            const pub = plannerPublished?.subtasks?.find((p) => p.id === st.id || p.title === st.title);
+                            return (
+                              <li
+                                key={`${st.id || idx}-${st.title}`}
+                                className="rounded-xl border border-white/[0.08] bg-[#111827]/90 p-3"
+                              >
+                                <div className="flex items-start justify-between gap-2">
+                                  <div className="font-semibold text-slate-100">
+                                    <span className="mr-1.5 font-mono text-violet-300">{st.id || `S${idx + 1}`}</span>
+                                    {st.title}
+                                  </div>
+                                  {pub?.url && (
+                                    <a
+                                      href={pub.url}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      className="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] font-semibold text-emerald-300 hover:underline"
+                                    >
+                                      #{pub.number}
+                                      <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                                    </a>
+                                  )}
+                                </div>
+                                {st.depends_on && st.depends_on.length > 0 && (
+                                  <div className="mt-1 font-mono text-[10px] text-amber-300">
+                                    Depends on: {st.depends_on.join(", ")}
+                                  </div>
+                                )}
+                                {st.body && (
+                                  <details className="mt-2">
+                                    <summary className="cursor-pointer text-[11px] text-slate-400 hover:text-slate-200">
+                                      View full issue spec &amp; acceptance criteria
+                                    </summary>
+                                    <div className="mt-2 whitespace-pre-wrap rounded-lg bg-[#080c14] p-2.5 text-[11px] text-slate-300">
+                                      {st.body}
+                                    </div>
+                                  </details>
+                                )}
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
+                      {plannerPreviewTab === "intent" && (
+                        <div className="whitespace-pre-wrap rounded-xl border border-white/[0.07] bg-[#080c14] p-3.5 text-[11px] leading-relaxed text-slate-300">
+                          {plannerDraft.intent_md || "No intent.md provided in this draft."}
+                        </div>
+                      )}
+                      {plannerPreviewTab === "spec" && (
+                        <div className="whitespace-pre-wrap rounded-xl border border-white/[0.07] bg-[#080c14] p-3.5 text-[11px] leading-relaxed text-slate-300">
+                          {plannerDraft.spec_md || "No spec.md provided in this draft."}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Explicit Approval Action Footer */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.08] bg-[#080c14]/90 px-4 py-3">
+                      {plannerPublished?.epic?.url ? (
+                        <a
+                          href={plannerPublished.epic.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-300 hover:underline"
+                        >
+                          <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                          Published Epic #{plannerPublished.epic.number} ({plannerPublished.subtasks?.length ?? 0} subtasks)
+                          <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                        </a>
+                      ) : (
+                        <span className="text-[11px] text-slate-400">
+                          Want changes? Ask in chat on the left before approving.
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        disabled={plannerPublishing || plannerBusy || Boolean(plannerPublished?.epic)}
+                        onClick={() => void handleApprovePublishPlan()}
+                        className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-gradient-to-r from-emerald-600 to-teal-600 px-4 py-1.5 text-xs font-semibold text-white shadow-[0_4px_16px_rgba(16,185,129,0.3)] ring-1 ring-white/15 transition hover:from-emerald-500 hover:to-teal-500 disabled:opacity-45"
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        {plannerPublishing
+                          ? "Publishing to GitHub..."
+                          : plannerPublished?.epic
+                            ? "Approved & Published"
+                            : "Approve & Publish to GitHub"}
+                      </button>
+                    </div>
+                  </>
+                )}
+              </section>
+              )}
+            </div>
+          )}
+
+          {/* VIEW 5: DEPLOYS, EVALS & MAINTAIN */}
+          {view === "sdlc" && (
+            <div className="flex flex-col gap-5">
+
+              {/* Phase 5: Post-Merge Deployment Watcher */}
+              <section id="sdlc-stage-deploy" className="scroll-mt-24 panel-surface squircle rounded-2xl p-5">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="rounded-md border border-blue-500/35 bg-blue-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-blue-300">
+                        PHASE 5
+                      </span>
+                      <h2 className="text-xs font-bold uppercase tracking-wider text-slate-100">
+                        Post-Merge Deployment Watcher &amp; Live Canary
+                      </h2>
+                    </div>
+                    <p className="mt-1 text-xs text-slate-400">
+                      Automatically tracks <code className="text-slate-200">deploy*</code> workflows on <code className="text-slate-200">main</code> after every PR merge and runs live canary probes before advancing.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleShepherd}
+                    className="rounded-lg border border-white/10 bg-[#141c2e] px-3 py-1.5 text-[11px] font-semibold text-slate-200 transition hover:border-white/25 hover:bg-[#1a243b]"
+                  >
+                    Poll Deploys Now
+                  </button>
+                </div>
+                {(() => {
+                  const deployTracked = (status?.trackedItems || []).filter((it) =>
+                    ["merged", "deploy_failed", "deployed"].includes(it.stage)
+                  );
+                  if (deployTracked.length === 0) {
+                    return (
+                      <p className="rounded-xl border border-dashed border-white/10 p-3.5 text-center text-xs text-slate-400">
+                        No merged PRs awaiting or recently verified for deployment yet.
+                      </p>
+                    );
+                  }
+                  return (
+                    <ul className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3" role="list">
+                      {deployTracked.slice(0, 6).map((it) => (
+                        <li
+                          key={`${it.repo}#${it.issueNumber}`}
+                          className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-[#121827]/90 px-3 py-2.5 text-xs"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-mono font-semibold text-slate-100">
+                              #{it.issueNumber}{it.prNumber ? ` · PR #${it.prNumber}` : ""}
+                            </div>
+                            <div className="truncate text-[11px] text-slate-400">{it.title || it.repo}</div>
+                          </div>
+                          <span
+                            className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                              it.stage === "deployed"
+                                ? stageBadgeClass("completed")
+                                : it.stage === "deploy_failed"
+                                  ? stageBadgeClass("failed")
+                                  : stageBadgeClass("running")
+                            }`}
+                          >
+                            {it.stage === "merged" ? "deploying" : it.stage.replaceAll("_", " ")}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  );
+                })()}
+              </section>
+
+              <div className="grid grid-cols-1 gap-5 xl:grid-cols-2">
+                {/* Phase 6: Production Control Bands & Maintain Monitor */}
+                <section id="sdlc-stage-maintain" className="scroll-mt-24 panel-surface squircle rounded-2xl p-5">
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h2 className="text-xs font-bold uppercase tracking-wider text-slate-200">
+                        Phase 6 · Maintain Control Bands (<code className="text-emerald-300">bands.yaml</code>)
+                      </h2>
+                      <p className="mt-0.5 text-xs text-slate-400">
+                        Max latency: {evalsData?.bands?.maxLatencyMs ?? 2500}ms · Auto-files remediation issues on drift
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={maintainBusy}
+                        onClick={async () => {
+                          setMaintainBusy(true);
+                          try {
+                            const res = await fetch("/api/maintain/check", {
+                              method: "POST",
+                              headers: { "content-type": "application/json" },
+                              body: JSON.stringify({ repo, autoCreateIssues: false }),
+                            });
+                            const data = await res.json();
+                            if (res.ok) setMaintainReport(data);
+                            flash(res.ok ? (data.ok ? "All production control bands PASS" : "Control band breach detected") : data.error || "Check failed");
+                          } finally {
+                            setMaintainBusy(false);
+                          }
+                        }}
+                        className="rounded-lg border border-white/10 bg-[#141c2e] px-2.5 py-1.5 text-[11px] font-semibold text-slate-200 hover:bg-[#1a243b] disabled:opacity-50"
+                      >
+                        {maintainBusy ? "Probing..." : "Run Live Check"}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={maintainBusy}
+                        onClick={async () => {
+                          setMaintainBusy(true);
+                          try {
+                            const res = await fetch("/api/maintain/check", {
+                              method: "POST",
+                              headers: { "content-type": "application/json" },
+                              body: JSON.stringify({ repo, autoCreateIssues: true }),
+                            });
+                            const data = await res.json();
+                            if (res.ok) setMaintainReport(data);
+                            flash(res.ok ? `Maintain check complete (${data.createdIssues?.length ?? 0} issues filed)` : data.error || "Check failed");
+                          } finally {
+                            setMaintainBusy(false);
+                          }
+                        }}
+                        className="rounded-lg bg-emerald-600 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                      >
+                        Check &amp; Auto-File Drift
+                      </button>
+                    </div>
+                  </div>
+                  {maintainReport ? (
+                    <ul className="space-y-2" role="list">
+                      {maintainReport.reports.map((r) => (
+                        <li key={r.service} className="flex items-center justify-between rounded-xl border border-white/[0.07] bg-[#121827] px-3 py-2.5 text-xs">
+                          <span className="font-mono font-semibold text-slate-100">{r.service}</span>
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono text-[11px] text-slate-400">{r.durationMs}ms</span>
+                            <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${r.verdict === "PASS" ? stageBadgeClass("completed") : stageBadgeClass("failed")}`}>
+                              {r.verdict}
+                            </span>
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="rounded-xl border border-dashed border-white/10 p-4 text-center text-xs text-slate-400">
+                      Click <strong>Run Live Check</strong> to probe live deployed services against <code className="text-slate-300">config/bands.yaml</code>.
+                    </p>
+                  )}
+                </section>
+
+                {/* Phase 4: Factory Evals & Cross-Issue Lessons */}
+                <section id="sdlc-stage-evals" className="scroll-mt-24 panel-surface squircle rounded-2xl p-5">
+                  <div className="mb-3 flex items-center justify-between gap-2">
+                    <h2 className="text-xs font-bold uppercase tracking-wider text-slate-200">
+                      Phase 4 · Factory Evals &amp; Learned Repo Lessons
+                    </h2>
+                    <button
+                      type="button"
+                      onClick={() => void loadEvals()}
+                      className="rounded-lg border border-white/10 bg-[#141c2e] px-2.5 py-1 text-[11px] font-semibold text-slate-200 hover:bg-[#1a243b]"
+                    >
+                      Refresh
+                    </button>
+                  </div>
+                  <div className="mb-3 grid grid-cols-4 gap-2 text-center">
+                    <div className="rounded-lg border border-white/[0.07] bg-[#121827] p-2">
+                      <div className="text-base font-bold text-white">{evalsData?.evals?.totalRuns ?? 0}</div>
+                      <div className="text-[10px] text-slate-400">Runs</div>
+                    </div>
+                    <div className="rounded-lg border border-white/[0.07] bg-[#121827] p-2">
+                      <div className="text-base font-bold text-emerald-300">{evalsData?.evals?.firstPassRatePct ?? 0}%</div>
+                      <div className="text-[10px] text-slate-400">1st Pass</div>
+                    </div>
+                    <div className="rounded-lg border border-white/[0.07] bg-[#121827] p-2">
+                      <div className="text-base font-bold text-amber-300">{evalsData?.evals?.totalGateBDefectsCaught ?? 0}</div>
+                      <div className="text-[10px] text-slate-400">Gate B Catches</div>
+                    </div>
+                    <div className="rounded-lg border border-white/[0.07] bg-[#121827] p-2">
+                      <div className="text-base font-bold text-blue-300">{evalsData?.evals?.avgDurationSec ?? 0}s</div>
+                      <div className="text-[10px] text-slate-400">Avg Time</div>
+                    </div>
+                  </div>
+                  <div className="text-[11px] font-semibold text-slate-300">Auto-Injected Repo Lessons ({evalsData?.lessons?.length ?? 0})</div>
+                  {(evalsData?.lessons?.length ?? 0) === 0 ? (
+                    <p className="mt-1.5 rounded-lg border border-dashed border-white/10 p-3 text-xs text-slate-500">
+                      Lessons will populate automatically as Gate A &amp; Gate B catch recurring patterns.
+                    </p>
+                  ) : (
+                    <ul className="factory-scroll mt-2 max-h-[220px] space-y-1.5 overflow-y-auto pr-1" role="list">
+                      {(evalsData?.lessons ?? []).map((l) => (
+                        <li key={l.id} className="rounded-lg border border-white/[0.07] bg-[#121827] px-3 py-2 text-[11px] text-slate-200">
+                          <span className="mr-1.5 rounded bg-violet-500/20 px-1.5 py-0.5 font-mono text-[10px] text-violet-200">
+                            {l.source}{l.count > 1 ? ` ×${l.count}` : ""}
+                          </span>
+                          {l.rule}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </section>
+              </div>
+
+              {/* Enterprise Agent Security Posture & Audit Trail */}
+              <section className="panel-surface squircle rounded-2xl p-5">
+                <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="rounded-md border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
+                        5-LAYER SECURITY
+                      </span>
+                      <h2 className="text-xs font-bold uppercase tracking-wider text-slate-100">
+                        Enterprise Coding Agent Security &amp; Audit Trail
+                      </h2>
+                    </div>
+                    <p className="mt-1 text-xs text-slate-400">
+                      Hardened containers, non-overridable managed policy, 0-token secret &amp; VoidZero/pnpm supply-chain guard, and Cloudflare + VerifyX Gate B-Sec skills.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 font-mono text-[11px]">
+                    <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-emerald-300">
+                      Sec PASS: {securityAudit?.securityReviewsPassed ?? 0}
+                    </span>
+                    <span className="rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-0.5 text-amber-300">
+                      Secret/Supply Blocks: {(securityAudit?.secretBlocks ?? 0) + (securityAudit?.supplyChainBlocks ?? 0)}
+                    </span>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 gap-2.5 text-xs md:grid-cols-2 xl:grid-cols-4">
+                  <div className="rounded-xl border border-white/[0.07] bg-[#111827]/90 p-3">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Container Sandbox</div>
+                    <div className="mt-1 font-mono text-[11px] text-emerald-300">
+                      {securityAudit?.controls?.containerHardening || "--cap-drop=ALL · no-new-privileges · pids-limit=256"}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-white/[0.07] bg-[#111827]/90 p-3">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Managed Policy</div>
+                    <div className="mt-1 font-mono text-[11px] text-blue-300">
+                      {securityAudit?.controls?.managedPolicy || "/etc/claude-code/managed-settings.json (ro)"}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-white/[0.07] bg-[#111827]/90 p-3">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Supply-Chain Guard</div>
+                    <div className="mt-1 font-mono text-[11px] text-amber-300">
+                      {securityAudit?.controls?.supplyChainGuard || "pnpm-workspace.yaml · .npmrc · lifecycle scripts"}
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-white/[0.07] bg-[#111827]/90 p-3">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Gate B-Sec Skills</div>
+                    <div className="mt-1 font-mono text-[11px] text-violet-300">
+                      {(securityAudit?.controls?.securitySkills || ["cloudflare-security-review", "security-audit", "threat-model-review"]).join(" · ")}
+                    </div>
+                  </div>
+                </div>
+                {(securityAudit?.recent?.length ?? 0) > 0 && (
+                  <div className="mt-3.5 border-t border-white/[0.07] pt-3">
+                    <div className="mb-2 text-[11px] font-semibold text-slate-300">Recent Security Audit Events</div>
+                    <ul className="factory-scroll max-h-[160px] space-y-1.5 overflow-y-auto pr-1 text-[11px]" role="list">
+                      {(securityAudit?.recent ?? []).slice(0, 10).map((ev, idx) => (
+                        <li
+                          key={`${ev.ts}-${idx}`}
+                          className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-[#0e1422] px-3 py-1.5"
+                        >
+                          <div className="flex items-center gap-2 truncate">
+                            <span className="font-mono text-[10px] text-slate-500">{ev.ts.slice(11, 19)}</span>
+                            {ev.issue && <span className="font-mono font-semibold text-blue-300">#{ev.issue}</span>}
+                            <span className="truncate font-mono text-slate-200">{ev.event}</span>
+                          </div>
+                          <span
+                            className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                              ev.event === "gate_a_sec_blocked" || ev.passed === false
+                                ? stageBadgeClass("failed")
+                                : stageBadgeClass("completed")
+                            }`}
+                          >
+                            {ev.event === "gate_a_sec_blocked" ? "BLOCKED" : ev.passed ? "PASS" : "FAIL"}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </section>
+            </div>
+          )}
+
+          {/* VIEW 6: SECURITY PIPELINE, MANUAL SECURITY REVIEW & AUDIT TRAIL */}
+          {view === "security" && (
+            <SecurityCenterView
+              repo={repo}
+              securityAudit={securityAudit}
+              secPrInput={secPrInput}
+              onSecPrInputChange={setSecPrInput}
+              secScopeInput={secScopeInput}
+              onSecScopeInputChange={setSecScopeInput}
+              secSelectedDrivers={secSelectedDrivers}
+              onSecSelectedDriversChange={setSecSelectedDrivers}
+              secReviewBusy={secReviewBusy}
+              secReviewResult={secReviewResult}
+              onRefreshAudit={loadEvals}
+              onRunAudit={async () => {
+                setSecReviewBusy(true);
+                try {
+                  const res = await fetch("/api/security/review", {
+                    method: "POST",
+                    headers: { "content-type": "application/json" },
+                    body: JSON.stringify({
+                      repo,
+                      prNumber: secPrInput.trim() || null,
+                      scope: secScopeInput.trim(),
+                      drivers: secSelectedDrivers,
+                    }),
+                  });
+                  const data = await res.json();
+                  if (res.ok) {
+                    setSecReviewResult(data);
+                    flash(`Security review complete: ${data.verdict} (${data.driver})`);
+                    await loadEvals();
+                  } else {
+                    flash(data.error || "Security review failed");
+                  }
+                } finally {
+                  setSecReviewBusy(false);
+                }
+              }}
+            />
+          )}
+
+          {/* VIEW 7: DEDICATED SUBSCRIPTIONS & LLM PROVIDERS */}
+          {view === "subscriptions" && (
+            <section className="panel-surface squircle rounded-2xl p-5">
+              <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <Cpu className="h-4 w-4 text-violet-400" aria-hidden="true" />
+                    <h2 className="text-xs font-bold uppercase tracking-wider text-slate-200">
+                      Flat-Rate Subscriptions, Model Tiers &amp; Cooldowns
+                    </h2>
+                  </div>
+                  <p className="mt-1 text-xs text-slate-400">
+                    Claude Opus is checked first; parallel tasks automatically distribute across all healthy providers ($0 metered API).
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  {Object.keys(status?.cooldowns || {}).length > 0 && (
+                    <button
+                      type="button"
+                      disabled={clearingCooldown !== null || probingDrivers}
+                      onClick={() => void clearCooldown("all")}
+                      className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-xs font-semibold text-amber-100 hover:bg-amber-500/20 disabled:opacity-50"
+                    >
+                      {clearingCooldown === "all" ? "Ending…" : "End All Cooldowns"}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={probingDrivers || clearingCooldown !== null}
+                    onClick={async () => {
+                      setProbingDrivers(true);
+                      try {
+                        const res = await fetch("/api/drivers/probe", { method: "POST" });
+                        flash(res.ok ? "Probed all subscriptions for live quota" : "Probe failed");
+                        await Promise.all([loadPlanAndStatus(), loadLogs()]);
+                      } finally {
+                        setProbingDrivers(false);
+                      }
+                    }}
+                    className="rounded-lg bg-gradient-to-r from-violet-600 to-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm hover:from-violet-500 hover:to-indigo-500 disabled:opacity-50"
+                  >
+                    {probingDrivers ? "Checking Limits..." : "Check Limits"}
+                  </button>
+                </div>
+              </div>
+              <ul className="grid grid-cols-1 gap-3.5 md:grid-cols-2" role="list">
+                {Object.entries(status?.models || {}).map(([name, tiers]) => {
+                  const cd = status?.cooldowns?.[name];
+                  const health = status?.driverHealth?.[name];
+                  const badgeLabel = cd
+                    ? `cooldown (${cd.reason})`
+                    : health?.status || "ready";
+                  const badgeStyle =
+                    health?.status === "unconfigured"
+                      ? stageBadgeClass("unconfigured")
+                      : cd || health?.status === "rate_limited" || health?.status === "auth_error"
+                        ? stageBadgeClass("blocked")
+                        : stageBadgeClass("connected");
+                  return (
+                    <li key={name} className="rounded-xl border border-white/[0.08] bg-[#111827]/90 p-4">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-bold capitalize text-white">{name}</span>
+                        <span className={`rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${badgeStyle}`}>
+                          {badgeLabel}
+                        </span>
+                      </div>
+                      {health?.detail && (
+                        <div className="mt-1.5 text-xs text-slate-400">{health.detail}</div>
+                      )}
+                      <div className="mt-3 space-y-1 rounded-lg bg-[#080c14] p-2.5 font-mono text-[11px] text-slate-300">
+                        <div>high: <span className="text-rose-300">{tiers.high}</span></div>
+                        <div>std:  <span className="text-blue-300">{tiers.standard}</span></div>
+                        <div>fast: <span className="text-emerald-300">{tiers.fast}</span></div>
+                      </div>
+                      {cd && (
+                        <div className="mt-3 flex items-center justify-between gap-2 border-t border-white/[0.07] pt-2.5">
+                          <span className="text-xs text-amber-200/90">
+                            Expires in: <time dateTime={cd.until}>{formatCooldownRemaining(cd.until)}</time>
+                          </span>
+                          <button
+                            type="button"
+                            disabled={clearingCooldown !== null}
+                            onClick={() => void clearCooldown(name)}
+                            className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-1 text-xs font-semibold text-amber-100 hover:bg-amber-500/20 disabled:opacity-50"
+                          >
+                            {clearingCooldown === name ? "Ending…" : "End cooldown"}
+                          </button>
+                        </div>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            </section>
+          )}
+
+          {/* VIEW 8: SKILLS & MCP SERVERS */}
+          {view === "capabilities" && (
+            <div className="grid grid-cols-1 gap-5 xl:grid-cols-2">
+              <section className="panel-surface squircle rounded-2xl p-5">
+                <div className="mb-3 flex items-center gap-2">
+                  <Sparkles className="h-4 w-4 text-emerald-400" aria-hidden="true" />
+                  <h2 className="text-xs font-bold uppercase tracking-wider text-slate-300">Loaded Skills</h2>
+                </div>
+                <ul className="flex flex-col gap-2.5" role="list">
+                  {(status?.skills || []).map((s) => (
+                    <li key={s.name} className="rounded-xl border border-white/[0.07] bg-[#121827] p-3.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-white">{s.name}</span>
+                        <span className="rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                          {s.source}
+                        </span>
+                      </div>
+                      <p className="mt-1.5 text-xs text-slate-400">{s.description}</p>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+
+              <section className="panel-surface squircle rounded-2xl p-5">
+                <div className="mb-3 flex items-center gap-2">
+                  <Wrench className="h-4 w-4 text-blue-400" aria-hidden="true" />
+                  <h2 className="text-xs font-bold uppercase tracking-wider text-slate-300">MCP Servers</h2>
+                </div>
+                <ul className="flex flex-col gap-2.5" role="list">
+                  {(status?.mcp || []).map((m) => (
+                    <li key={m.name} className="rounded-xl border border-white/[0.07] bg-[#121827] p-3.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-white">{m.name}</span>
+                        <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${stageBadgeClass(m.status)}`}>
+                          {m.status}
+                        </span>
+                      </div>
+                      <div className="mt-1.5 font-mono text-[11px] text-blue-300">{m.url}</div>
+                      <div className="mt-1 text-[11px] text-slate-400">{m.auth}</div>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            </div>
+          )}
+        </main>
+
+        {/* Right Rail: Live Queue & Completed Tracker (collapsed by default) */}
+        <aside aria-label="Queue and completed items" className="flex flex-col gap-4">
+          <details className="factory-accordion panel-surface squircle rounded-2xl p-4">
+            <summary className="factory-accordion-summary rounded-lg py-0.5 text-[11px] font-bold uppercase tracking-wider text-slate-300 transition hover:text-white">
+              <span className="flex flex-1 items-center justify-between gap-2">
+                <span>Queue &amp; Progress</span>
+                <span className="rounded-full bg-white/[0.06] px-2 py-0.5 text-[11px] font-semibold tabular-nums text-slate-300">
+                  {(plan?.completed?.length ?? plan?.closedCount ?? 0)}/{plan?.epic?.progress?.total ?? ((plan?.eligible?.length ?? 0) + (plan?.skipped?.length ?? 0) + (plan?.closedCount ?? 0))}
+                </span>
+              </span>
+            </summary>
+
+            <div className="mt-3 space-y-2.5">
+              {/* Active / Running */}
+              {livePipelines.length > 0 && (
+                <details className="factory-accordion rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2">
+                  <summary className="factory-accordion-summary text-[11px] font-semibold text-emerald-300">
+                    <span className="flex flex-1 items-center justify-between gap-2">
+                      <span className="flex items-center gap-1.5">
+                        <span className="h-2 w-2 rounded-full bg-emerald-400" aria-hidden="true" />
+                        Running Now
+                      </span>
+                      <span className="tabular-nums">{livePipelines.length}</span>
+                    </span>
+                  </summary>
+                  <ul className="mt-2 space-y-1.5" role="list">
+                    {livePipelines.map((p) => (
+                      <li
+                        key={p.key}
+                        className="active-gate-glow rounded-xl border border-emerald-400/50 bg-emerald-500/10 px-3 py-2 text-xs"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono font-semibold text-emerald-200">#{p.issueNumber}</span>
+                          <span className="truncate font-mono text-[10px] text-emerald-300">{p.phase}</span>
+                        </div>
+                        <div className="mt-0.5 line-clamp-2 text-[11px] text-slate-200">{p.title}</div>
+                        {p.activeDriver && (
+                          <div className="mt-1 font-mono text-[10px] text-violet-300">
+                            {p.activeDriver}/{p.activeModel || "default"}
+                          </div>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+
+              {/* In Queue (Eligible Next) */}
+              <details className="factory-accordion rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2">
+                <summary className="factory-accordion-summary text-[11px] font-semibold text-blue-300">
+                  <span className="flex flex-1 items-center justify-between gap-2">
+                    <span>In Queue (Ready)</span>
+                    <span className="tabular-nums">{plan?.eligible?.length ?? 0}</span>
+                  </span>
+                </summary>
+                <div className="mt-2">
+                  {(plan?.eligible?.length ?? 0) === 0 ? (
+                    <p className="rounded-lg border border-white/[0.05] bg-white/[0.02] px-2.5 py-2 text-[11px] text-slate-500">
+                      No eligible items ready right now.
+                    </p>
+                  ) : (
+                    <ul className="space-y-1.5" role="list">
+                      {(plan?.eligible ?? []).map((item) => (
+                        <li
+                          key={item.number}
+                          className="rounded-xl border border-blue-500/25 bg-blue-500/[0.06] px-3 py-2 text-xs"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <a
+                              href={`https://github.com/${plan?.repo}/issues/${item.number}`}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="font-mono font-semibold text-blue-300 hover:underline"
+                            >
+                              #{item.number}
+                            </a>
+                            <span className="rounded-full bg-blue-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-blue-200">
+                              {item.tier}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 line-clamp-2 text-[11px] text-slate-200">{item.title}</div>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </details>
+
+              {/* Waiting / Blocked */}
+              {(plan?.skipped?.length ?? 0) > 0 && (
+                <details className="factory-accordion rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2">
+                  <summary className="factory-accordion-summary text-[11px] font-semibold text-amber-300">
+                    <span className="flex flex-1 items-center justify-between gap-2">
+                      <span>Waiting / Blocked</span>
+                      <span className="tabular-nums">{plan?.skipped?.length ?? 0}</span>
+                    </span>
+                  </summary>
+                  <ul className="mt-2 space-y-1.5" role="list">
+                    {(plan?.skipped ?? []).map((item) => (
+                      <li
+                        key={item.number}
+                        className="rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2 text-xs"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <a
+                            href={`https://github.com/${plan?.repo}/issues/${item.number}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="font-mono font-semibold text-slate-300 hover:text-white hover:underline"
+                          >
+                            #{item.number}
+                          </a>
+                          <span className="truncate rounded-full bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-300">
+                            {item.openDeps?.length ? `waits #${item.openDeps.join(", #")}` : item.reason.replaceAll("_", " ")}
+                          </span>
+                        </div>
+                        <div className="mt-0.5 line-clamp-2 text-[11px] text-slate-400">{item.title}</div>
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+
+              {/* Completed */}
+              <details className="factory-accordion rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2">
+                <summary className="factory-accordion-summary text-[11px] font-semibold text-emerald-300">
+                  <span className="flex flex-1 items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5">
+                      <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+                      Completed
+                    </span>
+                    <span className="tabular-nums">{plan?.completed?.length ?? plan?.closedCount ?? 0}</span>
+                  </span>
+                </summary>
+                <div className="mt-2">
+                  {(plan?.completed?.length ?? 0) === 0 ? (
+                    <p className="rounded-lg border border-white/[0.05] bg-white/[0.02] px-2.5 py-2 text-[11px] text-slate-500">
+                      No completed items in this view yet.
+                    </p>
+                  ) : (
+                    <ul className="factory-scroll max-h-[380px] space-y-1.5 overflow-y-auto pr-1" role="list">
+                      {(plan?.completed ?? []).map((item) => (
+                        <li
+                          key={item.number}
+                          className="rounded-xl border border-emerald-500/20 bg-emerald-500/[0.05] px-3 py-2 text-xs"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <a
+                              href={item.url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1 font-mono font-semibold text-emerald-300 hover:underline"
+                            >
+                              <CheckCircle2 className="h-3 w-3 shrink-0" aria-hidden="true" />
+                              #{item.number}
+                            </a>
+                            <ExternalLink className="h-3 w-3 shrink-0 text-slate-500" aria-hidden="true" />
+                          </div>
+                          <div className="mt-0.5 line-clamp-2 text-[11px] text-slate-300">{item.title}</div>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </details>
+            </div>
+          </details>
+        </aside>
+      </div>
+
+      {/* Mobile Slide-Over Navigation Drawer (< lg) */}
+      {mobileMenuOpen && (
+        <div
+          className="fixed inset-0 z-50 flex lg:hidden"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Navigation menu"
+          onKeyDown={(e) => {
+            if (e.key === "Escape") setMobileMenuOpen(false);
+          }}
+        >
+          <button
+            type="button"
+            aria-label="Close navigation menu"
+            onClick={() => setMobileMenuOpen(false)}
+            className="fixed inset-0 bg-black/70 backdrop-blur-sm"
+          />
+          <div className="mobile-safe-top relative z-10 flex h-full w-[82vw] max-w-[300px] flex-col border-r border-white/10 bg-[#080d17] shadow-2xl">
+            <div className="flex items-center justify-between border-b border-white/[0.08] px-4 py-3.5">
+              <div className="flex items-center gap-2.5">
+                <span className="squircle flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-blue-500 via-indigo-500 to-violet-600 text-xs font-black text-white">
+                  VX
+                </span>
+                <div>
+                  <div className="text-xs font-bold text-white">VerifyX Factory</div>
+                  <div className="font-mono text-[10px] text-slate-400">Navigation Menu</div>
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="Close menu"
+                onClick={() => setMobileMenuOpen(false)}
+                className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/[0.1] hover:text-white"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <nav aria-label="Mobile full navigation" className="factory-scroll flex-1 space-y-1 overflow-y-auto p-3">
+              {(
+                [
+                  { id: "overview", label: "SDLC & Security", icon: GitBranch, count: 7 },
+                  { id: "planner", label: "Research & Plan", icon: Sparkles, count: plannerDraft?.subtasks?.length ?? plannerMessages.length },
+                  { id: "backlog", label: "Build", icon: Layers, count: plan?.eligible?.length ?? 0 },
+                  { id: "agents", label: "Live Agents & Logs", icon: Activity, count: liveWorkers.length + totalActiveSubagents },
+                  { id: "sdlc", label: "Deploys & Maintain", icon: Workflow, count: evalsData?.lessons?.length ?? 0 },
+                  { id: "security", label: "Security", icon: ShieldAlert, count: securityAudit?.totalEvents ?? 0 },
+                  { id: "shell", label: "Agent Shell", icon: Terminal, count: shellMessages.length },
+                  { id: "capabilities", label: "Skills, MCP & LLMs", icon: Cpu, count: (status?.skills?.length ?? 0) + (status?.mcp?.length ?? 0) },
+                ] as const
+              ).map((item) => {
+                const Icon = item.icon;
+                const active = view === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    aria-current={active ? "page" : undefined}
+                    onClick={() => {
+                      setView(item.id);
+                      setMobileMenuOpen(false);
+                      window.scrollTo({ top: 0, behavior: "smooth" });
+                    }}
+                    className={`flex min-h-11 w-full items-center justify-between gap-2.5 rounded-xl border px-3 py-2 text-left text-xs font-semibold transition ${
+                      active
+                        ? "border-blue-500/40 bg-gradient-to-r from-blue-500/20 to-indigo-500/10 text-white"
+                        : "border-transparent text-slate-300 hover:bg-white/[0.05] hover:text-white"
+                    }`}
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Icon className={`h-4 w-4 shrink-0 ${active ? "text-blue-300" : "text-slate-500"}`} aria-hidden="true" />
+                      <span>{item.label}</span>
+                    </span>
+                    <span
+                      className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold tabular-nums ${
+                        active ? "bg-blue-500/25 text-blue-200" : "bg-white/[0.06] text-slate-400"
+                      }`}
+                    >
+                      {item.count}
+                    </span>
+                  </button>
+                );
+              })}
+            </nav>
+
+            <div className="mobile-bottom-nav border-t border-white/[0.08] bg-[#06090f]/90 px-4 pt-3 text-[11px] text-slate-400">
+              <div className="flex items-center justify-between">
+                <span>Mode</span>
+                <span className="font-mono text-slate-200">{status?.executionMode || "docker"}</span>
+              </div>
+              <div className="mt-1 flex items-center justify-between">
+                <span>Merge</span>
+                <span className="font-mono text-violet-300">{status?.mergePolicy || "auto-low-risk"}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Mobile Bottom Navigation Bar (< lg) */}
+      <nav
+        aria-label="Mobile quick navigation"
+        className="mobile-bottom-nav fixed inset-x-0 bottom-0 z-40 border-t border-white/10 bg-[#070b14]/95 pt-1.5 backdrop-blur-xl lg:hidden"
+      >
+        <div className="mx-auto grid max-w-lg grid-cols-5 gap-1">
+          {(
+            [
+              { id: "planner", label: "Plan", icon: Sparkles },
+              { id: "backlog", label: "Build", icon: Layers },
+              { id: "agents", label: "Agents", icon: Activity },
+              { id: "security", label: "Security", icon: ShieldAlert },
+              { id: "overview", label: "SDLC", icon: GitBranch },
+            ] as const
+          ).map((tab) => {
+            const Icon = tab.icon;
+            const active = view === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                aria-current={active ? "page" : undefined}
+                onClick={() => {
+                  setView(tab.id);
+                  window.scrollTo({ top: 0, behavior: "smooth" });
+                }}
+                className={`flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-xl px-1 py-1 text-[10px] font-semibold transition ${
+                  active
+                    ? "bg-blue-500/20 text-blue-200"
+                    : "text-slate-400 hover:bg-white/[0.04] hover:text-slate-200"
+                }`}
+              >
+                <Icon className={`h-4 w-4 ${active ? "text-blue-300" : "text-slate-500"}`} aria-hidden="true" />
+                <span>{tab.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
+    </div>
+  );
+}
+

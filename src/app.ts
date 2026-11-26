@@ -1,20 +1,153 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import { dispatch } from "@flue/runtime";
 import { createAgentRouter } from "@flue/runtime/routing";
 import { Cron } from "croner";
 import { Hono } from "hono";
 import { FactoryDirector } from "./agents/factory-director.ts";
-import { getRepoConfig, loadConfig } from "./config.mjs";
+import { FACTORY_ROOT, getRepoConfig, loadConfig } from "./config.mjs";
 import { validateDeployedService } from "./deploy-check.mjs";
-import { createLogger } from "./logger.mjs";
-import { loadBacklogPlan } from "./orchestrator.mjs";
+import { invokeAgent, probeDrivers } from "./drivers/index.mjs";
+import { getLiveAgentsSnapshot } from "./drivers/stream-tracker.mjs";
+import { closeIssue, commentOnIssue, editIssueLabels, fetchOpenEpics } from "./github.mjs";
+import { LessonsAndEvalsStore } from "./lessons.mjs";
+import { clearRecentLogs, createLogger, getRecentLogs } from "./logger.mjs";
+import { loadControlBands, runMaintainCheck } from "./maintain.mjs";
+import { loadBacklogPlan, runFactoryPass } from "./orchestrator.mjs";
+import { publishPlanToGitHub, runPlannerChatTurn, runResearchAndPlan } from "./planner.mjs";
 import { selectModelTier } from "./scheduler.mjs";
+import { runManualSecurityReview, SecurityAuditLog } from "./security-gate.mjs";
+import { shepherdOpenPrs } from "./shepherd.mjs";
 import { StateStore } from "./state.mjs";
 import { renderControlUiHtml } from "./ui.ts";
+import { ensureBaseRepo } from "./worktree.mjs";
 import { routeGitHubWebhook, verifyGitHubWebhookSignature } from "./webhook.ts";
 
 const logger = createLogger({ service: "verifyx-factory-flue" });
 const app = new Hono();
+
+type ShellMessage = {
+  ts: string;
+  role: "user" | "assistant" | "system";
+  text: string;
+  driver?: string;
+};
+type FocusTarget = {
+  repo: string;
+  epic: number | null;
+  focusIssues: number[];
+};
+
+function getFocusFilePath() {
+  const config = loadConfig();
+  return path.join(path.dirname(config.runtime.stateFile), "focus.json");
+}
+
+function getFocusTarget(): FocusTarget {
+  const defaultEpic = process.env.FACTORY_EPIC ? Number.parseInt(process.env.FACTORY_EPIC, 10) : null;
+  let saved: Partial<FocusTarget> | undefined;
+  try {
+    const focusPath = getFocusFilePath();
+    if (fs.existsSync(focusPath)) {
+      saved = JSON.parse(fs.readFileSync(focusPath, "utf8")) as Partial<FocusTarget>;
+    }
+  } catch {
+    // Fall back to env defaults
+  }
+  return {
+    repo: saved?.repo || process.env.FACTORY_REPO || "VerifyX",
+    epic: saved && "epic" in saved ? (saved.epic ?? null) : (Number.isInteger(defaultEpic) ? defaultEpic : null),
+    focusIssues: Array.isArray(saved?.focusIssues) ? saved.focusIssues : [],
+  };
+}
+
+function setFocusTarget(next: Partial<FocusTarget>): FocusTarget {
+  const cur = getFocusTarget();
+  const merged: FocusTarget = {
+    repo: next.repo ?? cur.repo,
+    epic: "epic" in next ? (next.epic ?? null) : cur.epic,
+    focusIssues: next.focusIssues ?? cur.focusIssues,
+  };
+  const focusPath = getFocusFilePath();
+  fs.mkdirSync(path.dirname(focusPath), { recursive: true });
+  fs.writeFileSync(focusPath, JSON.stringify(merged, null, 2) + "\n", "utf8");
+  logger.info("factory_focus_updated", merged);
+  return merged;
+}
+
+const shellHistory: ShellMessage[] = [];
+function pushShellMessage(msg: ShellMessage) {
+  shellHistory.push(msg);
+  if (shellHistory.length > 80) shellHistory.splice(0, shellHistory.length - 80);
+}
+
+type ActiveRun = {
+  id: string;
+  kind: "pass" | "shepherd";
+  repo: string;
+  epic: number | null;
+  driver: string;
+  startedAt: string;
+};
+
+const activeRuns: ActiveRun[] = [];
+let sharedStateStore: StateStore | null = null;
+function getSharedStateStore() {
+  if (!sharedStateStore) {
+    sharedStateStore = new StateStore(loadConfig().runtime.stateFile);
+  }
+  return sharedStateStore;
+}
+
+function discoverLoadedSkills() {
+  const skillsDir = path.join(FACTORY_ROOT, "skills");
+  const list: Array<{ name: string; description: string; source: string }> = [];
+  if (fs.existsSync(skillsDir)) {
+    for (const entry of fs.readdirSync(skillsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const mdPath = path.join(skillsDir, entry.name, "SKILL.md");
+      if (!fs.existsSync(mdPath)) continue;
+      const raw = fs.readFileSync(mdPath, "utf8");
+      const descMatch = raw.match(/^description:\s*(.+)$/m);
+      list.push({
+        name: entry.name,
+        description: descMatch ? descMatch[1].trim().replace(/^["']|["']$/g, "") : "Bundled factory skill",
+        source: "bundled",
+      });
+    }
+  }
+  list.push({
+    name: "cloudflare/skills",
+    description: "Official Cloudflare Agent Skills (symlinked into worker containers for Claude, Cursor & Antigravity)",
+    source: "worker-image",
+  });
+  return list;
+}
+
+function getConfiguredMcpServers() {
+  const hasCfReadonly = Boolean(process.env.CLOUDFLARE_READONLY_API_TOKEN);
+  return [
+    {
+      name: "cloudflare-docs",
+      url: "https://docs.mcp.cloudflare.com/mcp",
+      status: "connected",
+      auth: "none (public)",
+    },
+    {
+      name: "playwright",
+      url: "stdio://@playwright/mcp (--headless)",
+      status: "connected",
+      auth: "none (local headless Chromium)",
+    },
+    {
+      name: "cloudflare-api",
+      url: "https://mcp.cloudflare.com/mcp",
+      status: hasCfReadonly ? "connected" : "unconfigured",
+      auth: hasCfReadonly ? "CLOUDFLARE_READONLY_API_TOKEN" : "set CLOUDFLARE_READONLY_API_TOKEN to enable",
+    },
+  ];
+}
 
 // Optional bearer token protection when exposing the local server beyond localhost.
 const apiToken = process.env.FACTORY_API_TOKEN || "";
@@ -35,29 +168,742 @@ if (apiToken) {
 
 app.get("/healthz", (c) => c.json({ ok: true, runtime: "flue-2.3" }));
 
-app.get("/", (c) =>
-  c.html(
+const WEB_DIST_DIR = path.join(FACTORY_ROOT, "dist", "web");
+
+app.get("/assets/*", (c) => {
+  const rel = c.req.path.replace(/^\/+/, "");
+  const filePath = path.resolve(WEB_DIST_DIR, rel);
+  if (!filePath.startsWith(WEB_DIST_DIR) || !fs.existsSync(filePath)) {
+    return c.notFound();
+  }
+  const ext = path.extname(filePath).toLowerCase();
+  const mime =
+    ext === ".js" || ext === ".mjs"
+      ? "application/javascript; charset=utf-8"
+      : ext === ".css"
+        ? "text/css; charset=utf-8"
+        : ext === ".svg"
+          ? "image/svg+xml"
+          : "application/octet-stream";
+  return c.body(fs.readFileSync(filePath), 200, {
+    "content-type": mime,
+    "cache-control": "public, max-age=31536000, immutable",
+  });
+});
+
+app.get("/", (c) => {
+  const reactIndex = path.join(WEB_DIST_DIR, "index.html");
+  if (fs.existsSync(reactIndex)) {
+    return c.html(fs.readFileSync(reactIndex, "utf8"));
+  }
+  return c.html(
     renderControlUiHtml({
       defaultRepo: process.env.FACTORY_REPO || "VerifyX",
       defaultEpic: process.env.FACTORY_EPIC || "541",
     })
-  )
-);
+  );
+});
 
 app.get("/api/status", (c) => {
   const config = loadConfig();
-  const state = new StateStore(config.runtime.stateFile);
+  const state = getSharedStateStore();
+  state.pruneExpiredCooldowns();
+  const focus = getFocusTarget();
   return c.json({
     executionMode: config.runtime.executionMode,
     mergePolicy: config.mergePolicy.mode,
     directorModel: process.env.FLUE_DIRECTOR_MODEL || "anthropic/claude-haiku-4-5",
+    focus,
+    cron: {
+      enabled: process.env.FACTORY_CRON_ENABLED === "true",
+      direct: process.env.FACTORY_CRON_DIRECT === "true",
+      schedule: process.env.FACTORY_CRON_SCHEDULE || "*/10 * * * *",
+      repo: focus.repo,
+      epic: focus.epic ? String(focus.epic) : "",
+    },
+    activeRun: activeRuns[0] || null,
+    activeRuns,
+    concurrency: config.runtime.concurrency || 2,
     drivers: {
       implementer: `${config.runtime.implementerDriver} -> ${config.runtime.implementerFailover}`,
       verifier: `${config.runtime.verifierDriver} -> ${config.runtime.verifierFailover}`,
     },
+    models: config.runtime.models,
+    skills: discoverLoadedSkills(),
+    mcp: getConfiguredMcpServers(),
+    liveAgents: getLiveAgentsSnapshot(),
+    driverHealth: (state.data as Record<string, unknown>).driverHealth || {},
     cooldowns: state.data.driverCooldowns,
     items: state.listItems(),
   });
+});
+
+app.get("/api/epics", async (c) => {
+  try {
+    const config = loadConfig();
+    const repoKey = c.req.query("repo") || getFocusTarget().repo;
+    const repoConfig = getRepoConfig(config, repoKey);
+    const epics = await fetchOpenEpics(repoConfig.owner, repoConfig.name);
+    return c.json({
+      repo: `${repoConfig.owner}/${repoConfig.name}`,
+      focus: getFocusTarget(),
+      epics,
+    });
+  } catch (err) {
+    logger.error("api_epics_failed", { error: err instanceof Error ? err.message : String(err) });
+    return c.json({ error: "Failed to fetch open epics" }, 500);
+  }
+});
+
+app.post("/api/focus", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    repo?: string;
+    epic?: number | string | null;
+    issues?: number[];
+  };
+  const epicNum =
+    body.epic === null || body.epic === ""
+      ? null
+      : body.epic !== undefined
+        ? Number.parseInt(String(body.epic), 10)
+        : undefined;
+  const focus = setFocusTarget({
+    ...(body.repo ? { repo: body.repo } : {}),
+    ...(epicNum !== undefined ? { epic: Number.isInteger(epicNum) ? epicNum : null } : {}),
+    ...(Array.isArray(body.issues) ? { focusIssues: body.issues.filter((n) => Number.isInteger(n)) } : {}),
+  });
+  pushShellMessage({
+    ts: new Date().toISOString(),
+    role: "system",
+    text: `Active focus updated -> repo: ${focus.repo}, epic: ${focus.epic ? "#" + focus.epic : "all queued"}${focus.focusIssues.length ? ", pinned issues: #" + focus.focusIssues.join(", #") : ""}.`,
+  });
+  return c.json({ ok: true, focus });
+});
+
+app.get("/api/logs", (c) => {
+  const limit = Number.parseInt(c.req.query("limit") || "150", 10);
+  return c.json({
+    activeRun: activeRuns[0] || null,
+    activeRuns,
+    logs: getRecentLogs(Number.isFinite(limit) ? limit : 150),
+  });
+});
+
+app.post("/api/logs/clear", (c) => {
+  clearRecentLogs();
+  return c.json({ ok: true });
+});
+
+app.post("/api/drivers/probe", async (c) => {
+  try {
+    const config = loadConfig();
+    const focus = getFocusTarget();
+    const repoConfig = getRepoConfig(config, focus.repo);
+    const basePath = await ensureBaseRepo(config.runtime.reposDir, repoConfig);
+    const state = getSharedStateStore();
+    const health = await probeDrivers({
+      config,
+      state,
+      logger,
+      worktreePath: basePath,
+      baseRepoPath: basePath,
+    });
+    return c.json({ ok: true, driverHealth: health, cooldowns: state.data.driverCooldowns });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    logger.error("driver_probe_failed", { error: msg });
+    return c.json({ error: msg }, 500);
+  }
+});
+
+const SUBSCRIPTION_DRIVERS = new Set(["claude", "antigravity", "cursor", "devin"]);
+
+app.post("/api/drivers/cooldown/clear", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { driver?: string };
+  const requested = String(body.driver || "all").trim().toLowerCase();
+  if (requested !== "all" && !SUBSCRIPTION_DRIVERS.has(requested)) {
+    return c.json({ error: `Unknown subscription "${requested}"` }, 400);
+  }
+  const state = getSharedStateStore();
+  const names =
+    requested === "all" ? Object.keys(state.data.driverCooldowns || {}) : [requested];
+  const cleared = state.clearDriverCooldowns(names);
+  logger.info("driver_cooldown_cleared", { requested, cleared });
+  state.pruneExpiredCooldowns();
+  return c.json({
+    ok: true,
+    cleared,
+    cooldowns: state.data.driverCooldowns,
+    driverHealth: (state.data as { driverHealth?: unknown }).driverHealth || {},
+  });
+});
+
+app.post("/api/run", async (c) => {
+  const config = loadConfig();
+  const maxSlots = config.runtime.concurrency || 2;
+  if (activeRuns.length >= maxSlots) {
+    return c.json({ error: `All ${maxSlots} parallel slots are busy`, activeRuns }, 409);
+  }
+  const body = (await c.req.json().catch(() => ({}))) as {
+    repo?: string;
+    epic?: number | string | null;
+    maxSubtasks?: number;
+    driver?: string;
+  };
+  const repoKey = body.repo || process.env.FACTORY_REPO || "VerifyX";
+  const epicNum = body.epic != null && body.epic !== "" ? Number.parseInt(String(body.epic), 10) : null;
+  const maxSubtasks = Number.isFinite(Number(body.maxSubtasks))
+    ? Math.max(1, Number(body.maxSubtasks))
+    : 1;
+  const selectedDriver = String(body.driver || "auto").trim().toLowerCase();
+
+  const repoConfig = getRepoConfig(config, repoKey);
+  const runEntry: ActiveRun = {
+    id: `run-${Date.now().toString(36)}`,
+    kind: "pass",
+    repo: `${repoConfig.owner}/${repoConfig.name}`,
+    epic: Number.isInteger(epicNum) ? epicNum : null,
+    driver: selectedDriver,
+    startedAt: new Date().toISOString(),
+  };
+  activeRuns.push(runEntry);
+
+  const runConfig =
+    selectedDriver !== "auto"
+      ? {
+          ...config,
+          runtime: {
+            ...config.runtime,
+            implementerDriver: selectedDriver,
+            implementerFailover: [config.runtime.implementerDriver, config.runtime.implementerFailover]
+              .filter(Boolean)
+              .join(","),
+          },
+        }
+      : config;
+
+  void (async () => {
+    try {
+      const state = getSharedStateStore();
+      logger.info("manual_pass_start", {
+        repo: repoKey,
+        epic: runEntry.epic,
+        maxSubtasks,
+        driver: selectedDriver,
+        slot: activeRuns.length,
+      });
+      await runFactoryPass({
+        config: runConfig,
+        repoConfig,
+        epicNumber: runEntry.epic,
+        requireQueuedLabel: false,
+        maxSubtasks,
+        concurrency: 1,
+        state,
+        logger,
+      });
+    } catch (err) {
+      logger.error("manual_pass_failed", { error: err instanceof Error ? err.message : String(err) });
+    } finally {
+      const idx = activeRuns.findIndex((r) => r.id === runEntry.id);
+      if (idx >= 0) activeRuns.splice(idx, 1);
+    }
+  })();
+
+  return c.json({ accepted: true, activeRun: runEntry, activeRuns }, 202);
+});
+
+app.post("/api/shepherd", async (c) => {
+  const config = loadConfig();
+  const maxSlots = config.runtime.concurrency || 2;
+  if (activeRuns.length >= maxSlots) {
+    return c.json({ error: `All ${maxSlots} parallel slots are busy`, activeRuns }, 409);
+  }
+  const body = (await c.req.json().catch(() => ({}))) as { repo?: string };
+  const repoKey = body.repo || process.env.FACTORY_REPO || "VerifyX";
+  const repoConfig = getRepoConfig(config, repoKey);
+  const runEntry: ActiveRun = {
+    id: `shep-${Date.now().toString(36)}`,
+    kind: "shepherd",
+    repo: `${repoConfig.owner}/${repoConfig.name}`,
+    epic: null,
+    driver: "auto",
+    startedAt: new Date().toISOString(),
+  };
+  activeRuns.push(runEntry);
+
+  void (async () => {
+    try {
+      const state = getSharedStateStore();
+      logger.info("manual_shepherd_start", { repo: repoKey });
+      const outcomes = await shepherdOpenPrs({ config, repoConfig, state, logger });
+      logger.info("manual_shepherd_complete", { repo: repoKey, count: outcomes.length });
+    } catch (err) {
+      logger.error("manual_shepherd_failed", { error: err instanceof Error ? err.message : String(err) });
+    } finally {
+      const idx = activeRuns.findIndex((r) => r.id === runEntry.id);
+      if (idx >= 0) activeRuns.splice(idx, 1);
+    }
+  })();
+
+  return c.json({ accepted: true, activeRun: runEntry, activeRuns }, 202);
+});
+
+async function submitOwnerApproval({
+  repoKey,
+  issueNumber,
+  comment,
+  triggerRun = false,
+}: {
+  repoKey: string;
+  issueNumber: number;
+  comment: string;
+  triggerRun?: boolean;
+}) {
+  const config = loadConfig();
+  const repoConfig = getRepoConfig(config, repoKey);
+  const state = getSharedStateStore();
+  const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+
+  const body = comment.trim()
+    ? `### Owner Approval (via Mission Control)\n\n${comment.trim()}`
+    : "### Owner Approval (via Mission Control)\n\nApproved to proceed.";
+
+  await commentOnIssue(repoConfig.owner, repoConfig.name, issueNumber, body);
+  await editIssueLabels(repoConfig.owner, repoConfig.name, issueNumber, {
+    remove: [config.labels.needsApproval, config.labels.blocked],
+  });
+
+  state.upsertItem(repoFull, issueNumber, { stage: "approved" });
+  logger.info("owner_approval_submitted", { repo: repoFull, issue: issueNumber, triggerRun });
+
+  const existingItem = state.getItem(repoFull, issueNumber);
+  const preferredDriver = existingItem?.lastDriver || config.runtime.implementerDriver;
+  const preferredFailover = [config.runtime.implementerDriver, config.runtime.implementerFailover]
+    .filter(Boolean)
+    .join(",");
+
+  const maxSlots = config.runtime.concurrency || 2;
+  let runStarted = false;
+  if (triggerRun && activeRuns.length < maxSlots) {
+    const focus = getFocusTarget();
+    const runEntry: ActiveRun = {
+      id: `appr-${Date.now().toString(36)}`,
+      kind: "pass",
+      repo: repoFull,
+      epic: focus.epic,
+      driver: preferredDriver,
+      startedAt: new Date().toISOString(),
+    };
+    activeRuns.push(runEntry);
+    runStarted = true;
+    void (async () => {
+      try {
+        const resumeConfig = {
+          ...config,
+          runtime: {
+            ...config.runtime,
+            implementerDriver: preferredDriver,
+            implementerFailover: preferredFailover,
+          },
+        };
+        await runFactoryPass({
+          config: resumeConfig,
+          repoConfig,
+          epicNumber: runEntry.epic,
+          requireQueuedLabel: false,
+          maxSubtasks: 1,
+          concurrency: 1,
+          bypassDeployWait: true,
+          targetIssueNumber: issueNumber,
+          state: getSharedStateStore(),
+          logger,
+        });
+      } catch (err) {
+        logger.error("approval_pass_failed", { error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        const idx = activeRuns.findIndex((r) => r.id === runEntry.id);
+        if (idx >= 0) activeRuns.splice(idx, 1);
+      }
+    })();
+  }
+
+  return { ok: true, repo: repoFull, issue: issueNumber, driver: preferredDriver, runStarted };
+}
+
+app.post("/api/issues/:number/resume", async (c) => {
+  const issueNumber = Number.parseInt(c.req.param("number"), 10);
+  if (!Number.isInteger(issueNumber) || issueNumber <= 0) {
+    return c.json({ error: "Invalid issue number" }, 400);
+  }
+  const body = (await c.req.json().catch(() => ({}))) as {
+    repo?: string;
+    epic?: number | string | null;
+    driver?: string;
+  };
+  try {
+    const config = loadConfig();
+    const maxSlots = config.runtime.concurrency || 2;
+    if (activeRuns.length >= maxSlots) {
+      return c.json({ error: `All ${maxSlots} parallel slots are currently busy` }, 409);
+    }
+
+    const focus = getFocusTarget();
+    const repoKey = body.repo || focus.repo || "VerifyX";
+    const repoConfig = getRepoConfig(config, repoKey);
+    const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+    const liveSnap = getLiveAgentsSnapshot();
+    if (liveSnap.pipelines.some((p) => p.repo === repoFull && p.issueNumber === issueNumber)) {
+      return c.json({ error: `Issue #${issueNumber} is already running in an active pipeline` }, 409);
+    }
+    const epicNum =
+      body.epic !== undefined && body.epic !== null && body.epic !== ""
+        ? Number.parseInt(String(body.epic), 10)
+        : focus.epic;
+
+    // Clear stale in-progress / blocked labels so loadBacklogPlan picks up this issue cleanly
+    await editIssueLabels(repoConfig.owner, repoConfig.name, issueNumber, {
+      remove: [config.labels.inProgress, config.labels.blocked],
+    });
+
+    const selectedDriver = String(body.driver || "auto").toLowerCase();
+    const allDrivers = ["claude", "antigravity", "cursor", "devin"];
+    const resumeConfig =
+      selectedDriver !== "auto" && allDrivers.includes(selectedDriver)
+        ? {
+            ...config,
+            runtime: {
+              ...config.runtime,
+              implementerDriver: selectedDriver,
+              implementerFailover: allDrivers.filter((d) => d !== selectedDriver).join(","),
+              driverPinned: true,
+            },
+          }
+        : config;
+
+    const runEntry: ActiveRun = {
+      id: `run-${Date.now().toString(36)}`,
+      kind: "pass",
+      repo: repoFull,
+      epic: Number.isInteger(epicNum) ? epicNum : null,
+      driver: selectedDriver,
+      startedAt: new Date().toISOString(),
+    };
+    activeRuns.push(runEntry);
+    logger.info("owner_issue_resumed", { repo: repoFull, issue: issueNumber, driver: selectedDriver });
+
+    void (async () => {
+      try {
+        await runFactoryPass({
+          config: resumeConfig,
+          repoConfig,
+          epicNumber: runEntry.epic,
+          requireQueuedLabel: false,
+          maxSubtasks: 1,
+          concurrency: 1,
+          bypassDeployWait: true,
+          targetIssueNumber: issueNumber,
+          state: getSharedStateStore(),
+          logger,
+        });
+      } catch (err) {
+        logger.error("resume_pass_failed", { issue: issueNumber, error: err instanceof Error ? err.message : String(err) });
+      } finally {
+        const idx = activeRuns.findIndex((r) => r.id === runEntry.id);
+        if (idx >= 0) activeRuns.splice(idx, 1);
+      }
+    })();
+
+    return c.json({ ok: true, repo: repoFull, issue: issueNumber, runEntry }, 202);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    logger.error("owner_issue_resume_failed", { issue: issueNumber, error: msg });
+    return c.json({ error: msg }, 500);
+  }
+});
+
+app.post("/api/issues/:number/close", async (c) => {
+  const issueNumber = Number.parseInt(c.req.param("number"), 10);
+  if (!Number.isInteger(issueNumber) || issueNumber <= 0) {
+    return c.json({ error: "Invalid issue number" }, 400);
+  }
+  const body = (await c.req.json().catch(() => ({}))) as {
+    repo?: string;
+    comment?: string;
+    runNext?: boolean;
+  };
+  try {
+    const config = loadConfig();
+    const focus = getFocusTarget();
+    const repoKey = body.repo || focus.repo || "VerifyX";
+    const repoConfig = getRepoConfig(config, repoKey);
+    const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+
+    await editIssueLabels(repoConfig.owner, repoConfig.name, issueNumber, {
+      remove: [
+        config.labels.blocked,
+        config.labels.inProgress,
+        config.labels.needsApproval,
+        config.labels.queued,
+      ],
+    });
+    const closeMsg = body.comment?.trim()
+      ? `### Closed via Mission Control\n\n${body.comment.trim()}`
+      : "### Closed via Mission Control\n\nMarked complete by owner; moving to next item.";
+    await closeIssue(repoConfig.owner, repoConfig.name, issueNumber, closeMsg);
+
+    const state = getSharedStateStore();
+    state.upsertItem(repoFull, issueNumber, {
+      stage: "completed",
+      reason: body.comment?.trim() || "Closed by owner via Mission Control",
+    });
+
+    logger.info("owner_issue_closed", { repo: repoFull, issue: issueNumber, runNext: Boolean(body.runNext) });
+
+    let runStarted = false;
+    const maxSlots = config.runtime.concurrency || 2;
+    if (body.runNext && activeRuns.length < maxSlots) {
+      const runEntry: ActiveRun = {
+        id: `run-${Date.now().toString(36)}`,
+        kind: "pass",
+        repo: repoFull,
+        epic: focus.epic,
+        driver: "auto",
+        startedAt: new Date().toISOString(),
+      };
+      activeRuns.push(runEntry);
+      runStarted = true;
+      void (async () => {
+        try {
+          await runFactoryPass({
+            config,
+            repoConfig,
+            epicNumber: runEntry.epic,
+            requireQueuedLabel: false,
+            maxSubtasks: 1,
+            concurrency: 1,
+            state: getSharedStateStore(),
+            logger,
+          });
+        } catch (err) {
+          logger.error("close_next_pass_failed", { error: err instanceof Error ? err.message : String(err) });
+        } finally {
+          const idx = activeRuns.findIndex((r) => r.id === runEntry.id);
+          if (idx >= 0) activeRuns.splice(idx, 1);
+        }
+      })();
+    }
+
+    return c.json({ ok: true, repo: repoFull, issue: issueNumber, runStarted });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    logger.error("owner_issue_close_failed", { issue: issueNumber, error: msg });
+    return c.json({ error: msg }, 500);
+  }
+});
+
+app.post("/api/issues/:number/approve", async (c) => {
+  const issueNumber = Number.parseInt(c.req.param("number"), 10);
+  if (!Number.isInteger(issueNumber) || issueNumber <= 0) {
+    return c.json({ error: "Invalid issue number" }, 400);
+  }
+  const body = (await c.req.json().catch(() => ({}))) as {
+    repo?: string;
+    comment?: string;
+    triggerRun?: boolean;
+  };
+  try {
+    const result = await submitOwnerApproval({
+      repoKey: body.repo || process.env.FACTORY_REPO || "VerifyX",
+      issueNumber,
+      comment: body.comment || "",
+      triggerRun: Boolean(body.triggerRun),
+    });
+    pushShellMessage({
+      ts: new Date().toISOString(),
+      role: "system",
+      text: `Approved #${issueNumber} on ${result.repo} (removed needs-owner-approval / factory:blocked${result.runStarted ? ", started factory pass" : ""}).`,
+    });
+    return c.json(result);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    logger.error("owner_approval_failed", { issue: issueNumber, error: msg });
+    return c.json({ error: msg }, 500);
+  }
+});
+
+app.get("/api/agent/chat", (c) => c.json({ messages: shellHistory }));
+
+app.post("/api/agent/chat", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    message?: string;
+    repo?: string;
+    driver?: string;
+  };
+  const message = String(body.message || "").trim();
+  if (!message) return c.json({ error: "Message is required" }, 400);
+
+  const repoKey = body.repo || process.env.FACTORY_REPO || "VerifyX";
+  const selectedDriver = String(body.driver || "auto").trim().toLowerCase();
+  pushShellMessage({ ts: new Date().toISOString(), role: "user", text: message });
+
+  // Built-in slash / natural commands for setting Epic or Issue focus right in chat
+  const focusEpicMatch = message.match(/^(?:\/focus\s+epic|focus\s+on\s+epic|work\s+on\s+epic)\s+#?(\d+)\b/i);
+  if (focusEpicMatch) {
+    const epicNumber = Number.parseInt(focusEpicMatch[1], 10);
+    const focus = setFocusTarget({ repo: repoKey, epic: epicNumber, focusIssues: [] });
+    const reply = `Focus switched to **${focus.repo} Epic #${epicNumber}**. Scheduled cron ticks and "Run Next Subtask" will now work on Epic #${epicNumber}.`;
+    pushShellMessage({ ts: new Date().toISOString(), role: "system", text: reply });
+    return c.json({ ok: true, focus, reply, messages: shellHistory });
+  }
+
+  const focusIssueMatch = message.match(/^(?:\/focus\s+issues?|focus\s+on\s+issues?|work\s+on\s+issues?)\s+([#\d,\s]+)/i);
+  if (focusIssueMatch) {
+    const nums = [...focusIssueMatch[1].matchAll(/\d+/g)]
+      .map((m) => Number.parseInt(m[0], 10))
+      .filter((n) => Number.isInteger(n) && n > 0);
+    if (nums.length > 0) {
+      const config = loadConfig();
+      const repoConfig = getRepoConfig(config, repoKey);
+      for (const n of nums) {
+        try {
+          await editIssueLabels(repoConfig.owner, repoConfig.name, n, {
+            add: [config.labels.queued],
+            remove: [config.labels.blocked],
+          });
+        } catch {
+          // Best-effort label sync
+        }
+      }
+      const focus = setFocusTarget({ repo: repoKey, focusIssues: nums });
+      const reply = `Pinned focus to issue(s) **#${nums.join(", #")}** on ${focus.repo} (added \`factory:queued\`).`;
+      pushShellMessage({ ts: new Date().toISOString(), role: "system", text: reply });
+      return c.json({ ok: true, focus, reply, messages: shellHistory });
+    }
+  }
+
+  // Built-in slash command: /approve <issueNumber> [decision notes]
+  const approveMatch = message.match(/^\/approve\s+#?(\d+)(?:\s+([\s\S]+))?$/i);
+  if (approveMatch) {
+    const issueNumber = Number.parseInt(approveMatch[1], 10);
+    const notes = (approveMatch[2] || "").trim();
+    try {
+      const res = await submitOwnerApproval({
+        repoKey,
+        issueNumber,
+        comment: notes,
+        triggerRun: false,
+      });
+      const reply = `Approved #${issueNumber} on ${res.repo}. Posted your decision comment and removed \`needs-owner-approval\` / \`factory:blocked\`. It is now queued for the next pass.`;
+      pushShellMessage({ ts: new Date().toISOString(), role: "system", text: reply });
+      return c.json({ ok: true, reply, messages: shellHistory });
+    } catch (err) {
+      const errText = `Approval failed for #${issueNumber}: ${err instanceof Error ? err.message : String(err)}`;
+      pushShellMessage({ ts: new Date().toISOString(), role: "system", text: errText });
+      return c.json({ error: errText, messages: shellHistory }, 500);
+    }
+  }
+
+  // Subscription-backed read-only agent shell (Claude / Antigravity / Cursor — $0 metered API)
+  try {
+    const config = loadConfig();
+    const repoConfig = getRepoConfig(config, repoKey);
+    const state = new StateStore(config.runtime.stateFile);
+
+    const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+    const issueMention = message.match(/#(\d+)/);
+    const mentionedItem = issueMention
+      ? state.getItem(repoFull, Number.parseInt(issueMention[1], 10))
+      : null;
+    const latestRepoItem = state
+      .listItems()
+      .filter((it) => it.repo === repoFull && it.lastDriver)
+      .sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")))[0];
+    const targetItem = mentionedItem?.lastDriver ? mentionedItem : latestRepoItem;
+
+    const codingPrimary = targetItem?.lastDriver || config.runtime.implementerDriver;
+    const codingFailover = [config.runtime.implementerDriver, config.runtime.implementerFailover]
+      .filter(Boolean)
+      .join(",");
+    const targetTier = targetItem ? selectModelTier(targetItem.labels || []) : "standard";
+
+    const modelsOverride = { ...config.runtime.models };
+    if (selectedDriver === "auto" && targetItem?.lastDriver && targetItem?.lastModel) {
+      modelsOverride[targetItem.lastDriver] = {
+        ...(modelsOverride[targetItem.lastDriver] || {}),
+        [targetTier]: targetItem.lastModel,
+      };
+    }
+
+    const chatConfig = {
+      ...config,
+      runtime: {
+        ...config.runtime,
+        models: modelsOverride,
+        ...(selectedDriver !== "auto"
+          ? { verifierDriver: selectedDriver, verifierFailover: codingFailover }
+          : {
+              verifierDriver: codingPrimary,
+              verifierFailover: codingFailover,
+            }),
+      },
+    };
+
+    const basePath = await ensureBaseRepo(config.runtime.reposDir, repoConfig);
+    const trackedSummary = state
+      .listItems()
+      .slice(-8)
+      .map(
+        (it) =>
+          `- #${it.issueNumber} (${it.stage}${it.lastDriver ? `, coded by ${it.lastDriver}/${it.lastModel || "default"}` : ""}): ${it.title}${it.prUrl ? ` [PR ${it.prUrl}]` : ""}`
+      )
+      .join("\n");
+
+    const prompt = [
+      `You are the VerifyX Factory Agent Shell assistant inspecting repository ${repoFull} (read-only).`,
+      "Answer the owner's question concisely and accurately using the repository and factory state below.",
+      "Do not attempt to edit files; if the owner wants to approve an issue, remind them they can run `/approve <issue#> <decision>`.",
+      "",
+      "Tracked factory items:",
+      trackedSummary || "(none yet)",
+      "",
+      `Owner message: ${message}`,
+    ].join("\n");
+
+    logger.info("agent_shell_prompt", {
+      repo: repoKey,
+      driver: selectedDriver === "auto" ? codingPrimary : selectedDriver,
+      tier: targetTier,
+    });
+    const res = await invokeAgent({
+      config: chatConfig,
+      state,
+      logger,
+      role: "verifier",
+      tier: targetTier,
+      prompt,
+      worktreePath: basePath,
+      baseRepoPath: basePath,
+      readOnly: true,
+    });
+
+    const replyText = res.ok
+      ? (res.stdout || "").trim() || "(no output)"
+      : `Agent call failed (${res.driver || selectedDriver}, exit ${res.code}): ${(res.stderr || res.stdout || "unknown error").slice(0, 600)}`;
+
+    pushShellMessage({
+      ts: new Date().toISOString(),
+      role: "assistant",
+      text: replyText,
+      driver: res.model ? `${res.driver}/${res.model}` : (res.driver || selectedDriver),
+    });
+
+    return c.json({ ok: res.ok, driver: res.driver, reply: replyText, messages: shellHistory });
+  } catch (err) {
+    const errText = err instanceof Error ? err.message : String(err);
+    pushShellMessage({ ts: new Date().toISOString(), role: "system", text: `Error: ${errText}` });
+    return c.json({ error: errText, messages: shellHistory }, 500);
+  }
 });
 
 app.get("/api/plan", async (c) => {
@@ -77,6 +923,7 @@ app.get("/api/plan", async (c) => {
 
     return c.json({
       repo: `${repoConfig.owner}/${repoConfig.name}`,
+      concurrency: config.runtime.concurrency || 2,
       epic: epic
         ? { number: epic.number, title: epic.title, progress: epic.subIssuesSummary }
         : null,
@@ -93,12 +940,275 @@ app.get("/api/plan", async (c) => {
           title: s.issue.title,
           reason: s.reason,
           openDeps: s.openDeps ?? [],
+          conflictingAreas: s.conflictingAreas ?? [],
+        })),
+      completed: plan.skipped
+        .filter((s) => s.reason === "already_closed")
+        .map((s) => ({
+          number: s.issue.number,
+          title: s.issue.title,
+          url: s.issue.url || `https://github.com/${repoConfig.owner}/${repoConfig.name}/issues/${s.issue.number}`,
+          labels: s.issue.labels ?? [],
         })),
       closedCount: plan.skipped.filter((s) => s.reason === "already_closed").length,
     });
   } catch (err) {
     logger.error("api_plan_failed", { error: err instanceof Error ? err.message : String(err) });
     return c.json({ error: "Failed to load Epic backlog plan" }, 500);
+  }
+});
+
+app.get("/api/security/audit", (c) => {
+  const config = loadConfig();
+  const audit = new SecurityAuditLog(config.runtime.stateFile);
+  return c.json(audit.getSummary(40));
+});
+
+app.post("/api/security/review", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    repo?: string;
+    prNumber?: number | string | null;
+    scope?: string;
+    driver?: string;
+    drivers?: string[];
+  };
+  try {
+    const config = loadConfig();
+    const repoKey = body.repo || getFocusTarget().repo || "VerifyX";
+    const repoConfig = getRepoConfig(config, repoKey);
+    const parsedPr =
+      body.prNumber !== undefined && body.prNumber !== null && String(body.prNumber).trim() !== ""
+        ? Number.parseInt(String(body.prNumber).replace(/^#/, ""), 10)
+        : null;
+    const result = await runManualSecurityReview({
+      config,
+      repoConfig,
+      prNumber: Number.isInteger(parsedPr) && parsedPr > 0 ? parsedPr : null,
+      scope: String(body.scope || "").trim(),
+      driver: body.driver || "auto",
+      drivers: Array.isArray(body.drivers) ? body.drivers : null,
+      state: getSharedStateStore(),
+      logger,
+    });
+    return c.json({ ok: true, ...result });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    logger.error("manual_security_review_failed", { error: msg });
+    return c.json({ error: msg }, 500);
+  }
+});
+
+app.get("/api/evals", (c) => {
+  const config = loadConfig();
+  const repoKey = c.req.query("repo") || getFocusTarget().repo || "VerifyX";
+  const repoConfig = getRepoConfig(config, repoKey);
+  const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+  const store = new LessonsAndEvalsStore(
+    path.join(path.dirname(config.runtime.stateFile), "lessons.json")
+  );
+  return c.json({
+    repo: repoFull,
+    evals: store.getEvalSummary(),
+    lessons: store.listLessons(repoFull),
+    bands: loadControlBands(),
+  });
+});
+
+type PlannerSession = {
+  repo: string;
+  messages: Array<{ ts: string; role: "user" | "assistant"; text: string; driver?: string; model?: string }>;
+  draftPlan: {
+    driver?: string;
+    model?: string;
+    intent_md: string;
+    spec_md: string;
+    epic: { title: string; body?: string; labels?: string[] };
+    subtasks: Array<{ id?: string; title: string; labels?: string[]; depends_on?: string[]; body?: string }>;
+  } | null;
+  published: {
+    epic?: { number: number; url: string } | null;
+    subtasks?: Array<{ id?: string | null; number: number; title: string; url: string }>;
+  } | null;
+};
+
+let plannerSession: PlannerSession = {
+  repo: "VerifyX",
+  messages: [],
+  draftPlan: null,
+  published: null,
+};
+
+function getPlannerFrontierInfo(driverOverride?: string) {
+  const config = loadConfig();
+  const driver =
+    driverOverride && driverOverride !== "auto"
+      ? driverOverride
+      : process.env.FACTORY_PLANNER_DRIVER || config.runtime.implementerDriver || "claude";
+  const driverModels = (config.runtime.models as Record<string, { high?: string }>)[driver];
+  const model = process.env.FACTORY_PLANNER_MODEL || driverModels?.high || "default";
+  return { driver, model };
+}
+
+app.get("/api/planner/chat", (c) => {
+  const driverOverride = c.req.query("driver") || undefined;
+  return c.json({
+    ...plannerSession,
+    frontier: getPlannerFrontierInfo(driverOverride),
+  });
+});
+
+app.delete("/api/planner/chat", (c) => {
+  const repoKey = c.req.query("repo") || getFocusTarget().repo || "VerifyX";
+  plannerSession = { repo: repoKey, messages: [], draftPlan: null, published: null };
+  return c.json({ ok: true, ...plannerSession });
+});
+
+app.post("/api/planner/chat", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    repo?: string;
+    message?: string;
+    driver?: string;
+  };
+  const message = String(body.message || "").trim();
+  if (!message) {
+    return c.json({ error: "Provide a research question or planning instruction." }, 400);
+  }
+  try {
+    const config = loadConfig();
+    const repoKey = body.repo || getFocusTarget().repo || "VerifyX";
+    const repoConfig = getRepoConfig(config, repoKey);
+    if (plannerSession.repo !== repoKey) {
+      plannerSession = { repo: repoKey, messages: [], draftPlan: null, published: null };
+    }
+
+    plannerSession.messages.push({
+      ts: new Date().toISOString(),
+      role: "user",
+      text: message,
+    });
+
+    const turn = await runPlannerChatTurn({
+      config,
+      repoConfig,
+      messages: plannerSession.messages,
+      draftPlan: plannerSession.draftPlan,
+      driver: body.driver || "auto",
+      state: getSharedStateStore(),
+      logger,
+    });
+
+    plannerSession.messages.push({
+      ts: new Date().toISOString(),
+      role: "assistant",
+      text: turn.reply,
+      driver: turn.driver,
+      model: turn.model,
+    });
+    if (turn.planUpdated && turn.draftPlan) {
+      plannerSession.draftPlan = turn.draftPlan;
+      plannerSession.published = null;
+    }
+
+    return c.json({ ok: true, planUpdated: turn.planUpdated, ...plannerSession });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    logger.error("planner_chat_failed", { error: msg });
+    return c.json({ error: msg }, 500);
+  }
+});
+
+app.post("/api/planner/publish", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { repo?: string };
+  if (!plannerSession.draftPlan) {
+    return c.json({ error: "No draft plan ready to publish. Ask the planner to draft a plan first." }, 400);
+  }
+  try {
+    const config = loadConfig();
+    const repoKey = body.repo || plannerSession.repo || getFocusTarget().repo || "VerifyX";
+    const repoConfig = getRepoConfig(config, repoKey);
+    const created = await publishPlanToGitHub({
+      repoConfig,
+      plan: plannerSession.draftPlan,
+      driver: plannerSession.draftPlan.driver || "claude",
+      model: plannerSession.draftPlan.model || null,
+      logger,
+    });
+    plannerSession.published = created;
+    if (created.epic?.number) {
+      pushShellMessage({
+        ts: new Date().toISOString(),
+        role: "system",
+        text: `Owner approved & published Epic #${created.epic.number} (${plannerSession.draftPlan.epic.title}) with ${created.subtasks.length} subtask(s).`,
+      });
+    }
+    return c.json({ ok: true, created, ...plannerSession });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    logger.error("planner_publish_failed", { error: msg });
+    return c.json({ error: msg }, 500);
+  }
+});
+
+app.post("/api/planner", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    repo?: string;
+    goal?: string;
+    constraints?: string;
+    driver?: string;
+    publish?: boolean;
+  };
+  const goal = String(body.goal || "").trim();
+  if (!goal) {
+    return c.json({ error: "Provide a goal or feature idea to research and plan." }, 400);
+  }
+  try {
+    const config = loadConfig();
+    const repoKey = body.repo || getFocusTarget().repo || "VerifyX";
+    const repoConfig = getRepoConfig(config, repoKey);
+    const result = await runResearchAndPlan({
+      config,
+      repoConfig,
+      goal,
+      constraints: body.constraints || "",
+      driver: body.driver || "auto",
+      publish: body.publish !== false,
+      state: getSharedStateStore(),
+      logger,
+    });
+    if (result.created?.epic?.number) {
+      pushShellMessage({
+        ts: new Date().toISOString(),
+        role: "system",
+        text: `Planner created Epic #${result.created.epic.number} (${result.epic.title}) with ${result.created.subtasks.length} subtask(s) via ${result.driver}/${result.model || "default"}.`,
+      });
+    }
+    return c.json({ ok: true, ...result });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    logger.error("api_planner_failed", { error: msg });
+    return c.json({ error: msg }, 500);
+  }
+});
+
+app.post("/api/maintain/check", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    repo?: string;
+    autoCreateIssues?: boolean;
+  };
+  try {
+    const config = loadConfig();
+    const repoKey = body.repo || getFocusTarget().repo || "VerifyX";
+    const repoConfig = getRepoConfig(config, repoKey);
+    const report = await runMaintainCheck({
+      repoConfig,
+      autoCreateIssues: Boolean(body.autoCreateIssues),
+      logger,
+    });
+    return c.json({ ok: report.ok, ...report });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    logger.error("api_maintain_failed", { error: msg });
+    return c.json({ error: msg }, 500);
   }
 });
 
@@ -172,6 +1282,51 @@ if (process.env.FACTORY_CRON_ENABLED === "true") {
   const schedule = process.env.FACTORY_CRON_SCHEDULE || "*/10 * * * *";
   const repo = process.env.FACTORY_REPO || "VerifyX";
   const epic = process.env.FACTORY_EPIC || "541";
+  const directCron = process.env.FACTORY_CRON_DIRECT === "true";
+
+  const runDirectPass = async (triggerReason: string) => {
+    const config = loadConfig();
+    const maxSlots = config.runtime.concurrency || 2;
+    if (activeRuns.length >= maxSlots) {
+      logger.info("cron_skipped_slots_full", { activeRuns: activeRuns.length, maxSlots });
+      return;
+    }
+    const focus = getFocusTarget();
+    const repoConfig = getRepoConfig(config, focus.repo);
+    const state = getSharedStateStore();
+    const runEntry: ActiveRun = {
+      id: `cron-${Date.now().toString(36)}`,
+      kind: "pass",
+      repo: `${repoConfig.owner}/${repoConfig.name}`,
+      epic: focus.epic,
+      driver: "auto",
+      startedAt: new Date().toISOString(),
+    };
+    activeRuns.push(runEntry);
+    try {
+      logger.info("cron_direct_pass_start", { repo: focus.repo, epic: focus.epic, reason: triggerReason });
+      await runFactoryPass({
+        config,
+        repoConfig,
+        epicNumber: focus.epic,
+        requireQueuedLabel: false,
+        maxSubtasks: maxSlots - activeRuns.length + 1,
+        onEpicAdvance: (nextEpic: number, title: string) => {
+          setFocusTarget({ epic: nextEpic });
+          pushShellMessage({
+            ts: new Date().toISOString(),
+            role: "system",
+            text: `Auto-advanced Active Focus to Epic #${nextEpic} (${title}).`,
+          });
+        },
+        state,
+        logger,
+      });
+    } finally {
+      const idx = activeRuns.findIndex((r) => r.id === runEntry.id);
+      if (idx >= 0) activeRuns.splice(idx, 1);
+    }
+  };
 
   new Cron(
     schedule,
@@ -183,22 +1338,59 @@ if (process.env.FACTORY_CRON_ENABLED === "true") {
         }),
     },
     async () => {
-      await dispatch(FactoryDirector, {
-        id: `factory-${repo.toLowerCase()}`,
-        message: {
-          kind: "signal",
-          type: "schedule",
-          body: `Scheduled factory tick: run run_factory_pass for repo ${repo} on epic ${epic} with maxSubtasks=1.`,
-          attributes: {
-            repo,
-            epic,
-            scheduledAt: new Date().toISOString(),
+      if (directCron) {
+        await runDirectPass("direct_mode");
+        return;
+      }
+      try {
+        await dispatch(FactoryDirector, {
+          id: `factory-${repo.toLowerCase()}`,
+          message: {
+            kind: "signal",
+            type: "schedule",
+            body: `Scheduled factory tick: run run_factory_pass for repo ${repo} on epic ${epic} with maxSubtasks=1.`,
+            attributes: {
+              repo,
+              epic,
+              scheduledAt: new Date().toISOString(),
+            },
           },
-        },
-      });
+        });
+      } catch (err) {
+        logger.warn("cron_director_fallback_direct", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+        await runDirectPass("director_dispatch_error");
+      }
     }
   );
-  logger.info("cron_schedule_armed", { schedule, repo, epic });
+  logger.info("cron_schedule_armed", { schedule, repo, epic, directCron });
+}
+
+// Automatically discover which subscriptions have valid quota shortly after boot
+if (process.env.FACTORY_AUTO_PROBE !== "false") {
+  setTimeout(() => {
+    void (async () => {
+      try {
+        const config = loadConfig();
+        const focus = getFocusTarget();
+        const repoConfig = getRepoConfig(config, focus.repo);
+        const basePath = await ensureBaseRepo(config.runtime.reposDir, repoConfig);
+        const state = getSharedStateStore();
+        await probeDrivers({
+          config,
+          state,
+          logger,
+          worktreePath: basePath,
+          baseRepoPath: basePath,
+        });
+      } catch (err) {
+        logger.warn("startup_driver_probe_skipped", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    })();
+  }, 5000).unref();
 }
 
 export default app;

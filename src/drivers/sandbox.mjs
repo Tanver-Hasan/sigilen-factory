@@ -23,6 +23,10 @@ export function buildWorkerAuthEnvArgs(env = process.env) {
   if (env.CURSOR_API_KEY) {
     args.push("-e", `CURSOR_API_KEY=${env.CURSOR_API_KEY}`);
   }
+  // Devin CLI / API key (optional 4th coding provider)
+  if (env.DEVIN_API_KEY) {
+    args.push("-e", `DEVIN_API_KEY=${env.DEVIN_API_KEY}`);
+  }
   // Strictly READ-ONLY Cloudflare token for `cf` CLI & Cloudflare MCP inspection.
   // Never forwards a host write/deploy CLOUDFLARE_API_TOKEN.
   if (env.CLOUDFLARE_READONLY_API_TOKEN) {
@@ -45,6 +49,7 @@ export async function runInSandbox({
   readOnly = false,
   timeoutMs = 35 * 60 * 1000,
   shellCmd = null,
+  onStdoutLine = null,
 }) {
   if (runtime.executionMode !== "docker") {
     // In local/K8s Pod mode, avoid leaking Flue Director's ANTHROPIC_API_KEY into Claude Code CLI
@@ -68,6 +73,7 @@ export async function runInSandbox({
       env: childEnv,
       input: stdin,
       timeoutMs,
+      onStdoutLine,
     });
   }
 
@@ -102,8 +108,12 @@ export async function runInSandbox({
     String(runtime.workerCpus),
     "--memory",
     String(runtime.workerMemory),
+    "--pids-limit",
+    String(process.env.FACTORY_WORKER_PIDS_LIMIT || 256),
+    "--cap-drop=ALL",
     "--security-opt",
     "no-new-privileges:true",
+    ...(process.env.FACTORY_WORKER_NETWORK ? ["--network", process.env.FACTORY_WORKER_NETWORK] : []),
     "-e",
     "CI=true",
     "-e",
@@ -130,5 +140,6 @@ export async function runInSandbox({
   return runCmd("docker", dockerArgs, {
     input: stdin,
     timeoutMs,
+    onStdoutLine,
   });
 }

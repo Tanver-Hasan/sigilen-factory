@@ -7,7 +7,7 @@ AGENT_HOME="${HOME:-/agent-home}"
 SKILLS_SRC="/opt/factory/skills"
 CF_SKILLS_SRC="/opt/factory/vendor/cloudflare-skills/skills"
 
-mkdir -p "${AGENT_HOME}/.claude/skills" "${AGENT_HOME}/.cursor/skills" "${AGENT_HOME}/.cursor"
+mkdir -p "${AGENT_HOME}/.claude/skills" "${AGENT_HOME}/.cursor/skills" "${AGENT_HOME}/.cursor" "${AGENT_HOME}/.agents/skills"
 
 link_skills_from() {
   local src_dir="$1"
@@ -18,6 +18,7 @@ link_skills_from() {
         name="$(basename "${skill_dir}")"
         ln -sfn "${skill_dir}" "${AGENT_HOME}/.claude/skills/${name}"
         ln -sfn "${skill_dir}" "${AGENT_HOME}/.cursor/skills/${name}"
+        ln -sfn "${skill_dir}" "${AGENT_HOME}/.agents/skills/${name}"
       fi
     done
   fi
@@ -36,6 +37,11 @@ node -e '
     "cloudflare-docs": {
       type: "http",
       url: "https://docs.mcp.cloudflare.com/mcp"
+    },
+    "playwright": {
+      type: "stdio",
+      command: "npx",
+      args: ["--no-install", "@playwright/mcp", "--headless", "--no-sandbox"]
     }
   };
   if (process.env.CLOUDFLARE_READONLY_API_TOKEN) {

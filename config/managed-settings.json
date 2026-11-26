@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "permissions": {
+    "deny": [
+      "Bash(wrangler deploy*)",
+      "Bash(wrangler publish*)",
+      "Bash(wrangler secret*)",
+      "Bash(git push --force*)",
+      "Bash(git push -f*)",
+      "Bash(rm -rf /*)",
+      "Bash(printenv*)",
+      "Bash(curl *| bash*)",
+      "Bash(curl *| sh*)",
+      "Bash(wget *| sh*)",
+      "Bash(wget *| bash*)",
+      "Read(/agent-home/.claude/.credentials.json)",
+      "Read(/agent-home/.config/**)"
+    ]
+  },
+  "enableAllProjectMcpServers": false,
+  "allowManagedHooksOnly": true
+}
+

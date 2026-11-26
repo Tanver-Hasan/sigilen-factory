@@ -19,7 +19,9 @@ export function loadConfig(configPath = path.join(FACTORY_ROOT, "config", "repos
   const mergeModeEnv = process.env.FACTORY_MERGE_POLICY;
   const mergePolicy = {
     ...parsed.defaults.mergePolicy,
-    ...(mergeModeEnv === "auto-low-risk" || mergeModeEnv === "human-only"
+    ...(mergeModeEnv === "auto-all-verified" ||
+    mergeModeEnv === "auto-low-risk" ||
+    mergeModeEnv === "human-only"
       ? { mode: mergeModeEnv }
       : {}),
   };
@@ -40,6 +42,7 @@ export function loadConfig(configPath = path.join(FACTORY_ROOT, "config", "repos
     workerImage: process.env.FACTORY_WORKER_IMAGE || "verifyx-factory-worker:latest",
     workerCpus: process.env.FACTORY_WORKER_CPUS || "4",
     workerMemory: process.env.FACTORY_WORKER_MEMORY || "8g",
+    concurrency: parseIntEnv("FACTORY_CONCURRENCY", 2),
     reposDir: process.env.FACTORY_REPOS_DIR || path.join(FACTORY_ROOT, "repos"),
     worktreesDir: process.env.FACTORY_WORKTREES_DIR || path.join(FACTORY_ROOT, "worktrees"),
     stateFile:
@@ -48,19 +51,29 @@ export function loadConfig(configPath = path.join(FACTORY_ROOT, "config", "repos
     pnpmVolume: process.env.FACTORY_PNPM_VOLUME || "verifyx-factory-pnpm-store",
     authVolume: process.env.FACTORY_AUTH_VOLUME || "verifyx-factory-agent-auth",
     implementerDriver: process.env.FACTORY_IMPLEMENTER_DRIVER || "claude",
-    implementerFailover: process.env.FACTORY_IMPLEMENTER_FAILOVER || "cursor",
+    implementerFailover: process.env.FACTORY_IMPLEMENTER_FAILOVER || "antigravity,cursor,devin",
     verifierDriver: process.env.FACTORY_VERIFIER_DRIVER || "cursor",
-    verifierFailover: process.env.FACTORY_VERIFIER_FAILOVER || "claude",
+    verifierFailover: process.env.FACTORY_VERIFIER_FAILOVER || "antigravity,claude,devin",
     models: {
       claude: {
         high: process.env.CLAUDE_MODEL_HIGH || "opus",
-        standard: process.env.CLAUDE_MODEL_STANDARD || "sonnet",
-        fast: process.env.CLAUDE_MODEL_FAST || "haiku",
+        standard: process.env.CLAUDE_MODEL_STANDARD || "opus",
+        fast: process.env.CLAUDE_MODEL_FAST || "opus",
       },
       cursor: {
-        high: process.env.CURSOR_MODEL_HIGH || "grok-4.7",
-        standard: process.env.CURSOR_MODEL_STANDARD || "grok-4.6",
-        fast: process.env.CURSOR_MODEL_FAST || "composer-2.5",
+        high: process.env.CURSOR_MODEL_HIGH || "grok-4.7-high",
+        standard: process.env.CURSOR_MODEL_STANDARD || "grok-4.7-high",
+        fast: process.env.CURSOR_MODEL_FAST || "grok-4.7-high",
+      },
+      antigravity: {
+        high: process.env.ANTIGRAVITY_MODEL_HIGH || "gemini-4-neon-high",
+        standard: process.env.ANTIGRAVITY_MODEL_STANDARD || "gemini-4-neon-medium",
+        fast: process.env.ANTIGRAVITY_MODEL_FAST || "gemini-4-neon-low",
+      },
+      devin: {
+        high: process.env.DEVIN_MODEL_HIGH || "default",
+        standard: process.env.DEVIN_MODEL_STANDARD || "default",
+        fast: process.env.DEVIN_MODEL_FAST || "default",
       },
     },
   };

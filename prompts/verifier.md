@@ -21,6 +21,9 @@ Your job is to **fail closed**: approve ONLY if every acceptance criterion is ge
 {{GIT_DIFF}}
 ```
 
+## Security Review Layer (Gate B-Sec)
+{{SECURITY_REVIEW_GUIDANCE}}
+
 ## Verification Checklist
 1. Check **every** item in `## Acceptance criteria` one by one with concrete file/line evidence.
 2. Verify unit/regression tests actually assert the required behavior (no `.skip`, `.only`, weakened assertions, or mocking away the unit under test).

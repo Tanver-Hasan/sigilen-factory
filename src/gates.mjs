@@ -1,7 +1,15 @@
 import { renderPrompt } from "./config.mjs";
 import { invokeAgent } from "./drivers/index.mjs";
 import { runInSandbox } from "./drivers/sandbox.mjs";
+import { updateIssuePipeline, upsertPipelineCheck } from "./drivers/stream-tracker.mjs";
 import { checkForbiddenGateFiles } from "./policy.mjs";
+import {
+  buildSecurityReviewInstructions,
+  combineSecurityVerdicts,
+  resolveSecurityReviewDrivers,
+  scanDiffSecurity,
+  SecurityAuditLog,
+} from "./security-gate.mjs";
 
 /**
  * Extract the last JSON block from model output (prefers fenced ```json ... ``` blocks).
@@ -91,6 +99,7 @@ export async function runGateA({
   baseRepoPath,
   changedFiles,
   logger,
+  cycle = 1,
   sandboxRunner = runInSandbox,
 }) {
   const results = [];
@@ -114,6 +123,14 @@ export async function runGateA({
       ],
     };
   }
+
+  const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+  const gateAPrefix = cycle > 1 ? "Re-verify Gate A (after Gate B fix)" : "Gate A";
+  updateIssuePipeline(repoFull, issue.number, {
+    phase: "gate_a",
+    currentStep: `${gateAPrefix}: installing dependencies`,
+    checks: (repoConfig.gateACommands ?? []).map((c) => ({ name: c.name, status: "pending", durationMs: null })),
+  });
 
   // 1. Ensure dependencies are installed inside the worktree (fast with warm pnpm volume)
   if (repoConfig.installCmd) {
@@ -144,6 +161,11 @@ export async function runGateA({
   // 2. Run every configured deterministic check in order, failing fast on error
   for (const check of repoConfig.gateACommands ?? []) {
     logger?.info("gate_a_check_start", { check: check.name, issue: issue.number });
+    updateIssuePipeline(repoFull, issue.number, {
+      phase: "gate_a",
+      currentStep: `${gateAPrefix}: ${check.name}`,
+    });
+    upsertPipelineCheck(repoFull, issue.number, { name: check.name, status: "running", durationMs: null });
     const res = await sandboxRunner({
       runtime: config.runtime,
       worktreePath,
@@ -154,6 +176,11 @@ export async function runGateA({
     });
 
     const passed = res.code === 0;
+    upsertPipelineCheck(repoFull, issue.number, {
+      name: check.name,
+      status: passed ? "passed" : "failed",
+      durationMs: res.durationMs,
+    });
     const combined = `${res.stdout}\n${res.stderr}`.trim();
     results.push({
       name: check.name,
@@ -187,6 +214,7 @@ export function formatGateASummary(gateA) {
  */
 export async function runGateB({
   config,
+  repoConfig = null,
   state,
   logger,
   issue,
@@ -196,6 +224,53 @@ export async function runGateB({
   baseRepoPath,
   sandboxRunner = runInSandbox,
 }) {
+  const secReview = buildSecurityReviewInstructions({
+    changedFiles: diffSummary.changedFiles,
+    issueLabels: issue.labels,
+  });
+  const auditLog = new SecurityAuditLog(config.runtime?.stateFile);
+
+  // Layer 4: Deterministic 0-token secret & supply-chain scan before invoking Gate B LLM
+  const diffScan = scanDiffSecurity({
+    diff: diffSummary.diff,
+    changedFiles: diffSummary.changedFiles,
+    issueLabels: issue.labels,
+  });
+  if (!diffScan.passed) {
+    const allFindings = [...diffScan.secretFindings, ...diffScan.supplyChainFindings];
+    auditLog.record({
+      event: "gate_a_sec_blocked",
+      repo: `${repoConfig?.owner || ""}/${repoConfig?.name || ""}`,
+      issue: issue.number,
+      secretCount: diffScan.secretFindings.length,
+      supplyChainCount: diffScan.supplyChainFindings.length,
+      findings: allFindings.slice(0, 8),
+    });
+    logger?.warn("gate_a_sec_blocked", {
+      issue: issue.number,
+      secretCount: diffScan.secretFindings.length,
+      supplyChainCount: diffScan.supplyChainFindings.length,
+    });
+    return {
+      rateLimited: false,
+      passed: false,
+      driver: "security-gate",
+      model: "deterministic-0-token",
+      verdict: {
+        verdict: "FAIL",
+        summary: `Blocked by deterministic Security Gate (${allFindings.length} finding(s)).`,
+        criteria: [],
+        defects: allFindings.map((f) => ({
+          severity: "blocker",
+          file: f.file,
+          line: 1,
+          issue: f.detail,
+          required_fix: `Remove secret or revert unauthorized change to ${f.file}.`,
+        })),
+      },
+    };
+  }
+
   const prompt = renderPrompt("verifier", {
     ISSUE_NUMBER: issue.number,
     ISSUE_TITLE: issue.title,
@@ -204,38 +279,190 @@ export async function runGateB({
     GATE_A_SUMMARY: formatGateASummary(gateA),
     CHANGED_FILES: diffSummary.changedFiles.map((f) => `- ${f}`).join("\n") || "(none)",
     GIT_DIFF: diffSummary.diff || "(empty diff)",
+    SECURITY_REVIEW_GUIDANCE: secReview.promptSection,
   });
 
-  const agentRes = await invokeAgent({
-    config,
-    state,
-    logger,
-    role: "verifier",
-    tier: "high",
-    prompt,
-    worktreePath,
-    baseRepoPath,
-    readOnly: true,
-    sandboxRunner,
-  });
+  const repoFull = `${repoConfig?.owner || ""}/${repoConfig?.name || ""}`;
+  const invokeVerifier = (cfg) =>
+    invokeAgent({
+      config: cfg,
+      state,
+      logger,
+      role: "verifier",
+      tier: "high",
+      prompt,
+      worktreePath,
+      baseRepoPath,
+      readOnly: true,
+      sandboxRunner,
+      onDriverStart: ({ driver, model, role }) => {
+        if (repoConfig?.owner && repoConfig?.name) {
+          updateIssuePipeline(repoFull, issue.number, {
+            phase: "gate_b",
+            activeDriver: driver,
+            activeModel: model || "default",
+            activeRole: role,
+            securityElevated: secReview.elevated,
+            currentStep: secReview.elevated
+              ? `Gate B-Sec (${driver}${model ? `/${model}` : ""}) verifying diff + Cloudflare/VerifyX security skills`
+              : `Gate B (${driver}${model ? `/${model}` : ""}) verifying diff`,
+          });
+        }
+      },
+    });
 
+  // Elevated Gate B-Sec: combine multiple independent LLMs in parallel (e.g. antigravity + claude)
+  // for Cloudflare & VerifyX security-sensitive diffs, merging verdicts fail-closed.
+  const secDrivers = secReview.elevated ? resolveSecurityReviewDrivers(config) : [];
+  if (secReview.elevated && secDrivers.length > 1) {
+    if (repoConfig?.owner && repoConfig?.name) {
+      updateIssuePipeline(repoFull, issue.number, {
+        phase: "gate_b",
+        activeDriver: secDrivers.join(" + "),
+        activeModel: "multi-llm-ensemble",
+        activeRole: "verifier",
+        securityElevated: true,
+        currentStep: `Gate B-Sec (${secDrivers.join(" + ")}) combined multi-LLM Cloudflare/VerifyX security review`,
+      });
+    }
+    logger?.info("gate_b_sec_multi_llm_start", {
+      issue: issue.number,
+      drivers: secDrivers,
+    });
+
+    const ensembleResults = await Promise.all(
+      secDrivers.map(async (drv) => {
+        const singleCfg = {
+          ...config,
+          runtime: {
+            ...config.runtime,
+            verifierDriver: drv,
+            verifierFailover: "",
+          },
+        };
+        const res = await invokeVerifier(singleCfg);
+        if (res.rateLimited) return { rateLimited: true, driver: drv };
+        const parsedJson = res.ok ? extractFinalJson(res.stdout) : null;
+        return {
+          rateLimited: false,
+          ok: res.ok && Boolean(parsedJson),
+          driver: res.driver || drv,
+          model: res.model || "default",
+          verdict: parsedJson ? validateVerifierVerdict(parsedJson) : null,
+        };
+      })
+    );
+
+    if (ensembleResults.every((r) => r.rateLimited)) {
+      return { rateLimited: true, passed: false, verdict: null };
+    }
+
+    const validReviews = ensembleResults.filter((r) => !r.rateLimited && r.verdict);
+    if (validReviews.length === 0) {
+      return {
+        rateLimited: false,
+        passed: false,
+        malformed: true,
+        verdict: validateVerifierVerdict(null),
+        driver: secDrivers.join(" + "),
+        model: "multi-llm-ensemble",
+      };
+    }
+
+    const combined = combineSecurityVerdicts(validReviews);
+    const combinedDriver = validReviews.map((r) => r.driver).join(" + ");
+    const combinedModel = validReviews.map((r) => r.model).join(" + ");
+    auditLog.record({
+      event: "gate_b_sec_verdict",
+      repo: repoFull,
+      issue: issue.number,
+      driver: combinedDriver,
+      model: combinedModel,
+      reviewers: combined.reviewers,
+      passed: combined.verdict === "PASS",
+      attachedSkills: secReview.attachedSkills,
+      defectCount: combined.defects?.length ?? 0,
+    });
+    return {
+      rateLimited: false,
+      passed: combined.verdict === "PASS",
+      malformed: false,
+      verdict: combined,
+      driver: combinedDriver,
+      model: combinedModel,
+    };
+  }
+
+  let agentRes = await invokeVerifier(config);
   if (agentRes.rateLimited) {
     return { rateLimited: true, passed: false, verdict: null };
   }
+
+  let parsed = agentRes.ok ? extractFinalJson(agentRes.stdout) : null;
+
+  // If the primary verifier crashed or returned malformed non-JSON, immediately fail over
+  // to the remaining verifier driver chain instead of blaming the code & re-running Gate A.
+  if (!parsed && agentRes.driver) {
+    const failedDriver = String(agentRes.driver).toLowerCase();
+    const remaining = [
+      ...String(config.runtime.verifierDriver || "").split(","),
+      ...String(config.runtime.verifierFailover || "").split(","),
+    ]
+      .map((s) => s.trim().toLowerCase())
+      .filter((d, idx, arr) => Boolean(d) && d !== failedDriver && arr.indexOf(d) === idx);
+
+    if (remaining.length > 0) {
+      logger?.warn("gate_b_verifier_malformed_failover", {
+        issue: issue.number,
+        failedDriver,
+        fallbackDrivers: remaining,
+      });
+      const fallbackConfig = {
+        ...config,
+        runtime: {
+          ...config.runtime,
+          verifierDriver: remaining[0],
+          verifierFailover: remaining.slice(1).join(","),
+        },
+      };
+      const retryRes = await invokeVerifier(fallbackConfig);
+      if (retryRes.rateLimited) {
+        return { rateLimited: true, passed: false, verdict: null };
+      }
+      agentRes = retryRes;
+      parsed = agentRes.ok ? extractFinalJson(agentRes.stdout) : null;
+    }
+  }
+
   if (!agentRes.ok) {
     return {
       rateLimited: false,
       passed: false,
+      malformed: true,
       verdict: validateVerifierVerdict(null),
+      driver: agentRes.driver,
+      model: agentRes.model,
       rawError: agentRes.stderr,
     };
   }
 
-  const parsed = extractFinalJson(agentRes.stdout);
   const verdict = validateVerifierVerdict(parsed);
+  if (secReview.elevated) {
+    auditLog.record({
+      event: "gate_b_sec_verdict",
+      repo: repoFull,
+      issue: issue.number,
+      driver: agentRes.driver,
+      model: agentRes.model,
+      passed: verdict.verdict === "PASS",
+      attachedSkills: secReview.attachedSkills,
+      defectCount: verdict.defects?.length ?? 0,
+    });
+  }
   return {
     rateLimited: false,
     passed: verdict.verdict === "PASS",
+    malformed: !parsed,
     verdict,
     driver: agentRes.driver,
     model: agentRes.model,

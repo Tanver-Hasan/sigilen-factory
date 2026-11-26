@@ -121,6 +121,31 @@ export async function fetchEpicWithSubIssues(owner, name, epicNumber) {
 /**
  * Fetch open issues matching a label (used when running across a repo queue instead of one Epic).
  */
+export async function fetchSingleIssue(owner, name, issueNumber) {
+  const { stdout } = await runCmdOrThrow(
+    "gh",
+    [
+      "issue",
+      "view",
+      String(issueNumber),
+      "-R",
+      `${owner}/${name}`,
+      "--json",
+      "number,title,state,body,labels",
+    ],
+    { timeoutMs: 30_000 }
+  );
+  const item = JSON.parse(stdout);
+  return {
+    number: item.number,
+    title: item.title,
+    state: (item.state || "OPEN").toUpperCase(),
+    body: item.body ?? "",
+    labels: (item.labels ?? []).map((l) => l.name),
+    hasOpenPr: false,
+  };
+}
+
 export async function fetchOpenIssuesByLabel(owner, name, label) {
   const { stdout } = await runCmdOrThrow(
     "gh",
@@ -201,11 +226,105 @@ export async function editIssueLabels(owner, name, issueNumber, { add = [], remo
   await runCmdOrThrow("gh", args, { timeoutMs: 30_000 });
 }
 
+export async function fetchOpenEpics(owner, name) {
+  const query = `
+    query($owner: String!, $name: String!) {
+      repository(owner: $owner, name: $name) {
+        issues(first: 50, states: OPEN, labels: ["epic"], orderBy: { field: UPDATED_AT, direction: DESC }) {
+          nodes {
+            number
+            title
+            url
+            labels(first: 15) { nodes { name } }
+            subIssuesSummary { total completed percentCompleted }
+          }
+        }
+      }
+    }
+  `;
+  const data = await ghGraphql(query, { owner, name });
+  return (data.repository?.issues?.nodes ?? []).map((n) => ({
+    number: n.number,
+    title: n.title,
+    url: n.url,
+    labels: n.labels.nodes.map((l) => l.name),
+    progress: n.subIssuesSummary ?? { total: 0, completed: 0, percentCompleted: 0 },
+  }));
+}
+
+export async function fetchIssueComments(owner, name, issueNumber, limit = 15) {
+  const { stdout } = await runCmdOrThrow(
+    "gh",
+    ["issue", "view", String(issueNumber), "-R", `${owner}/${name}`, "--json", "comments"],
+    { timeoutMs: 30_000 }
+  );
+  const parsed = JSON.parse(stdout || "{}");
+  const comments = Array.isArray(parsed.comments) ? parsed.comments : [];
+  return comments.slice(-limit).map((c) => ({
+    author: c.author?.login || "unknown",
+    createdAt: c.createdAt || "",
+    body: String(c.body || ""),
+  }));
+}
+
 export async function commentOnIssue(owner, name, issueNumber, body) {
   await runCmdOrThrow(
     "gh",
     ["issue", "comment", String(issueNumber), "-R", `${owner}/${name}`, "--body", body],
     { timeoutMs: 30_000 }
+  );
+}
+
+export async function closeIssue(owner, name, issueNumber, comment = "") {
+  const args = ["issue", "close", String(issueNumber), "-R", `${owner}/${name}`];
+  if (comment) args.push("--comment", comment);
+  await runCmdOrThrow("gh", args, { timeoutMs: 30_000 });
+}
+
+export async function createIssue(owner, name, { title, body, labels = [] }) {
+  const args = [
+    "issue",
+    "create",
+    "-R",
+    `${owner}/${name}`,
+    "--title",
+    title,
+    "--body",
+    body,
+  ];
+  for (const l of labels) {
+    if (l) args.push("--label", l);
+  }
+  const { stdout } = await runCmdOrThrow("gh", args, { timeoutMs: 45_000 });
+  const url = stdout.trim().split("\n").pop();
+  const match = url.match(/\/issues\/(\d+)/);
+  return {
+    url,
+    number: match ? Number.parseInt(match[1], 10) : null,
+  };
+}
+
+export async function linkSubIssue(owner, name, parentNumber, childNumber) {
+  const { stdout } = await runCmdOrThrow(
+    "gh",
+    ["api", `repos/${owner}/${name}/issues/${childNumber}`, "--jq", ".id"],
+    { timeoutMs: 20_000 }
+  );
+  const childId = Number.parseInt(stdout.trim(), 10);
+  if (!Number.isFinite(childId)) return;
+  await runCmdOrThrow(
+    "gh",
+    [
+      "api",
+      "--method",
+      "POST",
+      "-H",
+      "Accept: application/vnd.github+json",
+      `repos/${owner}/${name}/issues/${parentNumber}/sub_issues`,
+      "-F",
+      `sub_issue_id=${childId}`,
+    ],
+    { timeoutMs: 20_000 }
   );
 }
 
@@ -237,6 +356,8 @@ export async function createPullRequest(owner, name, { base, head, title, body }
 }
 
 export async function fetchPrDetails(owner, name, prNumber) {
+  // Query PR metadata, review threads, and StatusContexts via GraphQL (works on fine-grained PATs
+  // without requiring the CheckRun GraphQL permission), then enrich with Actions workflow runs.
   const query = `
     query($owner: String!, $name: String!, $number: Int!) {
       repository(owner: $owner, name: $name) {
@@ -254,7 +375,6 @@ export async function fetchPrDetails(owner, name, prNumber) {
                   state
                   contexts(first: 50) {
                     nodes {
-                      ... on CheckRun { name status conclusion detailsUrl }
                       ... on StatusContext { context state targetUrl }
                     }
                   }
@@ -284,7 +404,42 @@ export async function fetchPrDetails(owner, name, prNumber) {
     }
   `;
   const data = await ghGraphql(query, { owner, name, number: Number(prNumber) });
-  return data.repository?.pullRequest ?? null;
+  const pr = data.repository?.pullRequest ?? null;
+  if (!pr) return null;
+
+  // Enrich statusCheckRollup with exact Check Runs (job names like "Verify / Checks") for headRefOid
+  if (pr.headRefOid) {
+    try {
+      const { stdout } = await runCmdOrThrow(
+        "gh",
+        ["api", `repos/${owner}/${name}/commits/${encodeURIComponent(pr.headRefOid)}/check-runs?per_page=50`],
+        { timeoutMs: 30_000 }
+      );
+      const parsed = JSON.parse(stdout || "{}");
+      const runs = Array.isArray(parsed.check_runs) ? parsed.check_runs : [];
+      const runContexts = runs.map((r) => ({
+        name: r.name,
+        status: r.status === "completed" ? "COMPLETED" : String(r.status || "PENDING").toUpperCase(),
+        conclusion: r.conclusion ? String(r.conclusion).toUpperCase() : null,
+        detailsUrl: r.html_url,
+      }));
+
+      const lastCommit = pr.commits?.nodes?.[0]?.commit;
+      if (lastCommit) {
+        if (!lastCommit.statusCheckRollup) {
+          lastCommit.statusCheckRollup = { state: "PENDING", contexts: { nodes: [] } };
+        }
+        const existing = (lastCommit.statusCheckRollup.contexts?.nodes ?? []).filter(
+          (n) => n && Object.keys(n).length > 0
+        );
+        lastCommit.statusCheckRollup.contexts = { nodes: [...existing, ...runContexts] };
+      }
+    } catch {
+      // Fall back to StatusContext-only rollup if Actions API is unavailable
+    }
+  }
+
+  return pr;
 }
 
 export async function replyToReviewThread(threadId, body) {
@@ -333,5 +488,89 @@ export async function listOpenFactoryPrs(owner, name) {
     ],
     { timeoutMs: 60_000 }
   );
-  return JSON.parse(stdout).filter((pr) => pr.headRefName?.startsWith("factory/issue-"));
+  const all = JSON.parse(stdout);
+  if (process.env.FACTORY_SHEPHERD_ALL_PRS !== "false") {
+    return all;
+  }
+  return all.filter((pr) => pr.headRefName?.startsWith("factory/issue-"));
+}
+
+export async function fetchRunFailedLogsById(owner, name, runId) {
+  if (!runId) return "";
+  try {
+    const { stdout } = await runCmdOrThrow(
+      "gh",
+      ["run", "view", String(runId), "-R", `${owner}/${name}`, "--log-failed"],
+      { timeoutMs: 30_000 }
+    );
+    return String(stdout || "").trim().slice(-4500);
+  } catch {
+    return "";
+  }
+}
+
+export async function rerunFailedWorkflow(owner, name, runId) {
+  if (!runId) return false;
+  await runCmdOrThrow(
+    "gh",
+    ["run", "rerun", String(runId), "-R", `${owner}/${name}`, "--failed"],
+    { timeoutMs: 30_000 }
+  );
+  return true;
+}
+
+export async function fetchRecentDeployRuns(owner, name, branch = "main") {
+  const { stdout } = await runCmdOrThrow(
+    "gh",
+    [
+      "api",
+      `repos/${owner}/${name}/actions/runs?branch=${encodeURIComponent(branch)}&per_page=15`,
+    ],
+    { timeoutMs: 30_000 }
+  );
+  const parsed = JSON.parse(stdout || "{}");
+  const runs = Array.isArray(parsed.workflow_runs) ? parsed.workflow_runs : [];
+  return runs
+    .filter((r) => /deploy/i.test(String(r.name || "")) || /deploy/i.test(String(r.path || "")))
+    .map((r) => ({
+      id: r.id,
+      name: r.name,
+      path: r.path,
+      status: r.status,
+      conclusion: r.conclusion,
+      headSha: r.head_sha,
+      htmlUrl: r.html_url,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    }));
+}
+
+export async function fetchFailedRunLogs(owner, name, headSha) {
+  if (!headSha) return "";
+  try {
+    const { stdout } = await runCmdOrThrow(
+      "gh",
+      ["api", `repos/${owner}/${name}/actions/runs?head_sha=${encodeURIComponent(headSha)}&per_page=10`],
+      { timeoutMs: 30_000 }
+    );
+    const parsed = JSON.parse(stdout || "{}");
+    const failed = (parsed.workflow_runs ?? []).filter(
+      (r) => r.status === "completed" && !["success", "neutral", "skipped"].includes(String(r.conclusion))
+    );
+    const chunks = [];
+    for (const run of failed.slice(0, 2)) {
+      const logRes = await runCmd(
+        "gh",
+        ["run", "view", String(run.id), "-R", `${owner}/${name}`, "--log-failed"],
+        { timeoutMs: 30_000 }
+      );
+      const excerpt = (logRes.stdout || logRes.stderr || "").trim().slice(-2500);
+      if (excerpt) {
+        chunks.push(`### Failed Workflow: ${run.name} (${run.html_url})\n\`\`\`\n${excerpt}\n\`\`\``);
+      }
+    }
+    return chunks.join("\n\n");
+  } catch {
+    return "";
+  }
 }

@@ -8,13 +8,15 @@ export function buildClaudeInvocation({
   prompt,
   model,
   readOnly = false,
-  maxTurns = 30,
+  streamJson = false,
+  maxTurns = Number.parseInt(process.env.FACTORY_MAX_TURNS || "60", 10) || 60,
   mcpConfigPath = process.env.FACTORY_CLAUDE_MCP_CONFIG || "/agent-home/.claude-mcp.json",
 }) {
   const args = [
     "-p",
     "--output-format",
-    "text",
+    streamJson ? "stream-json" : "text",
+    ...(streamJson ? ["--verbose"] : []),
     "--max-turns",
     String(maxTurns),
   ];
@@ -28,8 +30,8 @@ export function buildClaudeInvocation({
   }
 
   if (readOnly) {
-    // Independent Verifier: strictly read-only tools (plus kernel-enforced :ro mount in Docker)
-    args.push("--allowedTools", "Read,Grep,Glob,mcp__cloudflare-docs__*");
+    // Independent Verifier & Agent Shell: read-only tools + Bash + Docs/Playwright MCP (repo is kernel-enforced :ro in Docker)
+    args.push("--allowedTools", "Read,Grep,Glob,Bash,mcp__cloudflare-docs__*,mcp__playwright__*");
   } else {
     // Runs inside an ephemeral sandboxed container mounted ONLY on one git worktree
     args.push("--dangerously-skip-permissions");

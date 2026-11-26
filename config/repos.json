@@ -54,7 +54,7 @@
         },
         {
           "name": "affected-typecheck",
-          "cmd": "PLAN_OUT=$(mktemp) && GITHUB_OUTPUT=$PLAN_OUT CI_SCOPE=affected BASE_SHA=origin/main HEAD_SHA=HEAD node scripts/ci-package-plan.mjs && eval \"$(sed 's/^/export /' $PLAN_OUT)\" && rm -f $PLAN_OUT && if [ \"${has_packages:-false}\" = \"true\" ] || [ \"${coverage:-}\" = \"all\" ]; then PACKAGE_PLAN=\"$packages\" PACKAGE_COVERAGE=\"$coverage\" PACKAGE_REASON=\"$reason\" node scripts/ci-package-checks.mjs --checks typecheck; fi"
+          "cmd": "node -e 'const fs=require(\"fs\"),cp=require(\"child_process\"),f=\"/tmp/gh-out-\"+process.pid;cp.execFileSync(\"node\",[\"scripts/ci-package-plan.mjs\"],{stdio:\"inherit\",env:{...process.env,GITHUB_OUTPUT:f,CI_SCOPE:\"affected\",BASE_SHA:\"origin/main\",HEAD_SHA:\"HEAD\"}});const out={},ls=fs.readFileSync(f,\"utf8\").split(/\\r?\\n/);fs.unlinkSync(f);for(let i=0;i<ls.length;i++){const m=ls[i].match(/^([^=<]+)<<(.+)$/);if(m){const b=[];while(++i<ls.length&&ls[i]!==m[2])b.push(ls[i]);out[m[1]]=b.join(\"\\n\");}else{const q=ls[i].indexOf(\"=\");if(q>0)out[ls[i].slice(0,q)]=ls[i].slice(q+1);}}if(out.has_packages===\"true\"||out.coverage===\"all\"){cp.execFileSync(\"node\",[\"scripts/ci-package-checks.mjs\",\"--checks\",\"typecheck\"],{stdio:\"inherit\",env:{...process.env,PACKAGE_PLAN:out.packages||\"\",PACKAGE_COVERAGE:out.coverage||\"\",PACKAGE_REASON:out.reason||\"\"}});}'"
         },
         {
           "name": "lint",
@@ -66,11 +66,11 @@
         },
         {
           "name": "affected-test",
-          "cmd": "PLAN_OUT=$(mktemp) && GITHUB_OUTPUT=$PLAN_OUT CI_SCOPE=affected BASE_SHA=origin/main HEAD_SHA=HEAD node scripts/ci-package-plan.mjs && eval \"$(sed 's/^/export /' $PLAN_OUT)\" && rm -f $PLAN_OUT && if [ \"${has_packages:-false}\" = \"true\" ]; then PACKAGE_PLAN=\"$packages\" PACKAGE_COVERAGE=\"$coverage\" PACKAGE_REASON=\"$reason\" node scripts/ci-package-checks.mjs --checks test; fi"
+          "cmd": "node -e 'const fs=require(\"fs\"),cp=require(\"child_process\"),f=\"/tmp/gh-out-\"+process.pid;cp.execFileSync(\"node\",[\"scripts/ci-package-plan.mjs\"],{stdio:\"inherit\",env:{...process.env,GITHUB_OUTPUT:f,CI_SCOPE:\"affected\",BASE_SHA:\"origin/main\",HEAD_SHA:\"HEAD\"}});const out={},ls=fs.readFileSync(f,\"utf8\").split(/\\r?\\n/);fs.unlinkSync(f);for(let i=0;i<ls.length;i++){const m=ls[i].match(/^([^=<]+)<<(.+)$/);if(m){const b=[];while(++i<ls.length&&ls[i]!==m[2])b.push(ls[i]);out[m[1]]=b.join(\"\\n\");}else{const q=ls[i].indexOf(\"=\");if(q>0)out[ls[i].slice(0,q)]=ls[i].slice(q+1);}}if(out.has_packages===\"true\"){cp.execFileSync(\"node\",[\"scripts/ci-package-checks.mjs\",\"--checks\",\"test\"],{stdio:\"inherit\",env:{...process.env,PACKAGE_PLAN:out.packages||\"\",PACKAGE_COVERAGE:out.coverage||\"\",PACKAGE_REASON:out.reason||\"\"}});}'"
         },
         {
           "name": "affected-audits",
-          "cmd": "PLAN_OUT=$(mktemp) && GITHUB_OUTPUT=$PLAN_OUT CI_SCOPE=affected BASE_SHA=origin/main HEAD_SHA=HEAD node scripts/ci-package-plan.mjs && eval \"$(sed 's/^/export /' $PLAN_OUT)\" && rm -f $PLAN_OUT && if [ \"${has_packages:-false}\" = \"true\" ] || [ \"${coverage:-}\" = \"all\" ]; then PACKAGE_PLAN=\"$packages\" PACKAGE_COVERAGE=\"$coverage\" PACKAGE_REASON=\"$reason\" node scripts/ci-package-checks.mjs --checks security,codex; fi"
+          "cmd": "node -e 'const fs=require(\"fs\"),cp=require(\"child_process\"),f=\"/tmp/gh-out-\"+process.pid;cp.execFileSync(\"node\",[\"scripts/ci-package-plan.mjs\"],{stdio:\"inherit\",env:{...process.env,GITHUB_OUTPUT:f,CI_SCOPE:\"affected\",BASE_SHA:\"origin/main\",HEAD_SHA:\"HEAD\"}});const out={},ls=fs.readFileSync(f,\"utf8\").split(/\\r?\\n/);fs.unlinkSync(f);for(let i=0;i<ls.length;i++){const m=ls[i].match(/^([^=<]+)<<(.+)$/);if(m){const b=[];while(++i<ls.length&&ls[i]!==m[2])b.push(ls[i]);out[m[1]]=b.join(\"\\n\");}else{const q=ls[i].indexOf(\"=\");if(q>0)out[ls[i].slice(0,q)]=ls[i].slice(q+1);}}if(out.has_packages===\"true\"||out.coverage===\"all\"){cp.execFileSync(\"node\",[\"scripts/ci-package-checks.mjs\",\"--checks\",\"security,codex\"],{stdio:\"inherit\",env:{...process.env,PACKAGE_PLAN:out.packages||\"\",PACKAGE_COVERAGE:out.coverage||\"\",PACKAGE_REASON:out.reason||\"\"}});}'"
         }
       ],
       "forbiddenGatePaths": [

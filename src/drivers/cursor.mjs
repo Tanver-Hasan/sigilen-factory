@@ -3,8 +3,8 @@
  * Uses the user's existing Cursor subscription for cross-agent verification and
  * automatic failover when Claude Code hits a subscription rate-limit window.
  */
-export function buildCursorInvocation({ prompt, model, readOnly = false }) {
-  const args = ["-p", "--output-format", "text"];
+export function buildCursorInvocation({ prompt, model, readOnly = false, streamJson = false }) {
+  const args = ["-p", "--trust", "--output-format", streamJson ? "stream-json" : "text"];
 
   if (model) {
     args.push("--model", model);

@@ -52,6 +52,19 @@ services:
       - verifyx-factory-state:/state
     restart: unless-stopped
 
+  # Cloudflare Tunnel sidecar — exposes http://flue-factory:3000 at https://factory.tanver.xyz
+  # behind Cloudflare Access with zero open inbound host ports.
+  # Reads TUNNEL_TOKEN from ../.env automatically.
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    command: tunnel --no-autoupdate run
+    env_file:
+      - path: ../.env
+        required: false
+    depends_on:
+      - flue-factory
+    restart: unless-stopped
+
 volumes:
   verifyx-factory-repos:
     name: verifyx-factory-repos

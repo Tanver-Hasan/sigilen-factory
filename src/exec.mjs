@@ -13,6 +13,7 @@ export function runCmd(command, args = [], options = {}) {
     input = null,
     timeoutMs = 10 * 60 * 1000,
     shell = false,
+    onStdoutLine = null,
   } = options;
 
   return new Promise((resolve) => {
@@ -28,6 +29,7 @@ export function runCmd(command, args = [], options = {}) {
     const stderrChunks = [];
     let stdoutBytes = 0;
     let stderrBytes = 0;
+    let stdoutLineBuf = "";
     let timedOut = false;
 
     const timer =
@@ -43,6 +45,20 @@ export function runCmd(command, args = [], options = {}) {
       if (stdoutBytes < MAX_CAPTURE_BYTES) {
         stdoutChunks.push(chunk);
         stdoutBytes += chunk.length;
+      }
+      if (typeof onStdoutLine === "function") {
+        stdoutLineBuf += chunk.toString("utf8");
+        const lines = stdoutLineBuf.split(/\r?\n/);
+        stdoutLineBuf = lines.pop() ?? "";
+        for (const line of lines) {
+          if (line.trim()) {
+            try {
+              onStdoutLine(line);
+            } catch {
+              // Ignore listener errors so process capture is unaffected
+            }
+          }
+        }
       }
     });
 
@@ -84,11 +100,34 @@ export function runCmd(command, args = [], options = {}) {
   });
 }
 
+function formatArgForError(arg) {
+  const s = String(arg ?? "");
+  if (s.startsWith("query=")) return "query=<graphql>";
+  const singleLine = s.replace(/\s+/g, " ").trim();
+  return singleLine.length > 100 ? `${singleLine.slice(0, 97)}...` : singleLine;
+}
+
+function cleanErrorDetail(raw) {
+  const stripped = String(raw || "")
+    .replace(/\u001b\[[0-9;]*[a-zA-Z]/g, "")
+    .replace(/\r/g, "");
+  const lines = stripped
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const deduped = [];
+  for (const line of lines) {
+    if (deduped[deduped.length - 1] !== line) deduped.push(line);
+  }
+  return deduped.join(" | ").slice(0, 600) || "unknown error";
+}
+
 export async function runCmdOrThrow(command, args = [], options = {}) {
   const result = await runCmd(command, args, options);
   if (result.code !== 0) {
-    const detail = (result.stderr || result.stdout || result.error || "unknown error").slice(0, 1200);
-    throw new Error(`Command failed (${command} ${args.join(" ")} -> exit ${result.code}): ${detail}`);
+    const safeArgs = args.map(formatArgForError).join(" ");
+    const detail = cleanErrorDetail(result.stderr || result.stdout || result.error);
+    throw new Error(`Command failed (${command} ${safeArgs} -> exit ${result.code}): ${detail}`);
   }
   return result;
 }

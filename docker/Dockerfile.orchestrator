@@ -21,16 +21,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
      > /etc/apt/sources.list.d/github-cli.list \
   && apt-get update && apt-get install -y --no-install-recommends gh \
   && rm -rf /var/lib/apt/lists/* \
+  && git config --system --add safe.directory '*' \
   && npm install -g cf
 
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
 
-COPY flue.config.ts vite.config.ts tsconfig.json ./
+COPY flue.config.ts vite.config.ts vite.ui.config.ts tsconfig.json ./
 COPY config ./config
 COPY prompts ./prompts
 COPY skills ./skills
+COPY web ./web
 COPY src ./src
 
 RUN npm run build

@@ -30,6 +30,22 @@ export function evaluateMergePolicy({
     };
   }
 
+  if (mergePolicy.mode === "auto-all-verified") {
+    const labelSet = new Set(issueLabels);
+    if (labelSet.has("needs-owner-approval")) {
+      return {
+        action: "park_for_human",
+        autoMerge: false,
+        reasons: ["needs_owner_approval_label"],
+      };
+    }
+    return {
+      action: "auto_merge",
+      autoMerge: true,
+      reasons: ["all_verified_green"],
+    };
+  }
+
   if (mergePolicy.mode !== "auto-low-risk") {
     return {
       action: "park_for_human",
@@ -93,7 +109,12 @@ export function checkForbiddenGateFiles({ repoConfig, issueLabels = [], changedF
     return { ok: true, violations: [] };
   }
 
-  const forbidden = repoConfig.forbiddenGatePaths ?? [];
+  const forbidden = [
+    ...(repoConfig.forbiddenGatePaths ?? []),
+    "pnpm-workspace.yaml",
+    ".npmrc",
+    ".mcp.json",
+  ];
   const violations = changedFiles.filter((file) =>
     forbidden.some((prefix) => file === prefix || file.startsWith(prefix))
   );
