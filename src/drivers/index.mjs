@@ -43,6 +43,13 @@ export function isAuthOrCreditError(result) {
   return AUTH_OR_CREDIT_PATTERNS.some((re) => re.test(combined));
 }
 
+export function isDriverMissingError(result) {
+  if (!result || result.code === 0) return false;
+  if (result.code === 127) return true;
+  const combined = `${result.stderr || ""}\n${result.stdout || ""}`;
+  return /exec:\s*\S+:\s*not found|command not found|\bENOENT\b/i.test(combined);
+}
+
 function normalizeDriverName(name) {
   const trimmed = String(name || "").trim().toLowerCase();
   if (trimmed === "agy") return "antigravity";
@@ -141,7 +148,15 @@ export function selectDistributedDrivers({
       }
     }
     busyCounts.set(chosen, minLoad + 1);
-    const fallbackChain = ordered.filter((d) => d !== chosen).join(",");
+    const fallbackChain = ordered
+      .filter((d) => {
+        if (d === chosen) return false;
+        const hs = state?.data?.driverHealth?.[d]?.status;
+        if (hs === "unconfigured") return false;
+        if (d === "devin" && !process.env.DEVIN_API_KEY && !process.env.DEVIN_CLI_BIN) return false;
+        return true;
+      })
+      .join(",");
     assignments.push({ primary: chosen, failover: fallbackChain });
   }
   return { healthyPool: healthy, assignments };
@@ -186,6 +201,13 @@ export async function invokeAgent({
   let lastResult = null;
 
   for (const driverName of candidates) {
+    if (
+      state?.data?.driverHealth?.[driverName]?.status === "unconfigured" ||
+      (driverName === "devin" && !process.env.DEVIN_API_KEY && !process.env.DEVIN_CLI_BIN)
+    ) {
+      logger?.info("driver_unconfigured_skip", { driver: driverName, role });
+      continue;
+    }
     if (state?.isDriverCoolingDown(driverName)) {
       const remainingMin = Math.ceil(state.getDriverCooldownRemainingMs(driverName) / 60_000);
       logger?.warn("driver_cooling_down_skip", { driver: driverName, role, remainingMin });
@@ -291,6 +313,23 @@ export async function invokeAgent({
         signature: doomLoopInfo.signature,
       });
       rateLimitedAll = false;
+      continue;
+    }
+
+    if (isDriverMissingError(result)) {
+      const until = new Date(Date.now() + 6 * 60 * 60 * 1000).toISOString();
+      state?.setDriverCooldown(driverName, until, "cli_not_installed");
+      if (state?.data) {
+        if (!state.data.driverHealth) state.data.driverHealth = {};
+        state.data.driverHealth[driverName] = {
+          ...(state.data.driverHealth[driverName] || {}),
+          status: "unconfigured",
+          checkedAt: new Date().toISOString(),
+          detail: (result.stderr || result.stdout || `${driverName} CLI not found`).trim().slice(0, 220),
+        };
+        state.save();
+      }
+      logger?.warn("driver_missing_cli_failover", { driver: driverName, role, code: result.code });
       continue;
     }
 
