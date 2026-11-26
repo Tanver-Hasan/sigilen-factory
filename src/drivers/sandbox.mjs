@@ -8,6 +8,24 @@ import { runCmd } from "../exec.mjs";
  *   - `local`: directly in the current container/WSL environment (used when the orchestrator
  *     itself is already running inside a Kubernetes worker Job or local WSL sandbox).
  */
+export function buildWorkerAuthEnvArgs(env = process.env) {
+  const args = [];
+  // Claude subscription headless token (`claude setup-token`) — uses flat-rate Claude subscription
+  if (env.CLAUDE_CODE_OAUTH_TOKEN) {
+    args.push("-e", `CLAUDE_CODE_OAUTH_TOKEN=${env.CLAUDE_CODE_OAUTH_TOKEN}`);
+  }
+  // Optional opt-in API key for Claude Code CLI workers. Kept separate from ANTHROPIC_API_KEY
+  // so Flue Director's Haiku key never accidentally forces Claude Code off your subscription.
+  if (env.WORKER_ANTHROPIC_API_KEY) {
+    args.push("-e", `ANTHROPIC_API_KEY=${env.WORKER_ANTHROPIC_API_KEY}`);
+  }
+  // Cursor CLI headless key (Cursor Dashboard -> Integrations -> User API Keys)
+  if (env.CURSOR_API_KEY) {
+    args.push("-e", `CURSOR_API_KEY=${env.CURSOR_API_KEY}`);
+  }
+  return args;
+}
+
 export async function runInSandbox({
   runtime,
   worktreePath,
@@ -20,14 +38,25 @@ export async function runInSandbox({
   shellCmd = null,
 }) {
   if (runtime.executionMode !== "docker") {
+    // In local/K8s Pod mode, avoid leaking Flue Director's ANTHROPIC_API_KEY into Claude Code CLI
+    // unless WORKER_ANTHROPIC_API_KEY was explicitly set.
+    const childEnv = { ...process.env };
+    if (childEnv.WORKER_ANTHROPIC_API_KEY) {
+      childEnv.ANTHROPIC_API_KEY = childEnv.WORKER_ANTHROPIC_API_KEY;
+    } else if (command === "claude") {
+      delete childEnv.ANTHROPIC_API_KEY;
+    }
+
     if (shellCmd) {
       return runCmd("bash", ["-euo", "pipefail", "-c", shellCmd], {
         cwd: worktreePath,
+        env: childEnv,
         timeoutMs,
       });
     }
     return runCmd(command, args, {
       cwd: worktreePath,
+      env: childEnv,
       input: stdin,
       timeoutMs,
     });
@@ -72,6 +101,7 @@ export async function runInSandbox({
     "PNPM_STORE_DIR=/pnpm-store",
     "-e",
     "HOME=/agent-home",
+    ...buildWorkerAuthEnvArgs(process.env),
     ...repoMounts,
     "-v",
     `${runtime.pnpmVolume}:/pnpm-store:rw`,

@@ -6,7 +6,27 @@ import test from "node:test";
 import { loadConfig } from "../src/config.mjs";
 import { buildClaudeInvocation } from "../src/drivers/claude.mjs";
 import { invokeAgent, isRateLimitError } from "../src/drivers/index.mjs";
+import { buildWorkerAuthEnvArgs } from "../src/drivers/sandbox.mjs";
 import { StateStore } from "../src/state.mjs";
+
+test("buildWorkerAuthEnvArgs forwards subscription/cursor tokens without leaking Flue Director ANTHROPIC_API_KEY", () => {
+  const args = buildWorkerAuthEnvArgs({
+    ANTHROPIC_API_KEY: "sk-ant-director-only",
+    CLAUDE_CODE_OAUTH_TOKEN: "oauth-sub-token",
+    CURSOR_API_KEY: "cursor-key-123",
+  });
+  assert.deepEqual(args, [
+    "-e",
+    "CLAUDE_CODE_OAUTH_TOKEN=oauth-sub-token",
+    "-e",
+    "CURSOR_API_KEY=cursor-key-123",
+  ]);
+
+  const optInApi = buildWorkerAuthEnvArgs({
+    WORKER_ANTHROPIC_API_KEY: "sk-ant-worker-opt-in",
+  });
+  assert.deepEqual(optInApi, ["-e", "ANTHROPIC_API_KEY=sk-ant-worker-opt-in"]);
+});
 
 test("isRateLimitError detects subscription usage caps and HTTP 429", () => {
   assert.equal(isRateLimitError({ code: 1, stderr: "5-hour limit reached, try again at 4pm" }), true);
