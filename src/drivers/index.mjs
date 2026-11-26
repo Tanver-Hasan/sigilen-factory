@@ -271,14 +271,32 @@ export async function invokeAgent({
     }
 
     if (isRateLimitError(result) || isAuthOrCreditError(result)) {
-      const reason = isRateLimitError(result) ? "subscription_rate_limit" : "auth_or_credit_error";
-      const cooldownMs = config.budgets.rateLimitCooldownMin * 60 * 1000;
+      const isLimit = isRateLimitError(result);
+      const reason = isLimit ? "subscription_rate_limit" : "auth_or_credit_error";
+      const combinedErr = `${result.stderr || ""}\n${result.stdout || ""}`;
+      const isWeeklyCap = /weekly\s+limit/i.test(combinedErr);
+      const cooldownMin = isWeeklyCap
+        ? Math.max(config.budgets.rateLimitCooldownMin, 360)
+        : config.budgets.rateLimitCooldownMin;
+      const cooldownMs = cooldownMin * 60 * 1000;
       const until = new Date(Date.now() + cooldownMs).toISOString();
       state?.setDriverCooldown(driverName, until, reason);
+      if (state?.data) {
+        if (!state.data.driverHealth) state.data.driverHealth = {};
+        state.data.driverHealth[driverName] = {
+          ...(state.data.driverHealth[driverName] || {}),
+          status: isLimit ? "rate_limited" : "auth_error",
+          cooldownUntil: until,
+          checkedAt: new Date().toISOString(),
+          detail: combinedErr.trim().slice(0, 220),
+        };
+        state.save();
+      }
       logger?.warn("driver_failover", {
         driver: driverName,
         role,
         reason,
+        weeklyCap: isWeeklyCap,
         cooldownUntil: until,
       });
       continue;
