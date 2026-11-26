@@ -7,7 +7,7 @@ import { ensureBaseRepo } from "./worktree.mjs";
 export function formatGithubSnapshotForPlanner(snapshot) {
   if (!snapshot) return "";
   const lines = [
-    `## Live Read-Only GitHub Snapshot (fetched ${snapshot.fetchedAt})`,
+    `## Live GitHub Epics & Issues Snapshot (fetched ${snapshot.fetchedAt})`,
     `- **Parenting style used in this repo:** ${snapshot.parentingStyle}`,
     `- **GitHub CLI (\`gh\`) enabled:** You also have authenticated \`gh\` CLI access (\`gh issue list/view/create/edit/close/delete\`, \`gh api .../sub_issues\`) for this interactive owner session. Ask for owner confirmation before executing bulk writes/closes/deletes, then run \`gh\` directly once approved.`,
     "",
@@ -157,6 +157,7 @@ export async function runResearchAndPlan({
   state,
   logger,
   sandboxRunner,
+  signal = null,
 }) {
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const basePath = await ensureBaseRepo(config.runtime.reposDir, repoConfig);
@@ -187,8 +188,20 @@ export async function runResearchAndPlan({
     baseRepoPath: basePath,
     readOnly: true,
     allowGithubCli: true,
+    ...(signal ? { signal } : {}),
     ...(sandboxRunner ? { sandboxRunner } : {}),
   });
+
+  if (res.aborted) {
+    return {
+      aborted: true,
+      driver: res.driver || plannerDriver,
+      model: res.model || plannerModel,
+      reply: "",
+      draftPlan,
+      planUpdated: false,
+    };
+  }
 
   if (!res.ok) {
     throw new Error(
@@ -316,6 +329,7 @@ export async function runPlannerChatTurn({
   state,
   logger,
   sandboxRunner,
+  signal = null,
 }) {
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const basePath = await ensureBaseRepo(config.runtime.reposDir, repoConfig);
@@ -338,7 +352,7 @@ export async function runPlannerChatTurn({
 
   const prompt = [
     `You are the Frontier Research & Architecture Planner for **${repoFull}** (AI-Native SDLC Phase 1 & 2).`,
-    "You have **read-only** access to the entire live repository checkout mounted at the workspace root, PLUS a live read-only GitHub Epics & Issues snapshot injected below by the orchestrator. Before making claims or proposals, inspect root `AGENTS.md` / `CLAUDE.md`, relevant `packages/*/AGENTS.md`, `architecture/` (including threat-model docs), `migrations/`, source code, routes, schemas, and tests.",
+    `You have **read-only** access to the live repository checkout mounted at the workspace root, AND **full authenticated GitHub CLI (\`gh\`) read/write/update/delete access** (\`gh issue list/view/create/edit/close/delete\`, \`gh api .../sub_issues\`) against **${repoFull}** (plus a pre-loaded live GitHub Epics & Issues snapshot below). Before making claims or proposals, inspect root \`AGENTS.md\` / \`CLAUDE.md\`, relevant \`packages/*/AGENTS.md\`, \`architecture/\` (including threat-model docs), \`migrations/\`, source code, routes, schemas, and tests.`,
     "",
     "## Your Role in This Interactive Session",
     "1. Research the codebase thoroughly and explain findings clearly to the owner.",
@@ -383,8 +397,20 @@ export async function runPlannerChatTurn({
     baseRepoPath: basePath,
     readOnly: true,
     allowGithubCli: true,
+    ...(signal ? { signal } : {}),
     ...(sandboxRunner ? { sandboxRunner } : {}),
   });
+
+  if (res.aborted) {
+    return {
+      aborted: true,
+      driver: res.driver || plannerDriver,
+      model: res.model || plannerModel,
+      reply: "",
+      draftPlan,
+      planUpdated: false,
+    };
+  }
 
   if (!res.ok) {
     throw new Error(
