@@ -6,6 +6,7 @@ import { buildContextPack } from "./context-pack.mjs";
 import { invokeAgent, selectDistributedDrivers } from "./drivers/index.mjs";
 import {
   finishIssuePipeline,
+  getLiveAgentsSnapshot,
   startIssuePipeline,
   updateIssuePipeline,
 } from "./drivers/stream-tracker.mjs";
@@ -108,6 +109,64 @@ export function resolveResumeStage({ resumed, existingItem, currentDiffHash, cha
     return "gate_a";
   }
   return "implementing";
+}
+
+const RESUMABLE_STAGE_PRIORITY = {
+  gate_a_passed: 0,
+  implementing: 1,
+  paused_rate_limit: 2,
+  approved: 3,
+};
+
+/**
+ * Find interrupted / paused items that are NOT currently running in a live pipeline
+ * so "Run Next" always resumes existing work before claiming brand-new backlog items.
+ */
+export function findInterruptedResumableIssues({
+  repoFull,
+  issues = [],
+  state,
+  labelsConfig = {},
+  activePipelineIssues = null,
+}) {
+  const runningSet =
+    activePipelineIssues instanceof Set
+      ? activePipelineIssues
+      : new Set(
+          (getLiveAgentsSnapshot().pipelines || [])
+            .filter((p) => !repoFull || p.repo === repoFull)
+            .map((p) => p.issueNumber)
+        );
+
+  const issueByNumber = new Map(issues.map((i) => [i.number, i]));
+  const candidates = [];
+
+  for (const item of state?.listItems?.() || []) {
+    if (repoFull && item.repo !== repoFull) continue;
+    if (!(item.stage in RESUMABLE_STAGE_PRIORITY)) continue;
+    if (runningSet.has(item.issueNumber)) continue;
+
+    const ghIssue = issueByNumber.get(item.issueNumber);
+    if (!ghIssue) continue;
+    if (String(ghIssue.state || "OPEN").toUpperCase() !== "OPEN") continue;
+    if (ghIssue.hasOpenPr) continue;
+
+    const labels = ghIssue.labels ?? [];
+    if (labelsConfig.blocked && labels.includes(labelsConfig.blocked)) continue;
+    if (labelsConfig.needsApproval && labels.includes(labelsConfig.needsApproval)) continue;
+
+    candidates.push({
+      issue: ghIssue,
+      stage: item.stage,
+      priority: RESUMABLE_STAGE_PRIORITY[item.stage],
+      updatedAt: item.updatedAt || "",
+    });
+  }
+
+  candidates.sort(
+    (a, b) => a.priority - b.priority || String(b.updatedAt).localeCompare(String(a.updatedAt))
+  );
+  return candidates.map((c) => c.issue);
 }
 
 export async function processSingleIssue({ config, repoConfig, epic, issue, state, logger }) {
@@ -855,7 +914,15 @@ export async function runFactoryPass({
       requireQueuedLabel,
     });
 
-    if (plan.eligible.length === 0) {
+    const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+    const interruptedResumable = findInterruptedResumableIssues({
+      repoFull,
+      issues,
+      state,
+      labelsConfig: config.labels,
+    });
+
+    if (interruptedResumable.length === 0 && plan.eligible.length === 0) {
       // Auto-close the parent Epic when every sub-issue is closed
       if (
         epic &&
@@ -933,9 +1000,18 @@ export async function runFactoryPass({
       break;
     }
 
-    // Select up to `maxParallel` non-overlapping issues for concurrent execution
-    const wave = [plan.eligible[0].issue];
+    // Prioritize interrupted/paused items with preserved worktrees FIRST, then fill with new eligible issues
     const waveLimit = Math.min(maxParallel, remaining);
+    const wave = interruptedResumable.slice(0, waveLimit);
+    if (wave.length > 0) {
+      logger.info("run_next_prioritized_interrupted", {
+        repo: repoFull,
+        issues: wave.map((i) => i.number),
+      });
+    }
+    if (wave.length === 0 && plan.eligible.length > 0) {
+      wave.push(plan.eligible[0].issue);
+    }
     while (wave.length < waveLimit) {
       const nextPlan = planBacklog({
         issues: issues.filter((iss) => !wave.some((w) => w.number === iss.number)),

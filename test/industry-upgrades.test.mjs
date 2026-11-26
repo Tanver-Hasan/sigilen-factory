@@ -8,6 +8,7 @@ import { buildContextPack, extractReferencedTargets } from "../src/context-pack.
 import { buildWorkerAuthEnvArgs } from "../src/drivers/sandbox.mjs";
 import { createDoomLoopDetector } from "../src/drivers/stream-tracker.mjs";
 import { LessonsAndEvalsStore } from "../src/lessons.mjs";
+import { findInterruptedResumableIssues } from "../src/orchestrator.mjs";
 import { formatGithubSnapshotForPlanner } from "../src/planner.mjs";
 
 test("createDoomLoopDetector trips after threshold identical non-read calls and resets on change", () => {
@@ -171,4 +172,31 @@ test("buildWorkerAuthEnvArgs forwards GH_TOKEN only when allowGithubCli is true"
   const chatArgs = buildWorkerAuthEnvArgs(env, { allowGithubCli: true });
   assert.ok(chatArgs.includes("GH_TOKEN=ghp_test_token_123"));
   assert.ok(chatArgs.includes("GITHUB_TOKEN=ghp_test_token_123"));
+});
+
+test("findInterruptedResumableIssues prioritizes non-running gate_a_passed & implementing items over new work", () => {
+  const fakeState = {
+    listItems: () => [
+      { repo: "Tanver-Hasan/VerifyX", issueNumber: 1150, stage: "implementing", updatedAt: "2026-11-26T17:00:00Z" },
+      { repo: "Tanver-Hasan/VerifyX", issueNumber: 1163, stage: "gate_a_passed", updatedAt: "2026-11-26T17:05:00Z" },
+      { repo: "Tanver-Hasan/VerifyX", issueNumber: 1160, stage: "implementing", updatedAt: "2026-11-26T17:10:00Z" },
+    ],
+  };
+  const issues = [
+    { number: 1150, state: "OPEN", labels: ["factory:in-progress"], hasOpenPr: false },
+    { number: 1163, state: "OPEN", labels: ["factory:in-progress"], hasOpenPr: false },
+    { number: 1160, state: "OPEN", labels: ["factory:in-progress"], hasOpenPr: false },
+  ];
+  // 1160 is actively running -> should be excluded; 1163 (gate_a_passed) should come before 1150 (implementing)
+  const resumable = findInterruptedResumableIssues({
+    repoFull: "Tanver-Hasan/VerifyX",
+    issues,
+    state: fakeState,
+    labelsConfig: { blocked: "factory:blocked", needsApproval: "needs-owner-approval" },
+    activePipelineIssues: new Set([1160]),
+  });
+  assert.deepEqual(
+    resumable.map((i) => i.number),
+    [1163, 1150]
+  );
 });
