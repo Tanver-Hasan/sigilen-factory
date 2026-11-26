@@ -812,7 +812,7 @@ async function markBlocked(config, repoConfig, issueNumber, state, detail) {
     issueNumber,
     `### Factory Blocked\n\n${detail}\n\n_Worktree cleaned up; continuing with remaining unblocked subtasks._`
   );
-  state.upsertItem(repoFull, issueNumber, { stage: "blocked", reason: String(detail || "").slice(0, 1200) });
+  state.upsertItem(repoFull, issueNumber, { stage: "blocked", reason: String(detail || "").slice(0, 4000) });
 }
 
 /**

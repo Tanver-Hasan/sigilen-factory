@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   Activity,
   Bot,
@@ -21,7 +21,9 @@ import {
 } from "lucide-react";
 import { SdlcLiveDiagram } from "./components/SdlcLiveDiagram";
 import { PlannerSlackChat, type PlannerLiveStream } from "./components/PlannerSlackChat";
+import { ReadableDetails } from "./components/ReadableDetails";
 import { SecurityCenterView } from "./components/SecurityCenterView";
+import { getModelContextWindow } from "./components/model-meta";
 
 type ViewId = "overview" | "backlog" | "agents" | "planner" | "sdlc" | "security" | "subscriptions" | "shell" | "capabilities";
 
@@ -60,7 +62,7 @@ interface LivePipeline {
   issueNumber: number;
   title: string;
   tier: string;
-  phase: "implementing" | "gate_a" | "gate_b" | "creating_pr";
+  phase: "implementing" | "gate_a" | "gate_b" | "creating_pr" | "awaiting_deploy";
   currentStep: string;
   activeDriver?: string | null;
   activeModel?: string | null;
@@ -86,6 +88,7 @@ interface TrackedItem {
   lastDriver?: string | null;
   lastModel?: string | null;
   updatedAt?: string;
+  deferred?: boolean;
 }
 
 interface SubagentEntry {
@@ -133,7 +136,7 @@ interface StatusPayload {
   drivers?: { implementer: string; verifier: string };
   models?: Record<string, { high: string; standard: string; fast: string }>;
   skills?: Array<{ name: string; description: string; source: string }>;
-  mcp?: Array<{ name: string; url: string; status: string; auth: string }>;
+  mcp?: Array<{ name: string; url: string; status: string; auth: string; login?: string; mode?: string; detail?: string; tools?: string[]; expiresAt?: string | null; region?: string }>;
   liveAgents?: { workers: LiveWorker[]; pipelines?: LivePipeline[]; recentSubagents: SubagentEntry[] };
   driverHealth?: Record<
     string,
@@ -271,14 +274,54 @@ function stageBadgeClass(stage: string) {
     case "needs_owner_approval":
     case "ready_for_review":
     case "unconfigured":
+    case "saved":
       return "bg-amber-500/15 text-amber-300 border-amber-500/35";
     case "blocked":
     case "failed":
+    case "auth_error":
     case "high":
       return "bg-rose-500/15 text-rose-300 border-rose-500/35";
     default:
       return "bg-slate-500/15 text-slate-300 border-slate-500/35";
   }
+}
+
+function McpLoginPrompt({
+  items,
+  busy,
+  onSignIn,
+}: {
+  items: Array<{ name: string }>;
+  busy: string | null;
+  onSignIn: (name: string) => void;
+}) {
+  if (items.length === 0) return null;
+  return (
+    <section aria-label="MCP sign-in" className="rounded-2xl border border-amber-400/40 bg-[#1a1408] p-3 shadow-[0_12px_40px_rgba(0,0,0,0.35)]">
+      <div className="text-[11px] font-bold uppercase tracking-wider text-amber-200">MCP login expired</div>
+      <ul className="mt-2 flex flex-col gap-2" role="list">
+        {items.map((item) => {
+          const label = item.name === "aws-mcp" ? "AWS" : "Cloudflare";
+          return (
+            <li key={item.name} className="rounded-xl border border-white/10 bg-black/25 p-2.5">
+              <div className="text-xs font-semibold text-white">{label}</div>
+              <p className="mt-1 text-[11px] leading-relaxed text-slate-300">
+                {label} login expired. Sign in to keep using it for troubleshooting.
+              </p>
+              <button
+                type="button"
+                disabled={busy === item.name}
+                className="mt-2 rounded-lg border border-amber-400/40 bg-amber-500/15 px-3 py-1.5 text-[11px] font-semibold text-amber-100 disabled:opacity-50"
+                onClick={() => onSignIn(item.name)}
+              >
+                {busy === item.name ? "Opening sign-in…" : `Sign in with ${label}`}
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
 }
 
 export function App() {
@@ -296,6 +339,7 @@ export function App() {
   const [selectedPipelineKey, setSelectedPipelineKey] = useState<string | null>(null);
   const [runDriver, setRunDriver] = useState<string>("auto");
   const [autoScroll, setAutoScroll] = useState(true);
+  const [pipelineFollow, setPipelineFollow] = useState(true);
   const [shellMessages, setShellMessages] = useState<ShellMessage[]>([]);
   const [shellInput, setShellInput] = useState("");
   const [shellDriver, setShellDriver] = useState("auto");
@@ -405,9 +449,16 @@ export function App() {
     createdIssues?: Array<{ number: number; url: string }>;
   } | null>(null);
   const [toast, setToast] = useState("");
+  const [cfToken, setCfToken] = useState("");
+  const [cfBusy, setCfBusy] = useState(false);
+  const [awsToken, setAwsToken] = useState("");
+  const [awsRegion, setAwsRegion] = useState("us-east-1");
+  const [awsBusy, setAwsBusy] = useState(false);
 
   const logBoxRef = useRef<HTMLDivElement | null>(null);
   const chatBoxRef = useRef<HTMLDivElement | null>(null);
+  const pipelineStreamRef = useRef<HTMLDivElement | null>(null);
+  const pipelineIssueRef = useRef("");
 
   const flash = useCallback((msg: string) => {
     setToast(msg);
@@ -425,6 +476,15 @@ export function App() {
       }
     } catch {
       // Ignore transient network errors
+    }
+  }, []);
+
+  const loadLiveStatus = useCallback(async () => {
+    try {
+      const statusRes = await fetch("/api/status");
+      if (statusRes.ok) setStatus(await statusRes.json());
+    } catch {
+      // Ignore transient polling errors
     }
   }, []);
 
@@ -566,18 +626,24 @@ export function App() {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ repo }),
       });
-      const data = await res.json();
-      if (res.ok) {
+      const data = await res.json().catch(() => null);
+      if (res.ok && data) {
         setPlannerPublished(data.published || data.created || null);
         flash(
           data.created?.epic?.number
             ? `Approved & published Epic #${data.created.epic.number} with ${data.created.subtasks?.length ?? 0} subtasks`
             : "Plan published to GitHub"
         );
-        await Promise.all([loadEpics(repo, true), loadPlanAndStatus(), loadShell()]);
+        // Refresh epics/status in background so the button unblocks immediately
+        void Promise.all([loadEpics(repo, true), loadPlanAndStatus(), loadShell()]);
+      } else if (res.status === 524 || res.status === 504) {
+        flash("Publish is still completing on the server — syncing status…");
+        void loadPlannerChat();
       } else {
-        flash(data.error || "Failed to publish plan");
+        flash(data?.error || "Failed to publish plan");
       }
+    } catch {
+      void loadPlannerChat();
     } finally {
       setPlannerPublishing(false);
     }
@@ -616,7 +682,7 @@ export function App() {
             return next;
           });
         })
-        .catch(() => {});
+        .catch(() => { });
     }, 1500);
     return () => window.clearInterval(timer);
   }, [oauthSessions, loadPlanAndStatus]);
@@ -635,13 +701,33 @@ export function App() {
     void loadLogs();
     void loadShell();
     void loadEvals();
-    const logTimer = window.setInterval(() => void loadLogs(), 2500);
-    const statusTimer = window.setInterval(() => void loadPlanAndStatus(), 6000);
+    const logTimer = window.setInterval(() => void loadLogs(), 2000);
+    const statusTimer = window.setInterval(() => void loadPlanAndStatus(), 10000);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") {
+        void loadLiveStatus();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
       window.clearInterval(logTimer);
       window.clearInterval(statusTimer);
+      document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [loadPlanAndStatus, loadLogs, loadShell, loadEvals]);
+  }, [loadPlanAndStatus, loadLiveStatus, loadLogs, loadShell, loadEvals]);
+
+  const hasActiveExecution = Boolean(
+    (status?.activeRuns && status.activeRuns.length > 0) ||
+    status?.activeRun ||
+    (status?.liveAgents?.pipelines && status.liveAgents.pipelines.length > 0) ||
+    (status?.liveAgents?.workers && status.liveAgents.workers.length > 0)
+  );
+
+  useEffect(() => {
+    const intervalMs = hasActiveExecution ? 1500 : 4000;
+    const liveTimer = window.setInterval(() => void loadLiveStatus(), intervalMs);
+    return () => window.clearInterval(liveTimer);
+  }, [hasActiveExecution, loadLiveStatus]);
 
   useEffect(() => {
     if (autoScroll && logBoxRef.current) {
@@ -675,9 +761,10 @@ export function App() {
     });
     const data = await res.json();
     flash(res.ok ? `Started pass on ${repo}${epic ? ` #${epic}` : ""} (${runDriver})` : data.error || "Failed to start");
-    await Promise.all([loadPlanAndStatus(), loadLogs()]);
+    await loadLiveStatus();
+    void Promise.all([loadPlanAndStatus(), loadLogs()]);
     if (res.ok) {
-      window.setTimeout(() => void loadPlanAndStatus(), 1500);
+      window.setTimeout(() => void loadLiveStatus(), 800);
     }
   };
 
@@ -719,6 +806,27 @@ export function App() {
     }
   };
 
+  const handleDeferIssue = async (issueNumber: number, deferred: boolean, itemRepo?: string) => {
+    setApprovingIssue(issueNumber);
+    try {
+      const repoName = itemRepo ? itemRepo.split("/").pop() || repo : repo;
+      const res = await fetch(`/api/issues/${issueNumber}/defer`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ repo: repoName, deferred }),
+      });
+      const data = await res.json().catch(() => ({}));
+      flash(res.ok
+        ? deferred
+          ? `Deferred #${issueNumber} — it stays out of the queue until you return it`
+          : `Returned #${issueNumber} to the queue`
+        : data.error || "Could not update deferral");
+      if (res.ok) await loadPlanAndStatus();
+    } finally {
+      setApprovingIssue(null);
+    }
+  };
+
   const handleResumeIssue = async (issueNumber: number, itemRepo?: string) => {
     setApprovingIssue(issueNumber);
     try {
@@ -739,8 +847,9 @@ export function App() {
           : data.error || "Resume failed"
       );
       if (res.ok) {
-        await Promise.all([loadPlanAndStatus(), loadLogs()]);
-        window.setTimeout(() => void loadPlanAndStatus(), 1500);
+        await loadLiveStatus();
+        void Promise.all([loadPlanAndStatus(), loadLogs()]);
+        window.setTimeout(() => void loadLiveStatus(), 800);
       }
     } finally {
       setApprovingIssue(null);
@@ -803,6 +912,29 @@ export function App() {
   const repoFull = plan?.repo || `Tanver-Hasan/${repo}`;
   const liveWorkers = status?.liveAgents?.workers || [];
   const livePipelines = status?.liveAgents?.pipelines || [];
+  const followedPipeline =
+    livePipelines.find((p) => p.key === selectedPipelineKey) || livePipelines[0] || null;
+  const followedIssue = followedPipeline ? String(followedPipeline.issueNumber) : "";
+  let pipelineStreamCursor = followedIssue;
+  if (followedIssue) {
+    let count = 0;
+    let ts = "";
+    for (const entry of logs) {
+      if (String(entry.issue ?? "") !== followedIssue) continue;
+      count += 1;
+      ts = String(entry.ts || "");
+    }
+    pipelineStreamCursor = `${followedIssue}:${count}:${ts}`;
+  }
+
+  useLayoutEffect(() => {
+    const el = pipelineStreamRef.current;
+    if (!el) return;
+    const issueChanged = pipelineIssueRef.current !== followedIssue;
+    pipelineIssueRef.current = followedIssue;
+    if (issueChanged && !pipelineFollow) setPipelineFollow(true);
+    if (pipelineFollow || issueChanged) el.scrollTop = el.scrollHeight;
+  }, [pipelineStreamCursor, pipelineFollow, view, followedIssue]);
   const recentSubagents = status?.liveAgents?.recentSubagents || [];
   const activeRunsList = status?.activeRuns || (status?.activeRun ? [status.activeRun] : []);
   const maxSlots = status?.concurrency || plan?.concurrency || 2;
@@ -839,6 +971,33 @@ export function App() {
       return "Waiting for your architecture/product decision (approve inline in Tracked Runs or Agent Shell).";
     }
     return "";
+  };
+
+  const expiredMcp = (status?.mcp || []).filter((item) => item.login === "expired");
+  const mcpSignInBusy = cfBusy ? "cloudflare-api" : awsBusy ? "aws-mcp" : null;
+  const startMcpSignIn = (name: string) => {
+    const path = name === "aws-mcp" ? "/api/mcp/aws/oauth/start" : "/api/mcp/cloudflare/oauth/start";
+    const label = name === "aws-mcp" ? "AWS" : "Cloudflare";
+    if (name === "aws-mcp") setAwsBusy(true);
+    else setCfBusy(true);
+    void fetch(path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: name === "aws-mcp" ? JSON.stringify({ region: awsRegion }) : "{}",
+    })
+      .then(async (res) => {
+        const data = (await res.json().catch(() => ({}))) as { url?: string; error?: string };
+        if (!res.ok || !data.url) {
+          flash(data.error || `Could not start ${label} sign-in`);
+          return;
+        }
+        window.open(data.url, "_blank", "noopener,noreferrer");
+        flash(`Approve ${label} in the new tab. This prompt closes when the login is saved.`);
+      })
+      .finally(() => {
+        if (name === "aws-mcp") setAwsBusy(false);
+        else setCfBusy(false);
+      });
   };
 
   return (
@@ -878,11 +1037,10 @@ export function App() {
               </div>
               <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-slate-400 sm:text-xs">
                 <span
-                  className={`inline-block h-2 w-2 shrink-0 rounded-full ${
-                    isRunning
+                  className={`inline-block h-2 w-2 shrink-0 rounded-full ${isRunning
                       ? "animate-pulse bg-emerald-400 shadow-[0_0_10px_rgba(52,211,153,0.85)]"
                       : "bg-emerald-400/80"
-                  }`}
+                    }`}
                   aria-hidden="true"
                 />
                 <span className="truncate">
@@ -900,11 +1058,10 @@ export function App() {
               type="button"
               onClick={() => setMobileControlsOpen((v) => !v)}
               aria-expanded={mobileControlsOpen}
-              className={`inline-flex min-h-9 items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-semibold transition ${
-                mobileControlsOpen
+              className={`inline-flex min-h-9 items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-semibold transition ${mobileControlsOpen
                   ? "border-blue-400/50 bg-blue-500/20 text-blue-100"
                   : "border-white/12 bg-[#111827] text-slate-200"
-              }`}
+                }`}
             >
               <Wrench className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Controls</span>
@@ -921,9 +1078,8 @@ export function App() {
           </div>
 
           <div
-            className={`${
-              mobileControlsOpen ? "flex" : "hidden"
-            } w-full flex-col gap-2 pt-1 md:flex md:w-auto md:flex-row md:flex-wrap md:items-center md:gap-2.5 md:pt-0`}
+            className={`${mobileControlsOpen ? "flex" : "hidden"
+              } w-full flex-col gap-2 pt-1 md:flex md:w-auto md:flex-row md:flex-wrap md:items-center md:gap-2.5 md:pt-0`}
           >
             {/* Target Focus Cluster */}
             <div className="flex flex-col gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.025] p-1.5 sm:flex-row sm:flex-wrap sm:items-center sm:p-1">
@@ -1077,11 +1233,10 @@ export function App() {
                   type="button"
                   aria-current={active ? "page" : undefined}
                   onClick={() => setView(item.id)}
-                  className={`relative flex min-h-10 items-center justify-between gap-2.5 rounded-xl border px-3 py-2 text-left text-xs font-semibold transition ${
-                    active
+                  className={`relative flex min-h-10 items-center justify-between gap-2.5 rounded-xl border px-3 py-2 text-left text-xs font-semibold transition ${active
                       ? "border-blue-500/40 bg-gradient-to-r from-blue-500/20 to-indigo-500/10 text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]"
                       : "border-transparent bg-transparent text-slate-400 hover:bg-white/[0.04] hover:text-slate-200"
-                  }`}
+                    }`}
                 >
                   {active && (
                     <span
@@ -1094,9 +1249,8 @@ export function App() {
                     <span className="whitespace-nowrap">{item.label}</span>
                   </span>
                   <span
-                    className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold tabular-nums ${
-                      active ? "bg-blue-500/25 text-blue-200" : "bg-white/[0.06] text-slate-400"
-                    }`}
+                    className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold tabular-nums ${active ? "bg-blue-500/25 text-blue-200" : "bg-white/[0.06] text-slate-400"
+                      }`}
                   >
                     {item.count}
                   </span>
@@ -1159,9 +1313,10 @@ export function App() {
                 planBusy: plannerBusy,
                 draftSubtasks: plannerDraft?.subtasks?.length ?? 0,
                 queuedCount: plan?.eligible?.length ?? 0,
-                implementingIssues: livePipelines.filter((p) => p.phase === "implementing").map((p) => p.issueNumber),
-                verifyingIssues: livePipelines
-                  .filter((p) => p.phase === "gate_a" || p.phase === "gate_b" || p.phase === "creating_pr")
+                implementingIssues: livePipelines.filter((p) => p.phase === "implementing" && p.issueNumber > 0).map((p) => p.issueNumber),
+                gateAIssues: livePipelines.filter((p) => p.phase === "gate_a").map((p) => p.issueNumber),
+                gateBIssues: livePipelines
+                  .filter((p) => p.phase === "gate_b" || p.phase === "creating_pr")
                   .map((p) => p.issueNumber),
                 securityElevatedCount: livePipelines.filter((p) => p.securityElevated).length,
                 secBlocks: (securityAudit?.secretBlocks ?? 0) + (securityAudit?.supplyChainBlocks ?? 0),
@@ -1203,383 +1358,415 @@ export function App() {
 
           {/* Top KPI Strip + Active Execution Pipelines (Build view only) */}
           {view === "backlog" && (
-          <>
-          <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
-            {/* Multi-Epic Progress Card */}
-            <div className="panel-surface-interactive squircle rounded-2xl p-4">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-                  Active Epics
-                </span>
-                <div className="flex items-center gap-1.5">
-                  <span className="rounded-full bg-blue-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-blue-300">
-                    {epics.filter((ep) => ep.progress.total > 0 && ep.progress.completed < ep.progress.total).length} active
-                  </span>
-                  <Layers className="h-3.5 w-3.5 text-blue-400" aria-hidden="true" />
-                </div>
-              </div>
-              <div className="mt-2 flex items-baseline justify-between gap-2">
-                <span className="truncate font-mono text-lg font-bold tracking-tight text-white tabular-nums">
-                  {plan?.epic ? `#${plan.epic.number} ${plan.epic.title.slice(0, 34)}` : "All Queued"}
-                </span>
-                <span className="shrink-0 font-mono text-xs font-semibold tabular-nums text-emerald-300">
-                  {plan?.epic?.progress
-                    ? `${plan.epic.progress.completed}/${plan.epic.progress.total} (${epicPct}%)`
-                    : `${plan?.eligible?.length ?? 0} ready`}
-                </span>
-              </div>
-              <progress
-                value={epicPct}
-                max={100}
-                aria-label="Epic completion progress"
-                className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full [&::-moz-progress-bar]:bg-emerald-400 [&::-webkit-progress-bar]:bg-slate-800/90 [&::-webkit-progress-value]:bg-gradient-to-r [&::-webkit-progress-value]:from-blue-500 [&::-webkit-progress-value]:to-emerald-400"
-              />
-              {(() => {
-                const openActiveEpics = epics.filter(
-                  (ep) => ep.progress.total > 0 && ep.progress.completed < ep.progress.total
-                );
-                if (openActiveEpics.length <= 1) return null;
-                return (
-                  <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-                    {openActiveEpics.slice(0, 6).map((ep) => {
-                      const isCur = String(ep.number) === String(epic);
-                      return (
-                        <button
-                          key={ep.number}
-                          type="button"
-                          onClick={() => setEpic(String(ep.number))}
-                          title={ep.title}
-                          className={`rounded-md border px-2 py-0.5 font-mono text-[10px] font-semibold transition ${
-                            isCur
-                              ? "border-blue-400/60 bg-blue-500/20 text-blue-200"
-                              : "border-white/10 bg-white/[0.03] text-slate-400 hover:border-white/25 hover:text-slate-200"
-                          }`}
-                        >
-                          #{ep.number} ({ep.progress.completed}/{ep.progress.total})
-                        </button>
-                      );
-                    })}
+            <>
+              <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
+                {/* Multi-Epic Progress Card */}
+                <div className="panel-surface-interactive squircle rounded-2xl p-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                      Active Epics
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <span className="rounded-full bg-blue-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-blue-300">
+                        {epics.filter((ep) => ep.progress.total > 0 && ep.progress.completed < ep.progress.total).length} active
+                      </span>
+                      <Layers className="h-3.5 w-3.5 text-blue-400" aria-hidden="true" />
+                    </div>
                   </div>
-                );
-              })()}
-            </div>
-
-            <div className="panel-surface-interactive squircle rounded-2xl p-4">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Live Pipelines</span>
-                <Activity className={`h-3.5 w-3.5 ${livePipelines.length > 0 ? "text-emerald-400" : "text-slate-500"}`} aria-hidden="true" />
-              </div>
-              <div className="mt-2 flex items-baseline gap-2 tabular-nums">
-                <span className="font-mono text-xl font-bold tracking-tight text-white">
-                  {livePipelines.length}/{plan?.concurrency || 4}
-                </span>
-                <span className="text-[11px] text-slate-400">slots ·</span>
-                <span className="font-mono text-base font-bold text-violet-300">{liveWorkers.length}</span>
-                <span className="text-[11px] text-slate-400">LLMs ·</span>
-                <span className="font-mono text-base font-bold text-cyan-300">{totalActiveSubagents}</span>
-                <span className="text-[11px] text-slate-400">sub</span>
-              </div>
-              <div className="mt-2 truncate text-xs text-slate-400">
-                {livePipelines[0]
-                  ? `#${livePipelines[0].issueNumber}: ${livePipelines[0].currentStep}`
-                  : liveWorkers[0]
-                    ? `${liveWorkers[0].driver}/${liveWorkers[0].model} · ${liveWorkers[0].currentAction}`
-                    : `Idle — ready for up to ${plan?.concurrency || 4} parallel issues`}
-              </div>
-            </div>
-          </div>
-
-          {/* LIVE PIPELINE STEPPER BANNER (visible whenever any issue is actively executing) */}
-          {livePipelines.length > 0 && (() => {
-            const activeSelectedPipeline =
-              livePipelines.find((p) => p.key === selectedPipelineKey) || livePipelines[0];
-            const selectedIssueStr = String(activeSelectedPipeline.issueNumber);
-            const selectedPipelineWorkers = liveWorkers.filter(
-              (w) =>
-                w.issueNumber === activeSelectedPipeline.issueNumber ||
-                (w.issueNumber == null && livePipelines.length === 1)
-            );
-            const selectedPipelineLogs = logs
-              .filter((entry) => String(entry.issue ?? "") === selectedIssueStr)
-              .slice(-200);
-
-            return (
-            <section className="squircle rounded-2xl border border-emerald-500/30 bg-gradient-to-b from-[#0d161b] to-[#0a0f18] p-5 shadow-[inset_0_1px_0_rgba(255,255,255,0.05),0_12px_36px_rgba(0,0,0,0.4)]">
-              <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5">
-                  <span className="relative flex h-2.5 w-2.5" aria-hidden="true">
-                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
-                    <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-emerald-400" />
-                  </span>
-                  <h2 className="text-xs font-bold uppercase tracking-wider text-emerald-200">
-                    Active Execution Pipelines
-                  </h2>
-                  <span className="rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold tabular-nums text-emerald-200">
-                    {livePipelines.length}/{maxSlots} slots
-                  </span>
-                </div>
-                <span className="text-xs text-slate-400">
-                  Click any pipeline card to view its dedicated logs &amp; live worker output
-                </span>
-              </div>
-              <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-2">
-                {livePipelines.map((p) => {
-                  const stages = [
-                    { id: "implementing", label: "1. Implement" },
-                    { id: "gate_a", label: "2. Gate A" },
-                    { id: "gate_b", label: "3. Gate B" },
-                    { id: "creating_pr", label: "4. Open PR" },
-                  ] as const;
-                  const curIdx = stages.findIndex((s) => s.id === p.phase);
-                  const isSelected = activeSelectedPipeline.key === p.key;
-                  const selectThis = () => {
-                    setSelectedPipelineKey(p.key);
-                    setLogIssueFilter(String(p.issueNumber));
-                  };
-                  return (
-                    <div
-                      key={p.key}
-                      role="button"
-                      tabIndex={0}
-                      aria-pressed={isSelected}
-                      onClick={selectThis}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
-                          e.preventDefault();
-                          selectThis();
-                        }
-                      }}
-                      className={`cursor-pointer rounded-xl border p-4 text-left transition ${
-                        isSelected
-                          ? "border-emerald-400/75 bg-[#0a131a] ring-1 ring-emerald-400/50 shadow-[0_0_24px_rgba(16,185,129,0.14)]"
-                          : "border-white/[0.08] bg-[#080c14] hover:border-white/20 hover:bg-[#0b111c]"
-                      }`}
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-2">
-                            <span className="truncate text-sm font-semibold text-white" title={`#${p.issueNumber} ${p.title}`}>
-                              #{p.issueNumber} {p.title}
-                            </span>
-                            {isSelected && (
-                              <span className="shrink-0 rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-emerald-300">
-                                Inspecting
-                              </span>
-                            )}
-                          </div>
-                          <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs text-slate-400">
-                            <span className="truncate">{p.repo}</span>
-                            {p.activeDriver && (
-                              <span className="inline-flex max-w-full items-center gap-1 truncate rounded-md border border-violet-500/35 bg-violet-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-violet-200">
-                                <Bot className="h-3 w-3 shrink-0" aria-hidden="true" />
-                                <span className="truncate">{p.activeDriver}/{p.activeModel || "default"}</span>
-                              </span>
-                            )}
-                            {p.securityElevated && (
-                              <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-emerald-200">
-                                <ShieldAlert className="h-3 w-3 shrink-0" aria-hidden="true" />
-                                Gate B-Sec
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-
-                      <div
-                        title={p.currentStep}
-                        className="active-gate-glow mt-2.5 flex items-center gap-2 rounded-lg border border-emerald-400/45 bg-emerald-500/10 px-2.5 py-1.5 font-mono text-[11px] font-semibold text-emerald-200"
-                      >
-                        <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-300" aria-hidden="true" />
-                        <span className="min-w-0 truncate">{p.currentStep}</span>
-                      </div>
-
-                      <div className="mt-3.5 grid grid-cols-4 gap-2">
-                        {stages.map((st, idx) => {
-                          const isDone = idx < curIdx;
-                          const isActive = idx === curIdx;
-                          const cls = isActive
-                            ? "active-gate-glow border-emerald-400/70 bg-emerald-500/20 text-emerald-100"
-                            : isDone
-                              ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300/90"
-                              : "border-white/[0.07] bg-white/[0.02] text-slate-500";
+                  <div className="mt-2 flex items-baseline justify-between gap-2">
+                    <span className="truncate font-mono text-lg font-bold tracking-tight text-white tabular-nums">
+                      {plan?.epic ? `#${plan.epic.number} ${plan.epic.title.slice(0, 34)}` : "All Queued"}
+                    </span>
+                    <span className="shrink-0 font-mono text-xs font-semibold tabular-nums text-emerald-300">
+                      {plan?.epic?.progress
+                        ? `${plan.epic.progress.completed}/${plan.epic.progress.total} (${epicPct}%)`
+                        : `${plan?.eligible?.length ?? 0} ready`}
+                    </span>
+                  </div>
+                  <progress
+                    value={epicPct}
+                    max={100}
+                    aria-label="Epic completion progress"
+                    className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full [&::-moz-progress-bar]:bg-emerald-400 [&::-webkit-progress-bar]:bg-slate-800/90 [&::-webkit-progress-value]:bg-gradient-to-r [&::-webkit-progress-value]:from-blue-500 [&::-webkit-progress-value]:to-emerald-400"
+                  />
+                  {(() => {
+                    const openActiveEpics = epics.filter(
+                      (ep) => ep.progress.total > 0 && ep.progress.completed < ep.progress.total
+                    );
+                    if (openActiveEpics.length <= 1) return null;
+                    return (
+                      <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                        {openActiveEpics.slice(0, 6).map((ep) => {
+                          const isCur = String(ep.number) === String(epic);
                           return (
-                            <div
-                              key={st.id}
-                              className={`flex items-center justify-center gap-1.5 rounded-lg border px-2 py-1.5 text-[11px] font-semibold tracking-tight transition ${cls}`}
+                            <button
+                              key={ep.number}
+                              type="button"
+                              onClick={() => setEpic(String(ep.number))}
+                              title={ep.title}
+                              className={`rounded-md border px-2 py-0.5 font-mono text-[10px] font-semibold transition ${isCur
+                                  ? "border-blue-400/60 bg-blue-500/20 text-blue-200"
+                                  : "border-white/10 bg-white/[0.03] text-slate-400 hover:border-white/25 hover:text-slate-200"
+                                }`}
                             >
-                              {isActive && (
-                                <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
-                                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
-                                  <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-300" />
-                                </span>
-                              )}
-                              {isDone && <span aria-hidden="true">✓</span>}
-                              <span className="truncate">{st.label}</span>
-                            </div>
+                              #{ep.number} ({ep.progress.completed}/{ep.progress.total})
+                            </button>
                           );
                         })}
                       </div>
+                    );
+                  })()}
+                </div>
 
-                      {(p.reworkNote || (p.gateBDefects && p.gateBDefects.length > 0)) && (
-                        <div className="mt-3 rounded-xl border border-amber-500/35 bg-amber-500/[0.08] p-3 text-xs">
-                          <div className="flex items-center gap-1.5 font-semibold text-amber-200">
-                            <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-300" aria-hidden="true" />
-                            <span>{p.reworkNote || "Gate B fixing defects — will re-verify Gate A"}</span>
-                          </div>
-                          {p.gateBSummary && (
-                            <p className="mt-1 text-[11px] leading-relaxed text-amber-100/85">
-                              {p.gateBSummary}
-                            </p>
-                          )}
-                          {p.gateBDefects && p.gateBDefects.length > 0 && (
-                            <ul className="mt-2 space-y-1" role="list">
-                              {p.gateBDefects.map((d, i) => (
-                                <li key={`${d.file || "defect"}-${i}`} className="flex items-start gap-2 text-[11px] text-slate-200">
-                                  <span className="mt-0.5 shrink-0 rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-amber-200">
-                                    {d.severity}
-                                  </span>
-                                  <span className="min-w-0">
-                                    {d.file && <code className="mr-1.5 text-amber-300">{d.file}</code>}
-                                    {d.issue}
-                                  </span>
-                                </li>
-                              ))}
-                            </ul>
-                          )}
-                        </div>
-                      )}
-
-                      {p.checks.length > 0 && (
-                        <div className="mt-3 flex flex-wrap gap-1.5 border-t border-white/[0.07] pt-3">
-                          {p.checks.map((ck) => {
-                            const cls =
-                              ck.status === "running"
-                                ? "active-gate-glow border-emerald-400/75 bg-emerald-500/20 text-emerald-100"
-                                : ck.status === "passed"
-                                  ? "border-emerald-500/30 bg-emerald-500/[0.08] text-emerald-300"
-                                  : ck.status === "failed"
-                                    ? "border-rose-500/50 bg-rose-500/15 text-rose-200"
-                                    : "border-white/[0.07] bg-white/[0.02] text-slate-500";
-                            return (
-                              <span
-                                key={ck.name}
-                                className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-mono text-[11px] tabular-nums ${cls}`}
-                              >
-                                {ck.status === "running" ? (
-                                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-300" aria-hidden="true" />
-                                ) : ck.status === "passed" ? (
-                                  <span aria-hidden="true">✓</span>
-                                ) : ck.status === "failed" ? (
-                                  <span aria-hidden="true">✗</span>
-                                ) : (
-                                  <span aria-hidden="true">·</span>
-                                )}
-                                <span>{ck.name}</span>
-                                {ck.durationMs != null && (
-                                  <span className="opacity-75">{(ck.durationMs / 1000).toFixed(1)}s</span>
-                                )}
-                              </span>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
+                <div className="panel-surface-interactive squircle rounded-2xl p-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Live Pipelines</span>
+                    <Activity className={`h-3.5 w-3.5 ${livePipelines.length > 0 ? "text-emerald-400" : "text-slate-500"}`} aria-hidden="true" />
+                  </div>
+                  <div className="mt-2 flex items-baseline gap-2 tabular-nums">
+                    <span className="font-mono text-xl font-bold tracking-tight text-white">
+                      {livePipelines.length}/{plan?.concurrency || 4}
+                    </span>
+                    <span className="text-[11px] text-slate-400">slots ·</span>
+                    <span className="font-mono text-base font-bold text-violet-300">{liveWorkers.length}</span>
+                    <span className="text-[11px] text-slate-400">LLMs ·</span>
+                    <span className="font-mono text-base font-bold text-cyan-300">{totalActiveSubagents}</span>
+                    <span className="text-[11px] text-slate-400">sub</span>
+                  </div>
+                  <div className="mt-2 truncate text-xs text-slate-400">
+                    {livePipelines[0]
+                      ? `#${livePipelines[0].issueNumber}: ${livePipelines[0].currentStep}`
+                      : liveWorkers[0]
+                        ? `${liveWorkers[0].driver}/${liveWorkers[0].model} · ${liveWorkers[0].currentAction}`
+                        : `Idle — ready for up to ${plan?.concurrency || 4} parallel issues`}
+                  </div>
+                </div>
               </div>
 
-              {/* Isolated Live Logs & Worker Stream for the Selected Pipeline */}
-              <div className="mt-4 rounded-xl border border-white/[0.08] bg-[#06090f] p-3.5">
-                <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2 text-xs">
-                    <span className="font-bold text-emerald-300">
-                      Pipeline #{activeSelectedPipeline.issueNumber} Live Stream
-                    </span>
-                    {activeSelectedPipeline.activeDriver && (
-                      <span className="rounded bg-violet-500/15 px-2 py-0.5 font-mono text-[11px] text-violet-200">
-                        {activeSelectedPipeline.activeDriver}/{activeSelectedPipeline.activeModel || "default"}
+              {/* LIVE PIPELINE STEPPER BANNER (visible whenever any issue is actively executing) */}
+              {livePipelines.length > 0 && (() => {
+                const activeSelectedPipeline =
+                  livePipelines.find((p) => p.key === selectedPipelineKey) || livePipelines[0];
+                const selectedIssueStr = String(activeSelectedPipeline.issueNumber);
+                const selectedPipelineWorkers = liveWorkers.filter(
+                  (w) =>
+                    w.issueNumber === activeSelectedPipeline.issueNumber ||
+                    (w.issueNumber == null && livePipelines.length === 1)
+                );
+                const selectedPipelineLogs = logs
+                  .filter((entry) => String(entry.issue ?? "") === selectedIssueStr)
+                  .slice(-200);
+
+                return (
+                  <section className="squircle rounded-2xl border border-emerald-500/30 bg-gradient-to-b from-[#0d161b] to-[#0a0f18] p-5 shadow-[inset_0_1px_0_rgba(255,255,255,0.05),0_12px_36px_rgba(0,0,0,0.4)]">
+                    <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2.5">
+                        <span className="relative flex h-2.5 w-2.5" aria-hidden="true">
+                          <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                          <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-emerald-400" />
+                        </span>
+                        <h2 className="text-xs font-bold uppercase tracking-wider text-emerald-200">
+                          Active Execution Pipelines
+                        </h2>
+                        <span className="rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold tabular-nums text-emerald-200">
+                          {livePipelines.length}/{maxSlots} slots
+                        </span>
+                        <span className="rounded-full border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[10px] font-medium text-emerald-300/80">
+                          Auto-sync · 1.5s
+                        </span>
+                      </div>
+                      <span className="text-xs text-slate-400">
+                        Click any pipeline card to view its dedicated logs &amp; live worker output
                       </span>
-                    )}
-                    <span className="text-[11px] text-slate-400">
-                      {selectedPipelineLogs.length} events
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setLogIssueFilter(selectedIssueStr);
-                      setView("agents");
-                    }}
-                    className="rounded-lg border border-white/10 bg-[#141c2e] px-2.5 py-1 text-[11px] font-semibold text-slate-200 hover:bg-[#1a243b]"
-                  >
-                    Open Full Logs for #{activeSelectedPipeline.issueNumber}
-                  </button>
-                </div>
-
-                {selectedPipelineWorkers.length > 0 && (
-                  <div className="mb-2.5 flex flex-wrap items-center gap-2 rounded-lg border border-blue-500/20 bg-blue-500/[0.06] px-3 py-1.5 text-[11px]">
-                    <span className="font-semibold text-blue-200">
-                      {selectedPipelineWorkers[0].driver}/{selectedPipelineWorkers[0].model} ({selectedPipelineWorkers[0].role})
-                    </span>
-                    <span className="truncate font-mono text-cyan-300">
-                      {selectedPipelineWorkers[0].currentAction}
-                    </span>
-                  </div>
-                )}
-
-                <div className="factory-scroll max-h-[320px] space-y-1 overflow-y-auto font-mono text-[11px] leading-relaxed">
-                  {selectedPipelineLogs.length === 0 ? (
-                    <div className="py-4 text-center text-slate-500">
-                      Waiting for log events from #{activeSelectedPipeline.issueNumber}…
                     </div>
-                  ) : (
-                    selectedPipelineLogs.map((entry, idx) => {
-                      const time = String(entry.ts || "").slice(11, 19);
-                      const { badges, message } = formatLogSummary(entry);
-                      const lvlColor =
-                        entry.level === "error"
-                          ? "text-rose-400"
-                          : entry.level === "warn"
-                            ? "text-amber-300"
-                            : "text-blue-400";
-                      const msgColor =
-                        entry.level === "error"
-                          ? "text-rose-200"
-                          : entry.level === "warn"
-                            ? "text-amber-200/90"
-                            : entry.event === "worker_thinking"
-                              ? "italic text-slate-400"
-                              : entry.event === "worker_tool"
-                                ? "text-cyan-300"
-                                : entry.event === "worker_tool_done"
-                                  ? "text-emerald-300/90"
-                                  : "text-slate-300";
-                      return (
-                        <div key={`${entry.ts}-${idx}`} className="grid grid-cols-[60px_42px_1fr] items-baseline gap-2 rounded px-1 py-0.5 hover:bg-white/[0.03]">
-                          <span className="tabular-nums text-slate-500">{time}</span>
-                          <span className={`font-bold uppercase ${lvlColor}`}>{entry.level}</span>
-                          <div className="min-w-0 break-words">
-                            <span className="font-semibold text-slate-100">{entry.event}</span>
-                            {badges.map((b, bi) => (
-                              <span
-                                key={`${b}-${bi}`}
-                                className="ml-1.5 inline-block rounded bg-white/[0.07] px-1.5 py-0.5 text-[10px] font-semibold text-slate-200"
-                              >
-                                {b}
-                              </span>
-                            ))}
-                            {message && <span className={`ml-2 ${msgColor}`}>{message}</span>}
+                    <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-2">
+                      {livePipelines.map((p) => {
+                        const stages = [
+                          { id: "implementing", label: "1. Implement" },
+                          { id: "gate_a", label: "2. Gate A" },
+                          { id: "gate_b", label: "3. Gate B" },
+                          { id: "creating_pr", label: "4. Open PR" },
+                          { id: "awaiting_deploy", label: "5. Deploy" },
+                        ] as const;
+                        const curIdx = stages.findIndex((s) => s.id === p.phase);
+                        const isSelected = activeSelectedPipeline.key === p.key;
+                        const selectThis = () => {
+                          setSelectedPipelineKey(p.key);
+                          setLogIssueFilter(String(p.issueNumber));
+                        };
+                        return (
+                          <div
+                            key={p.key}
+                            role="button"
+                            tabIndex={0}
+                            aria-pressed={isSelected}
+                            onClick={selectThis}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                selectThis();
+                              }
+                            }}
+                            className={`cursor-pointer rounded-xl border p-4 text-left transition ${isSelected
+                                ? "border-emerald-400/75 bg-[#0a131a] ring-1 ring-emerald-400/50 shadow-[0_0_24px_rgba(16,185,129,0.14)]"
+                                : "border-white/[0.08] bg-[#080c14] hover:border-white/20 hover:bg-[#0b111c]"
+                              }`}
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-2">
+                                  <span
+                                    className="truncate text-sm font-semibold text-white"
+                                    title={p.issueNumber > 0 ? `#${p.issueNumber} ${p.title}` : p.title}
+                                  >
+                                    {p.issueNumber > 0 ? `#${p.issueNumber} ${p.title}` : p.title}
+                                  </span>
+                                  {isSelected && (
+                                    <span className="shrink-0 rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-emerald-300">
+                                      Inspecting
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs text-slate-400">
+                                  <span className="truncate">{p.repo}</span>
+                                  {p.activeDriver && (
+                                    <span className="inline-flex max-w-full items-center gap-1 truncate rounded-md border border-violet-500/35 bg-violet-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-violet-200">
+                                      <Bot className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                      <span className="truncate">{p.activeDriver}/{p.activeModel || "default"}</span>
+                                    </span>
+                                  )}
+                                  {p.securityElevated && (
+                                    <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-emerald-200">
+                                      <ShieldAlert className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                      Gate B-Sec
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div
+                              title={p.currentStep}
+                              className="active-gate-glow mt-2.5 flex items-center gap-2 rounded-lg border border-emerald-400/45 bg-emerald-500/10 px-2.5 py-1.5 font-mono text-[11px] font-semibold text-emerald-200"
+                            >
+                              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-300" aria-hidden="true" />
+                              <span className="min-w-0 truncate">{p.currentStep}</span>
+                            </div>
+
+                            <div className="mt-3.5 grid grid-cols-5 gap-1.5">
+                              {stages.map((st, idx) => {
+                                const isDone = idx < curIdx;
+                                const isActive = idx === curIdx;
+                                const cls = isActive
+                                  ? "active-gate-glow border-emerald-400/70 bg-emerald-500/20 text-emerald-100"
+                                  : isDone
+                                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300/90"
+                                    : "border-white/[0.07] bg-white/[0.02] text-slate-500";
+                                return (
+                                  <div
+                                    key={st.id}
+                                    className={`flex items-center justify-center gap-1.5 rounded-lg border px-2 py-1.5 text-[11px] font-semibold tracking-tight transition ${cls}`}
+                                  >
+                                    {isActive && (
+                                      <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
+                                        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                                        <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-300" />
+                                      </span>
+                                    )}
+                                    {isDone && <span aria-hidden="true">✓</span>}
+                                    <span className="truncate">{st.label}</span>
+                                  </div>
+                                );
+                              })}
+                            </div>
+
+                            {(p.reworkNote || (p.gateBDefects && p.gateBDefects.length > 0)) && (
+                              <div className="mt-3 rounded-xl border border-amber-500/35 bg-amber-500/[0.08] p-3 text-xs">
+                                <div className="flex items-center gap-1.5 font-semibold text-amber-200">
+                                  <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-300" aria-hidden="true" />
+                                  <span>{p.reworkNote || "Gate B fixing defects — will re-verify Gate A"}</span>
+                                </div>
+                                {p.gateBSummary && (
+                                  <p className="mt-1 text-[11px] leading-relaxed text-amber-100/85">
+                                    {p.gateBSummary}
+                                  </p>
+                                )}
+                                {p.gateBDefects && p.gateBDefects.length > 0 && (
+                                  <ul className="mt-2 space-y-1" role="list">
+                                    {p.gateBDefects.map((d, i) => (
+                                      <li key={`${d.file || "defect"}-${i}`} className="flex items-start gap-2 text-[11px] text-slate-200">
+                                        <span className="mt-0.5 shrink-0 rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-amber-200">
+                                          {d.severity}
+                                        </span>
+                                        <span className="min-w-0">
+                                          {d.file && <code className="mr-1.5 text-amber-300">{d.file}</code>}
+                                          {d.issue}
+                                        </span>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                )}
+                              </div>
+                            )}
+
+                            {p.checks.length > 0 && (
+                              <div className="mt-3 flex flex-wrap gap-1.5 border-t border-white/[0.07] pt-3">
+                                {p.checks.map((ck) => {
+                                  const cls =
+                                    ck.status === "running"
+                                      ? "active-gate-glow border-emerald-400/75 bg-emerald-500/20 text-emerald-100"
+                                      : ck.status === "passed"
+                                        ? "border-emerald-500/30 bg-emerald-500/[0.08] text-emerald-300"
+                                        : ck.status === "failed"
+                                          ? "border-rose-500/50 bg-rose-500/15 text-rose-200"
+                                          : "border-white/[0.07] bg-white/[0.02] text-slate-500";
+                                  return (
+                                    <span
+                                      key={ck.name}
+                                      className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-mono text-[11px] tabular-nums ${cls}`}
+                                    >
+                                      {ck.status === "running" ? (
+                                        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-300" aria-hidden="true" />
+                                      ) : ck.status === "passed" ? (
+                                        <span aria-hidden="true">✓</span>
+                                      ) : ck.status === "failed" ? (
+                                        <span aria-hidden="true">✗</span>
+                                      ) : (
+                                        <span aria-hidden="true">·</span>
+                                      )}
+                                      <span>{ck.name}</span>
+                                      {ck.durationMs != null && (
+                                        <span className="opacity-75">{(ck.durationMs / 1000).toFixed(1)}s</span>
+                                      )}
+                                    </span>
+                                  );
+                                })}
+                              </div>
+                            )}
                           </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Isolated Live Logs & Worker Stream for the Selected Pipeline */}
+                    <div className="mt-4 rounded-xl border border-white/[0.08] bg-[#06090f] p-3.5">
+                      <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <span className="font-bold text-emerald-300">
+                            Pipeline #{activeSelectedPipeline.issueNumber} Live Stream
+                          </span>
+                          {activeSelectedPipeline.activeDriver && (
+                            <span className="rounded bg-violet-500/15 px-2 py-0.5 font-mono text-[11px] text-violet-200">
+                              {activeSelectedPipeline.activeDriver}/{activeSelectedPipeline.activeModel || "default"}
+                            </span>
+                          )}
+                          <span className="text-[11px] text-slate-400">
+                            {selectedPipelineLogs.length} events
+                          </span>
                         </div>
-                      );
-                    })
-                  )}
-                </div>
-              </div>
-            </section>
-            );
-          })()}
-          </>
+                        <label htmlFor="pipeline-autoscroll" className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-semibold text-slate-300">
+                          <input
+                            id="pipeline-autoscroll"
+                            type="checkbox"
+                            checked={pipelineFollow}
+                            onChange={(event) => {
+                              const on = event.target.checked;
+                              setPipelineFollow(on);
+                              if (on && pipelineStreamRef.current) {
+                                pipelineStreamRef.current.scrollTop = pipelineStreamRef.current.scrollHeight;
+                              }
+                            }}
+                          />
+                          Auto-scroll
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setLogIssueFilter(selectedIssueStr);
+                            setView("agents");
+                          }}
+                          className="rounded-lg border border-white/10 bg-[#141c2e] px-2.5 py-1 text-[11px] font-semibold text-slate-200 hover:bg-[#1a243b]"
+                        >
+                          Open Full Logs for #{activeSelectedPipeline.issueNumber}
+                        </button>
+                      </div>
+
+                      {selectedPipelineWorkers.length > 0 && (
+                        <div className="mb-2.5 flex flex-wrap items-center gap-2 rounded-lg border border-blue-500/20 bg-blue-500/[0.06] px-3 py-1.5 text-[11px]">
+                          <span className="font-semibold text-blue-200">
+                            {selectedPipelineWorkers[0].driver}/{selectedPipelineWorkers[0].model} ({selectedPipelineWorkers[0].role})
+                          </span>
+                          <span className="truncate font-mono text-cyan-300">
+                            {selectedPipelineWorkers[0].currentAction}
+                          </span>
+                        </div>
+                      )}
+
+                      <div
+                        ref={pipelineStreamRef}
+                        role="region"
+                        aria-label={`Live stream for pipeline ${activeSelectedPipeline.issueNumber}`}
+                        onScroll={(event) => {
+                          const el = event.currentTarget;
+                          const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+                          const atEnd = gap < 48;
+                          setPipelineFollow((prev) => (prev === atEnd ? prev : atEnd));
+                        }}
+                        className="factory-scroll max-h-[320px] space-y-1 overflow-y-auto font-mono text-[11px] leading-relaxed"
+                        style={{ overflowAnchor: "none" }}
+                      >
+                        {selectedPipelineLogs.length === 0 ? (
+                          <div className="py-4 text-center text-slate-500">
+                            Waiting for log events from #{activeSelectedPipeline.issueNumber}…
+                          </div>
+                        ) : (
+                          selectedPipelineLogs.map((entry, idx) => {
+                            const time = String(entry.ts || "").slice(11, 19);
+                            const { badges, message } = formatLogSummary(entry);
+                            const lvlColor =
+                              entry.level === "error"
+                                ? "text-rose-400"
+                                : entry.level === "warn"
+                                  ? "text-amber-300"
+                                  : "text-blue-400";
+                            const msgColor =
+                              entry.level === "error"
+                                ? "text-rose-200"
+                                : entry.level === "warn"
+                                  ? "text-amber-200/90"
+                                  : entry.event === "worker_thinking"
+                                    ? "italic text-slate-400"
+                                    : entry.event === "worker_tool"
+                                      ? "text-cyan-300"
+                                      : entry.event === "worker_tool_done"
+                                        ? "text-emerald-300/90"
+                                        : "text-slate-300";
+                            return (
+                              <div key={`${entry.ts}-${idx}`} className="grid grid-cols-[60px_42px_1fr] items-baseline gap-2 rounded px-1 py-0.5 hover:bg-white/[0.03]">
+                                <span className="tabular-nums text-slate-500">{time}</span>
+                                <span className={`font-bold uppercase ${lvlColor}`}>{entry.level}</span>
+                                <div className="min-w-0 break-words">
+                                  <span className="font-semibold text-slate-100">{entry.event}</span>
+                                  {badges.map((b, bi) => (
+                                    <span
+                                      key={`${b}-${bi}`}
+                                      className="ml-1.5 inline-block rounded bg-white/[0.07] px-1.5 py-0.5 text-[10px] font-semibold text-slate-200"
+                                    >
+                                      {b}
+                                    </span>
+                                  ))}
+                                  {message && <span className={`ml-2 ${msgColor}`}>{message}</span>}
+                                </div>
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+                    </div>
+                  </section>
+                );
+              })()}
+            </>
           )}
 
           {/* VIEW 1: BACKLOG & TRACKED RUNS */}
@@ -1725,16 +1912,43 @@ export function App() {
                           </div>
 
                           {it.reason && (
-                            <div className="mt-3 rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs leading-relaxed text-rose-100 whitespace-pre-wrap">
-                              <div className="mb-1 flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-rose-300">
+                            <div className="mt-3 rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs leading-relaxed text-rose-100">
+                              <div className="mb-2 flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-rose-300">
                                 <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />
                                 Details
                               </div>
-                              {it.reason}
+                              <ReadableDetails text={it.reason} />
                             </div>
                           )}
 
-                          {["implementing", "gate_a_passed", "paused_rate_limit"].includes(it.stage) &&
+                          {it.deferred && (
+                            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-500/40 bg-slate-500/10 px-3 py-2 text-xs">
+                              <span className="text-slate-300">Deferred — an engineer set this aside</span>
+                              <button
+                                type="button"
+                                disabled={approvingIssue === it.issueNumber}
+                                onClick={() => void handleDeferIssue(it.issueNumber, false, it.repo)}
+                                className="inline-flex min-h-8 items-center rounded-lg border border-white/15 bg-[#182136] px-3 py-1 text-xs font-semibold text-slate-100 hover:bg-[#202c46] disabled:opacity-45"
+                              >
+                                Return to queue
+                              </button>
+                            </div>
+                          )}
+
+                          {!it.deferred && !["deployed", "completed"].includes(it.stage) && (
+                            <div className="mt-3 flex justify-end">
+                              <button
+                                type="button"
+                                disabled={approvingIssue === it.issueNumber}
+                                onClick={() => void handleDeferIssue(it.issueNumber, true, it.repo)}
+                                className="inline-flex min-h-8 items-center rounded-lg border border-white/10 bg-white/[0.03] px-3 py-1 text-xs font-semibold text-slate-300 hover:bg-white/[0.08] disabled:opacity-45"
+                              >
+                                Defer for later
+                              </button>
+                            </div>
+                          )}
+
+                          {!it.deferred && ["implementing", "gate_a_passed", "paused_rate_limit"].includes(it.stage) &&
                             !livePipelines.some((p) => p.issueNumber === it.issueNumber) && (
                               <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/[0.08] px-3 py-2 text-xs">
                                 <span className="text-amber-200">
@@ -1930,9 +2144,8 @@ export function App() {
                         <button
                           type="button"
                           onClick={() => setLogIssueFilter("all")}
-                          className={`rounded-md px-2 py-1 text-[11px] font-semibold ${
-                            logIssueFilter === "all" ? "bg-violet-600 text-white" : "bg-white/[0.06] text-slate-400 hover:text-white"
-                          }`}
+                          className={`rounded-md px-2 py-1 text-[11px] font-semibold ${logIssueFilter === "all" ? "bg-violet-600 text-white" : "bg-white/[0.06] text-slate-400 hover:text-white"
+                            }`}
                         >
                           All issues
                         </button>
@@ -1941,9 +2154,8 @@ export function App() {
                             key={iss}
                             type="button"
                             onClick={() => setLogIssueFilter(iss)}
-                            className={`rounded-md px-2 py-1 text-[11px] font-semibold ${
-                              logIssueFilter === iss ? "bg-violet-600 text-white" : "bg-white/[0.06] text-slate-400 hover:text-white"
-                            }`}
+                            className={`rounded-md px-2 py-1 text-[11px] font-semibold ${logIssueFilter === iss ? "bg-violet-600 text-white" : "bg-white/[0.06] text-slate-400 hover:text-white"
+                              }`}
                           >
                             #{iss}
                           </button>
@@ -1955,9 +2167,8 @@ export function App() {
                         key={lvl}
                         type="button"
                         onClick={() => setLogFilter(lvl)}
-                        className={`rounded-md px-2 py-1 text-[11px] font-semibold uppercase ${
-                          logFilter === lvl ? "bg-blue-600 text-white" : "bg-white/[0.06] text-slate-400 hover:text-white"
-                        }`}
+                        className={`rounded-md px-2 py-1 text-[11px] font-semibold uppercase ${logFilter === lvl ? "bg-blue-600 text-white" : "bg-white/[0.06] text-slate-400 hover:text-white"
+                          }`}
                       >
                         {lvl}
                       </button>
@@ -2092,11 +2303,10 @@ export function App() {
                   <button
                     type="button"
                     onClick={() => setShellTargetIssue("")}
-                    className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition ${
-                      shellTargetIssue === ""
+                    className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition ${shellTargetIssue === ""
                         ? "border-blue-500/45 bg-blue-500/20 text-blue-200"
                         : "border-white/10 bg-white/[0.03] text-slate-400 hover:text-slate-200"
-                    }`}
+                      }`}
                   >
                     General
                   </button>
@@ -2107,11 +2317,10 @@ export function App() {
                         key={p.key}
                         type="button"
                         onClick={() => setShellTargetIssue(String(p.issueNumber))}
-                        className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[11px] font-semibold transition ${
-                          active
+                        className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[11px] font-semibold transition ${active
                             ? "border-emerald-500/45 bg-emerald-500/20 text-emerald-200"
                             : "border-white/10 bg-white/[0.03] text-slate-300 hover:border-emerald-500/30 hover:text-white"
-                        }`}
+                          }`}
                       >
                         <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" aria-hidden="true" />
                         #{p.issueNumber} · {p.activeDriver || "auto"}
@@ -2150,13 +2359,12 @@ export function App() {
                   shellMessages.map((m, idx) => (
                     <div
                       key={`${m.ts}-${idx}`}
-                      className={`max-w-[90%] whitespace-pre-wrap break-words rounded-xl px-3.5 py-2.5 leading-relaxed ${
-                        m.role === "user"
+                      className={`max-w-[90%] whitespace-pre-wrap break-words rounded-xl px-3.5 py-2.5 leading-relaxed ${m.role === "user"
                           ? "self-end bg-blue-600/25 border border-blue-500/40 text-blue-50"
                           : m.role === "system"
                             ? "self-start bg-emerald-500/10 border border-emerald-500/30 text-emerald-200"
                             : "self-start bg-[#121827] border border-white/[0.08] text-slate-100"
-                      }`}
+                        }`}
                     >
                       <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
                         {m.role} {m.driver ? `· ${m.driver}` : ""}
@@ -2206,11 +2414,10 @@ export function App() {
                     role="tab"
                     aria-selected={plannerWorkspaceTab === "chat"}
                     onClick={() => setPlannerWorkspaceTab("chat")}
-                    className={`inline-flex min-h-9 items-center gap-2 rounded-xl border px-3.5 py-1.5 text-xs font-semibold transition ${
-                      plannerWorkspaceTab === "chat"
+                    className={`inline-flex min-h-9 items-center gap-2 rounded-xl border px-3.5 py-1.5 text-xs font-semibold transition ${plannerWorkspaceTab === "chat"
                         ? "border-violet-500/45 bg-gradient-to-r from-violet-500/20 to-indigo-500/15 text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]"
                         : "border-transparent text-slate-400 hover:bg-white/[0.04] hover:text-slate-200"
-                    }`}
+                      }`}
                   >
                     <Sparkles className="h-3.5 w-3.5 text-violet-300" aria-hidden="true" />
                     <span>Interactive Research &amp; Architecture Chat</span>
@@ -2224,22 +2431,20 @@ export function App() {
                     role="tab"
                     aria-selected={plannerWorkspaceTab === "plan"}
                     onClick={() => setPlannerWorkspaceTab("plan")}
-                    className={`inline-flex min-h-9 items-center gap-2 rounded-xl border px-3.5 py-1.5 text-xs font-semibold transition ${
-                      plannerWorkspaceTab === "plan"
+                    className={`inline-flex min-h-9 items-center gap-2 rounded-xl border px-3.5 py-1.5 text-xs font-semibold transition ${plannerWorkspaceTab === "plan"
                         ? "border-emerald-500/45 bg-gradient-to-r from-emerald-500/20 to-teal-500/15 text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]"
                         : "border-transparent text-slate-400 hover:bg-white/[0.04] hover:text-slate-200"
-                    }`}
+                      }`}
                   >
                     <CheckCircle2 className="h-3.5 w-3.5 text-emerald-300" aria-hidden="true" />
                     <span>Draft Plan &amp; Owner Approval</span>
                     <span
-                      className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold ${
-                        plannerPublished?.epic
+                      className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold ${plannerPublished?.epic
                           ? "bg-emerald-500/25 text-emerald-200"
                           : plannerDraft
                             ? "bg-amber-500/25 text-amber-200"
                             : "bg-white/[0.08] text-slate-400"
-                      }`}
+                        }`}
                     >
                       {plannerPublished?.epic
                         ? `#${plannerPublished.epic.number}`
@@ -2275,6 +2480,19 @@ export function App() {
                   input={plannerInput}
                   onInputChange={setPlannerInput}
                   onSend={sendPlannerMessage}
+                  onStop={async () => {
+                    try {
+                      const res = await fetch("/api/planner/chat/stop", { method: "POST" });
+                      const data = await res.json().catch(() => null);
+                      setPlannerBusy(false);
+                      setPlannerLiveStream(null);
+                      if (data?.messages) setPlannerMessages(data.messages);
+                      flash("Stopped research generation");
+                    } catch {
+                      setPlannerBusy(false);
+                      setPlannerLiveStream(null);
+                    }
+                  }}
                   busy={plannerBusy}
                   liveStream={plannerLiveStream}
                   frontierDriver={plannerFrontier.driver}
@@ -2287,172 +2505,170 @@ export function App() {
 
               {/* TAB 2: Full-Width Draft Plan Review & Human Approval Gate */}
               {plannerWorkspaceTab === "plan" && (
-              <section id="sdlc-stage-design" role="tabpanel" className="scroll-mt-24 panel-surface squircle flex min-h-[640px] flex-col overflow-hidden rounded-2xl">
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] px-5 py-3.5">
-                  <div>
-                    <h2 className="text-xs font-bold uppercase tracking-wider text-slate-100">
-                      Draft Plan &amp; Owner Approval
-                    </h2>
-                    <p className="mt-0.5 text-[11px] text-slate-400">
-                      Review proposed Epic, subtasks, <code className="text-slate-300">intent.md</code> &amp; <code className="text-slate-300">spec.md</code> before creating GitHub issues.
-                    </p>
-                  </div>
-                  <span
-                    className={`rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${
-                      plannerPublished?.epic
-                        ? stageBadgeClass("completed")
-                        : plannerDraft
-                          ? stageBadgeClass("needs_owner_approval")
-                          : "border-white/10 bg-white/[0.04] text-slate-400"
-                    }`}
-                  >
-                    {plannerPublished?.epic
-                      ? `Published #${plannerPublished.epic.number}`
-                      : plannerDraft
-                        ? "Ready for Approval"
-                        : "Awaiting Draft"}
-                  </span>
-                </div>
-
-                {!plannerDraft ? (
-                  <div className="flex flex-1 flex-col items-center justify-center p-6 text-center">
-                    <div className="max-w-xs space-y-2">
-                      <p className="text-xs font-semibold text-slate-300">No draft plan generated yet</p>
-                      <p className="text-[11px] text-slate-500">
-                        Chat with the researcher on the left until you align on an approach, then click <strong>Draft Epic &amp; Subtasks Plan</strong> to review and approve it here.
+                <section id="sdlc-stage-design" role="tabpanel" className="scroll-mt-24 panel-surface squircle flex min-h-[640px] flex-col overflow-hidden rounded-2xl">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] px-5 py-3.5">
+                    <div>
+                      <h2 className="text-xs font-bold uppercase tracking-wider text-slate-100">
+                        Draft Plan &amp; Owner Approval
+                      </h2>
+                      <p className="mt-0.5 text-[11px] text-slate-400">
+                        Review proposed Epic, subtasks, <code className="text-slate-300">intent.md</code> &amp; <code className="text-slate-300">spec.md</code> before creating GitHub issues.
                       </p>
                     </div>
+                    <span
+                      className={`rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${plannerPublished?.epic
+                          ? stageBadgeClass("completed")
+                          : plannerDraft
+                            ? stageBadgeClass("needs_owner_approval")
+                            : "border-white/10 bg-white/[0.04] text-slate-400"
+                        }`}
+                    >
+                      {plannerPublished?.epic
+                        ? `Published #${plannerPublished.epic.number}`
+                        : plannerDraft
+                          ? "Ready for Approval"
+                          : "Awaiting Draft"}
+                    </span>
                   </div>
-                ) : (
-                  <>
-                    <div className="border-b border-white/[0.07] bg-white/[0.02] px-5 py-3">
-                      <div className="text-xs font-bold text-white">{plannerDraft.epic?.title}</div>
-                      <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
-                        <span>{plannerDraft.subtasks?.length ?? 0} atomic subtasks</span>
-                        {plannerDraft.driver && (
-                          <span className="font-mono text-violet-300">
-                            · {plannerDraft.driver}/{plannerDraft.model || "frontier"}
-                          </span>
+
+                  {!plannerDraft ? (
+                    <div className="flex flex-1 flex-col items-center justify-center p-6 text-center">
+                      <div className="max-w-xs space-y-2">
+                        <p className="text-xs font-semibold text-slate-300">No draft plan generated yet</p>
+                        <p className="text-[11px] text-slate-500">
+                          Chat with the researcher on the left until you align on an approach, then click <strong>Draft Epic &amp; Subtasks Plan</strong> to review and approve it here.
+                        </p>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="border-b border-white/[0.07] bg-white/[0.02] px-5 py-3">
+                        <div className="text-xs font-bold text-white">{plannerDraft.epic?.title}</div>
+                        <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
+                          <span>{plannerDraft.subtasks?.length ?? 0} atomic subtasks</span>
+                          {plannerDraft.driver && (
+                            <span className="font-mono text-violet-300">
+                              · {plannerDraft.driver}/{plannerDraft.model || "frontier"}
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-2.5 flex items-center gap-1.5">
+                          {(
+                            [
+                              { id: "subtasks", label: `Subtasks (${plannerDraft.subtasks?.length ?? 0})` },
+                              { id: "intent", label: "intent.md" },
+                              { id: "spec", label: "spec.md" },
+                            ] as const
+                          ).map((t) => (
+                            <button
+                              key={t.id}
+                              type="button"
+                              onClick={() => setPlannerPreviewTab(t.id)}
+                              className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${plannerPreviewTab === t.id
+                                  ? "border-violet-500/40 bg-violet-500/20 text-violet-200"
+                                  : "border-white/10 bg-white/[0.03] text-slate-400 hover:text-slate-200"
+                                }`}
+                            >
+                              {t.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="factory-scroll flex-1 overflow-y-auto p-4 text-xs">
+                        {plannerPreviewTab === "subtasks" && (
+                          <ul className="space-y-2.5" role="list">
+                            {(plannerDraft.subtasks || []).map((st, idx) => {
+                              const pub = plannerPublished?.subtasks?.find((p) => p.id === st.id || p.title === st.title);
+                              return (
+                                <li
+                                  key={`${st.id || idx}-${st.title}`}
+                                  className="rounded-xl border border-white/[0.08] bg-[#111827]/90 p-3"
+                                >
+                                  <div className="flex items-start justify-between gap-2">
+                                    <div className="font-semibold text-slate-100">
+                                      <span className="mr-1.5 font-mono text-violet-300">{st.id || `S${idx + 1}`}</span>
+                                      {st.title}
+                                    </div>
+                                    {pub?.url && (
+                                      <a
+                                        href={pub.url}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                        className="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] font-semibold text-emerald-300 hover:underline"
+                                      >
+                                        #{pub.number}
+                                        <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                                      </a>
+                                    )}
+                                  </div>
+                                  {st.depends_on && st.depends_on.length > 0 && (
+                                    <div className="mt-1 font-mono text-[10px] text-amber-300">
+                                      Depends on: {st.depends_on.join(", ")}
+                                    </div>
+                                  )}
+                                  {st.body && (
+                                    <details className="mt-2">
+                                      <summary className="cursor-pointer text-[11px] text-slate-400 hover:text-slate-200">
+                                        View full issue spec &amp; acceptance criteria
+                                      </summary>
+                                      <div className="mt-2 whitespace-pre-wrap rounded-lg bg-[#080c14] p-2.5 text-[11px] text-slate-300">
+                                        {st.body}
+                                      </div>
+                                    </details>
+                                  )}
+                                </li>
+                              );
+                            })}
+                          </ul>
+                        )}
+                        {plannerPreviewTab === "intent" && (
+                          <div className="whitespace-pre-wrap rounded-xl border border-white/[0.07] bg-[#080c14] p-3.5 text-[11px] leading-relaxed text-slate-300">
+                            {plannerDraft.intent_md || "No intent.md provided in this draft."}
+                          </div>
+                        )}
+                        {plannerPreviewTab === "spec" && (
+                          <div className="whitespace-pre-wrap rounded-xl border border-white/[0.07] bg-[#080c14] p-3.5 text-[11px] leading-relaxed text-slate-300">
+                            {plannerDraft.spec_md || "No spec.md provided in this draft."}
+                          </div>
                         )}
                       </div>
-                      <div className="mt-2.5 flex items-center gap-1.5">
-                        {(
-                          [
-                            { id: "subtasks", label: `Subtasks (${plannerDraft.subtasks?.length ?? 0})` },
-                            { id: "intent", label: "intent.md" },
-                            { id: "spec", label: "spec.md" },
-                          ] as const
-                        ).map((t) => (
-                          <button
-                            key={t.id}
-                            type="button"
-                            onClick={() => setPlannerPreviewTab(t.id)}
-                            className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
-                              plannerPreviewTab === t.id
-                                ? "border-violet-500/40 bg-violet-500/20 text-violet-200"
-                                : "border-white/10 bg-white/[0.03] text-slate-400 hover:text-slate-200"
-                            }`}
+
+                      {/* Explicit Approval Action Footer */}
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.08] bg-[#080c14]/90 px-4 py-3">
+                        {plannerPublished?.epic?.url ? (
+                          <a
+                            href={plannerPublished.epic.url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-300 hover:underline"
                           >
-                            {t.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div className="factory-scroll flex-1 overflow-y-auto p-4 text-xs">
-                      {plannerPreviewTab === "subtasks" && (
-                        <ul className="space-y-2.5" role="list">
-                          {(plannerDraft.subtasks || []).map((st, idx) => {
-                            const pub = plannerPublished?.subtasks?.find((p) => p.id === st.id || p.title === st.title);
-                            return (
-                              <li
-                                key={`${st.id || idx}-${st.title}`}
-                                className="rounded-xl border border-white/[0.08] bg-[#111827]/90 p-3"
-                              >
-                                <div className="flex items-start justify-between gap-2">
-                                  <div className="font-semibold text-slate-100">
-                                    <span className="mr-1.5 font-mono text-violet-300">{st.id || `S${idx + 1}`}</span>
-                                    {st.title}
-                                  </div>
-                                  {pub?.url && (
-                                    <a
-                                      href={pub.url}
-                                      target="_blank"
-                                      rel="noreferrer"
-                                      className="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] font-semibold text-emerald-300 hover:underline"
-                                    >
-                                      #{pub.number}
-                                      <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                                    </a>
-                                  )}
-                                </div>
-                                {st.depends_on && st.depends_on.length > 0 && (
-                                  <div className="mt-1 font-mono text-[10px] text-amber-300">
-                                    Depends on: {st.depends_on.join(", ")}
-                                  </div>
-                                )}
-                                {st.body && (
-                                  <details className="mt-2">
-                                    <summary className="cursor-pointer text-[11px] text-slate-400 hover:text-slate-200">
-                                      View full issue spec &amp; acceptance criteria
-                                    </summary>
-                                    <div className="mt-2 whitespace-pre-wrap rounded-lg bg-[#080c14] p-2.5 text-[11px] text-slate-300">
-                                      {st.body}
-                                    </div>
-                                  </details>
-                                )}
-                              </li>
-                            );
-                          })}
-                        </ul>
-                      )}
-                      {plannerPreviewTab === "intent" && (
-                        <div className="whitespace-pre-wrap rounded-xl border border-white/[0.07] bg-[#080c14] p-3.5 text-[11px] leading-relaxed text-slate-300">
-                          {plannerDraft.intent_md || "No intent.md provided in this draft."}
-                        </div>
-                      )}
-                      {plannerPreviewTab === "spec" && (
-                        <div className="whitespace-pre-wrap rounded-xl border border-white/[0.07] bg-[#080c14] p-3.5 text-[11px] leading-relaxed text-slate-300">
-                          {plannerDraft.spec_md || "No spec.md provided in this draft."}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Explicit Approval Action Footer */}
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.08] bg-[#080c14]/90 px-4 py-3">
-                      {plannerPublished?.epic?.url ? (
-                        <a
-                          href={plannerPublished.epic.url}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-300 hover:underline"
+                            <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                            Published Epic #{plannerPublished.epic.number} ({plannerPublished.subtasks?.length ?? 0} subtasks)
+                            <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                          </a>
+                        ) : (
+                          <span className="text-[11px] text-slate-400">
+                            Want changes? Ask in chat on the left before approving.
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          disabled={plannerPublishing || plannerBusy || Boolean(plannerPublished?.epic)}
+                          onClick={() => void handleApprovePublishPlan()}
+                          className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-gradient-to-r from-emerald-600 to-teal-600 px-4 py-1.5 text-xs font-semibold text-white shadow-[0_4px_16px_rgba(16,185,129,0.3)] ring-1 ring-white/15 transition hover:from-emerald-500 hover:to-teal-500 disabled:opacity-45"
                         >
-                          <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
-                          Published Epic #{plannerPublished.epic.number} ({plannerPublished.subtasks?.length ?? 0} subtasks)
-                          <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-                        </a>
-                      ) : (
-                        <span className="text-[11px] text-slate-400">
-                          Want changes? Ask in chat on the left before approving.
-                        </span>
-                      )}
-                      <button
-                        type="button"
-                        disabled={plannerPublishing || plannerBusy || Boolean(plannerPublished?.epic)}
-                        onClick={() => void handleApprovePublishPlan()}
-                        className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-gradient-to-r from-emerald-600 to-teal-600 px-4 py-1.5 text-xs font-semibold text-white shadow-[0_4px_16px_rgba(16,185,129,0.3)] ring-1 ring-white/15 transition hover:from-emerald-500 hover:to-teal-500 disabled:opacity-45"
-                      >
-                        <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-                        {plannerPublishing
-                          ? "Publishing to GitHub..."
-                          : plannerPublished?.epic
-                            ? "Approved & Published"
-                            : "Approve & Publish to GitHub"}
-                      </button>
-                    </div>
-                  </>
-                )}
-              </section>
+                          <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          {plannerPublishing
+                            ? "Publishing to GitHub..."
+                            : plannerPublished?.epic
+                              ? "Approved & Published"
+                              : "Approve & Publish to GitHub"}
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </section>
               )}
             </div>
           )}
@@ -2510,13 +2726,12 @@ export function App() {
                             <div className="truncate text-[11px] text-slate-400">{it.title || it.repo}</div>
                           </div>
                           <span
-                            className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
-                              it.stage === "deployed"
+                            className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${it.stage === "deployed"
                                 ? stageBadgeClass("completed")
                                 : it.stage === "deploy_failed"
                                   ? stageBadgeClass("failed")
                                   : stageBadgeClass("running")
-                            }`}
+                              }`}
                           >
                             {it.stage === "merged" ? "deploying" : it.stage.replaceAll("_", " ")}
                           </span>
@@ -2589,14 +2804,19 @@ export function App() {
                   {maintainReport ? (
                     <ul className="space-y-2" role="list">
                       {maintainReport.reports.map((r) => (
-                        <li key={r.service} className="flex items-center justify-between rounded-xl border border-white/[0.07] bg-[#121827] px-3 py-2.5 text-xs">
-                          <span className="font-mono font-semibold text-slate-100">{r.service}</span>
-                          <div className="flex items-center gap-2">
-                            <span className="font-mono text-[11px] text-slate-400">{r.durationMs}ms</span>
-                            <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${r.verdict === "PASS" ? stageBadgeClass("completed") : stageBadgeClass("failed")}`}>
-                              {r.verdict}
-                            </span>
+                        <li key={r.service} className="rounded-xl border border-white/[0.07] bg-[#121827] px-3 py-2.5 text-xs">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-mono font-semibold text-slate-100">{r.service}</span>
+                            <div className="flex items-center gap-2">
+                              <span className="font-mono text-[11px] text-slate-400">{r.durationMs}ms</span>
+                              <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${r.verdict === "PASS" ? stageBadgeClass("completed") : stageBadgeClass("failed")}`}>
+                                {r.verdict}
+                              </span>
+                            </div>
                           </div>
+                          {r.verdict !== "PASS" && r.reasons?.[0] && (
+                            <p className="mt-1 break-all font-mono text-[10px] text-rose-200/90">{r.reasons[0]}</p>
+                          )}
                         </li>
                       ))}
                     </ul>
@@ -2756,11 +2976,10 @@ export function App() {
                             <span className="truncate font-mono text-slate-200">{ev.event}</span>
                           </div>
                           <span
-                            className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
-                              ev.event === "gate_a_sec_blocked" || ev.passed === false
+                            className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${ev.event === "gate_a_sec_blocked" || ev.passed === false
                                 ? stageBadgeClass("failed")
                                 : stageBadgeClass("completed")
-                            }`}
+                              }`}
                           >
                             {ev.event === "gate_a_sec_blocked" ? "BLOCKED" : ev.passed ? "PASS" : "FAIL"}
                           </span>
@@ -2864,9 +3083,14 @@ export function App() {
                 {Object.entries(status?.models || {}).map(([name, tiers]) => {
                   const cd = status?.cooldowns?.[name];
                   const health = status?.driverHealth?.[name];
+                  const devinLoggedIn = name === "devin" && !cd && health?.status === "healthy";
                   const badgeLabel = cd
                     ? `cooldown (${cd.reason})`
-                    : health?.status || "ready";
+                    : devinLoggedIn
+                      ? "logged in"
+                      : name === "devin" && health?.status === "unconfigured"
+                        ? "not logged in"
+                        : health?.status || "ready";
                   const badgeStyle =
                     health?.status === "unconfigured"
                       ? stageBadgeClass("unconfigured")
@@ -2881,13 +3105,30 @@ export function App() {
                           {badgeLabel}
                         </span>
                       </div>
-                      {health?.detail && (
-                        <div className="mt-1.5 text-xs text-slate-400">{health.detail}</div>
+                      {(devinLoggedIn || health?.detail) && (
+                        <div className="mt-1.5 text-xs text-slate-400">
+                          {devinLoggedIn ? "Logged in" : health?.detail}
+                        </div>
                       )}
-                      <div className="mt-3 space-y-1 rounded-lg bg-[#080c14] p-2.5 font-mono text-[11px] text-slate-300">
-                        <div>high: <span className="text-rose-300">{tiers.high}</span></div>
-                        <div>std:  <span className="text-blue-300">{tiers.standard}</span></div>
-                        <div>fast: <span className="text-emerald-300">{tiers.fast}</span></div>
+                      <div className="mt-3 space-y-1.5 rounded-lg bg-[#080c14] p-2.5 font-mono text-[11px] text-slate-300">
+                        <div className="flex items-center justify-between gap-2">
+                          <span>high: <span className="text-rose-300">{tiers.high}</span></span>
+                          <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[9.5px] text-slate-400">
+                            {getModelContextWindow(tiers.high)}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span>std:  <span className="text-blue-300">{tiers.standard}</span></span>
+                          <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[9.5px] text-slate-400">
+                            {getModelContextWindow(tiers.standard)}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span>fast: <span className="text-emerald-300">{tiers.fast}</span></span>
+                          <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[9.5px] text-slate-400">
+                            {getModelContextWindow(tiers.fast)}
+                          </span>
+                        </div>
                       </div>
                       {cd && (
                         <div className="mt-3 flex items-center justify-between gap-2 border-t border-white/[0.07] pt-2.5">
@@ -2905,22 +3146,38 @@ export function App() {
                         </div>
                       )}
 
-                      {/* Remote Web Console OAuth Renewal (Claude & Cursor) */}
-                      {(name === "claude" || name === "cursor") && (() => {
+                      {/* CLI login: Claude and Cursor OAuth, Devin manual-token flow */}
+                      {(name === "claude" || name === "cursor" || name === "devin") && (() => {
                         const oauth = oauthSessions[name];
-                        const isAuthIssue = health?.status === "auth_error" || health?.status === "unconfigured";
+                        const authDetail = health?.detail || "";
+                        const creditProblem = /credit balance|insufficient[_\s-]?quota/i.test(authDetail);
+                        const tokenExpired =
+                          !creditProblem &&
+                          (health?.status === "auth_error" || cd?.reason === "auth_or_credit_error");
                         const isActive =
                           oauth &&
                           ["starting", "waiting_for_approval", "waiting_for_code", "completing"].includes(oauth.status);
+                        const showRenew =
+                          (name === "devin" && (health?.status === "unconfigured" || health?.status === "error" || !health?.status)) ||
+                          tokenExpired ||
+                          Boolean(isActive) ||
+                          oauth?.status === "failed";
+                        if (!showRenew) return null;
                         return (
                           <div className="mt-3 border-t border-white/[0.07] pt-3">
                             <div className="flex flex-wrap items-center justify-between gap-2">
                               <span className="text-[11px] text-slate-400">
                                 {oauth?.status === "completed"
-                                  ? "✓ Token renewed & saved to auth volume"
-                                  : isAuthIssue
-                                    ? "Token expired or missing — renew from browser"
-                                    : "Subscription OAuth session"}
+                                  ? name === "devin"
+                                    ? "✓ Devin CLI session saved to the auth volume"
+                                    : "✓ Token renewed & saved to auth volume"
+                                  : tokenExpired || (name === "devin" && health?.status === "unconfigured")
+                                    ? name === "devin"
+                                      ? "Not signed in — log in with the Devin CLI"
+                                      : "Token expired — renew from browser"
+                                    : name === "devin"
+                                      ? "Devin CLI session"
+                                      : "Subscription OAuth session"}
                               </span>
                               <div className="flex items-center gap-1.5">
                                 {isActive && (
@@ -2949,7 +3206,11 @@ export function App() {
                                       const data = await res.json();
                                       if (res.ok && data.session) {
                                         setOauthSessions((prev) => ({ ...prev, [name]: data.session }));
-                                        flash(`Started ${name} OAuth login — open the link to approve`);
+                                        flash(
+                                          name === "devin"
+                                            ? "Started Devin CLI login — open the link, then paste the code"
+                                            : `Started ${name} OAuth login — open the link to approve`
+                                        );
                                       } else {
                                         flash(data.error || `Failed to start ${name} OAuth login`);
                                       }
@@ -2957,13 +3218,20 @@ export function App() {
                                       setOauthStarting(null);
                                     }
                                   }}
-                                  className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition disabled:opacity-50 ${
-                                    isAuthIssue
+                                  className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition disabled:opacity-50 ${tokenExpired || (name === "devin" && health?.status === "unconfigured")
                                       ? "border-amber-400/50 bg-amber-500/20 text-amber-100 hover:bg-amber-500/30"
                                       : "border-violet-400/35 bg-violet-500/12 text-violet-200 hover:bg-violet-500/22"
-                                  }`}
+                                    }`}
                                 >
-                                  {oauthStarting === name ? "Starting…" : isActive ? "Restart OAuth" : "Renew OAuth"}
+                                  {oauthStarting === name
+                                    ? "Starting…"
+                                    : isActive
+                                      ? name === "devin"
+                                        ? "Restart login"
+                                        : "Restart OAuth"
+                                      : name === "devin"
+                                        ? "Login"
+                                        : "Renew OAuth"}
                                 </button>
                               </div>
                             </div>
@@ -2980,7 +3248,7 @@ export function App() {
                                         rel="noreferrer"
                                         className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-blue-600 to-indigo-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm hover:from-blue-500 hover:to-indigo-500"
                                       >
-                                        Open {name} OAuth Login
+                                        Open {name === "devin" ? "Devin" : name} login
                                         <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
                                       </a>
                                       <button
@@ -3027,7 +3295,11 @@ export function App() {
                                           onChange={(e) =>
                                             setOauthCodeInputs((prev) => ({ ...prev, [name]: e.target.value }))
                                           }
-                                          placeholder="Paste OAuth code from Claude here…"
+                                          placeholder={
+                                            name === "devin"
+                                              ? "Paste the Devin CLI code here…"
+                                              : "Paste OAuth code from Claude here…"
+                                          }
                                           className="control-input min-h-8 flex-1 rounded-lg px-2.5 py-1 font-mono text-xs placeholder:text-slate-500"
                                         />
                                         <button
@@ -3055,6 +3327,13 @@ export function App() {
                           </div>
                         );
                       })()}
+
+                      {/* Antigravity Auth Info */}
+                      {name === "antigravity" && (
+                        <div className="mt-3 border-t border-white/[0.07] pt-2.5 text-[11px] text-slate-400">
+                          Google OAuth persists in <code className="text-slate-300">verifyx-factory-agent-auth</code> (renew locally via <code className="text-slate-300">worker-shell</code> → <code className="text-slate-300">agy</code> if expired).
+                        </div>
+                      )}
                     </li>
                   );
                 })}
@@ -3095,12 +3374,260 @@ export function App() {
                     <li key={m.name} className="rounded-xl border border-white/[0.07] bg-[#121827] p-3.5">
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-xs font-bold text-white">{m.name}</span>
-                        <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${stageBadgeClass(m.status)}`}>
-                          {m.status}
+                        <span className="flex items-center gap-1.5">
+                          {m.mode === "code" && (
+                            <span className="rounded-full border border-blue-400/40 bg-blue-500/15 px-2 py-0.5 text-[10px] font-semibold text-blue-200">
+                              code mode
+                            </span>
+                          )}
+                          <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${stageBadgeClass(m.status)}`}>
+                            {m.status}
+                          </span>
                         </span>
                       </div>
                       <div className="mt-1.5 font-mono text-[11px] text-blue-300">{m.url}</div>
-                      <div className="mt-1 text-[11px] text-slate-400">{m.auth}</div>
+                      <div className="mt-1 text-[11px] text-slate-400">{m.detail || m.auth}</div>
+                      {m.name === "cloudflare-api" && (
+                        <div className="mt-3 flex flex-col gap-2 border-t border-white/[0.07] pt-3">
+                          <div className="text-[11px] text-slate-400">
+                            {m.status === "connected" ? "Signed in. Token saved for troubleshooting." : m.auth}
+                            {m.tools?.length ? ` Tools: ${m.tools.join(", ")}.` : ""}
+                          </div>
+                          {m.status !== "connected" && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={cfBusy}
+                                className="rounded-lg border border-blue-400/40 bg-blue-500/15 px-3 py-1.5 text-left text-[11px] font-semibold text-blue-200 disabled:opacity-50"
+                                onClick={() => {
+                                  setCfBusy(true);
+                                  void fetch("/api/mcp/cloudflare/oauth/start", { method: "POST" })
+                                    .then(async (res) => {
+                                      const data = (await res.json().catch(() => ({}))) as { url?: string; error?: string };
+                                      if (!res.ok || !data.url) {
+                                        flash(data.error || "Could not start Cloudflare sign-in");
+                                        return;
+                                      }
+                                      window.open(data.url, "_blank", "noopener,noreferrer");
+                                      flash("Approve Cloudflare in the new tab. This page updates when the token is saved.");
+                                    })
+                                    .finally(() => setCfBusy(false));
+                                }}
+                              >
+                                Sign in with Cloudflare
+                              </button>
+                              <form
+                                className="flex flex-col gap-2"
+                                onSubmit={(event) => {
+                                  event.preventDefault();
+                                  setCfBusy(true);
+                                  void fetch("/api/mcp/cloudflare/token", {
+                                    method: "POST",
+                                    headers: { "content-type": "application/json" },
+                                    body: JSON.stringify({ token: cfToken }),
+                                  })
+                                    .then(async (res) => {
+                                      const data = (await res.json().catch(() => ({}))) as { error?: string };
+                                      if (!res.ok) {
+                                        flash(data.error || "Token was not accepted");
+                                        return;
+                                      }
+                                      setCfToken("");
+                                      flash("Cloudflare token saved. Code mode is ready.");
+                                      await loadPlanAndStatus();
+                                    })
+                                    .finally(() => setCfBusy(false));
+                                }}
+                              >
+                                <label className="text-[11px] text-slate-400" htmlFor="cf-mcp-token">
+                                  Or paste a read-only API token
+                                </label>
+                                <input
+                                  id="cf-mcp-token"
+                                  type="password"
+                                  autoComplete="off"
+                                  value={cfToken}
+                                  onChange={(event) => setCfToken(event.target.value)}
+                                  className="rounded-lg border border-white/10 bg-black/30 px-2 py-1.5 font-mono text-[11px] text-slate-100"
+                                />
+                                <button
+                                  type="submit"
+                                  disabled={cfBusy || cfToken.trim().length < 20}
+                                  className="rounded-lg border border-white/15 px-3 py-1.5 text-left text-[11px] font-semibold text-slate-200 disabled:opacity-50"
+                                >
+                                  Save token
+                                </button>
+                              </form>
+                            </>
+                          )}
+                          {m.status === "connected" || m.status === "saved" || m.status === "auth_error" ? (
+                            <div className="flex flex-wrap gap-2">
+                              <button
+                                type="button"
+                                disabled={cfBusy}
+                                className="rounded-lg border border-white/15 px-3 py-1.5 text-[11px] font-semibold text-slate-200 disabled:opacity-50"
+                                onClick={() => {
+                                  setCfBusy(true);
+                                  void fetch("/api/mcp/cloudflare/probe", { method: "POST" })
+                                    .then(async (res) => {
+                                      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; mcp?: { detail?: string } };
+                                      flash(data.ok ? "Cloudflare code mode is connected." : data.mcp?.detail || "Cloudflare check failed");
+                                      await loadPlanAndStatus();
+                                    })
+                                    .finally(() => setCfBusy(false));
+                                }}
+                              >
+                                Check connection
+                              </button>
+                              <button
+                                type="button"
+                                disabled={cfBusy}
+                                className="rounded-lg border border-rose-400/30 px-3 py-1.5 text-[11px] font-semibold text-rose-200 disabled:opacity-50"
+                                onClick={() => {
+                                  setCfBusy(true);
+                                  void fetch("/api/mcp/cloudflare/token", { method: "DELETE" })
+                                    .then(async () => {
+                                      flash("Removed the saved Cloudflare token.");
+                                      await loadPlanAndStatus();
+                                    })
+                                    .finally(() => setCfBusy(false));
+                                }}
+                              >
+                                Remove token
+                              </button>
+                            </div>
+                          ) : null}
+                        </div>
+                      )}
+                      {m.name === "aws-mcp" && (
+                        <div className="mt-3 flex flex-col gap-2 border-t border-white/[0.07] pt-3">
+                          <div className="text-[11px] text-slate-400">
+                            {m.status === "connected" ? "Signed in. The short-lived token is saved and refreshed for troubleshooting." : m.auth}
+                            {m.expiresAt ? ` Expires ${m.expiresAt.slice(0, 16)} UTC.` : ""}
+                          </div>
+                          {m.status !== "connected" && (
+                            <>
+                              <label className="text-[11px] text-slate-400" htmlFor="aws-mcp-region">
+                                AWS Region for the MCP endpoint
+                              </label>
+                              <select
+                                id="aws-mcp-region"
+                                value={awsRegion}
+                                onChange={(event) => setAwsRegion(event.target.value)}
+                                className="rounded-lg border border-white/10 bg-black/30 px-2 py-1.5 text-[11px] text-slate-100"
+                              >
+                                {["us-east-1", "us-west-2", "eu-west-1", "eu-west-2", "eu-central-1", "ap-southeast-1", "ap-southeast-2", "ap-northeast-1"].map((region) => (
+                                  <option key={region} value={region}>{region}</option>
+                                ))}
+                              </select>
+                              <button
+                                type="button"
+                                disabled={awsBusy}
+                                className="rounded-lg border border-amber-400/40 bg-amber-500/15 px-3 py-1.5 text-left text-[11px] font-semibold text-amber-100 disabled:opacity-50"
+                                onClick={() => {
+                                  setAwsBusy(true);
+                                  void fetch("/api/mcp/aws/oauth/start", {
+                                    method: "POST",
+                                    headers: { "content-type": "application/json" },
+                                    body: JSON.stringify({ region: awsRegion }),
+                                  })
+                                    .then(async (res) => {
+                                      const data = (await res.json().catch(() => ({}))) as { url?: string; error?: string };
+                                      if (!res.ok || !data.url) {
+                                        flash(data.error || "Could not start AWS sign-in");
+                                        return;
+                                      }
+                                      window.open(data.url, "_blank", "noopener,noreferrer");
+                                      flash("Approve AWS in the new tab. The short-lived token is saved when you finish.");
+                                    })
+                                    .finally(() => setAwsBusy(false));
+                                }}
+                              >
+                                Sign in with AWS
+                              </button>
+                              <form
+                                className="flex flex-col gap-2"
+                                onSubmit={(event) => {
+                                  event.preventDefault();
+                                  setAwsBusy(true);
+                                  void fetch("/api/mcp/aws/token", {
+                                    method: "POST",
+                                    headers: { "content-type": "application/json" },
+                                    body: JSON.stringify({ token: awsToken, region: awsRegion }),
+                                  })
+                                    .then(async (res) => {
+                                      const data = (await res.json().catch(() => ({}))) as { error?: string };
+                                      if (!res.ok) {
+                                        flash(data.error || "Token was not accepted");
+                                        return;
+                                      }
+                                      setAwsToken("");
+                                      flash("AWS short-lived token saved. Code mode is ready.");
+                                      await loadPlanAndStatus();
+                                    })
+                                    .finally(() => setAwsBusy(false));
+                                }}
+                              >
+                                <label className="text-[11px] text-slate-400" htmlFor="aws-mcp-token">
+                                  Or paste a short-lived bearer token
+                                </label>
+                                <input
+                                  id="aws-mcp-token"
+                                  type="password"
+                                  autoComplete="off"
+                                  value={awsToken}
+                                  onChange={(event) => setAwsToken(event.target.value)}
+                                  className="rounded-lg border border-white/10 bg-black/30 px-2 py-1.5 font-mono text-[11px] text-slate-100"
+                                />
+                                <button
+                                  type="submit"
+                                  disabled={awsBusy || awsToken.trim().length < 20}
+                                  className="rounded-lg border border-white/15 px-3 py-1.5 text-left text-[11px] font-semibold text-slate-200 disabled:opacity-50"
+                                >
+                                  Save token
+                                </button>
+                              </form>
+                            </>
+                          )}
+                          {m.status === "connected" || m.status === "saved" || m.status === "auth_error" ? (
+                            <div className="flex flex-wrap gap-2">
+                              <button
+                                type="button"
+                                disabled={awsBusy}
+                                className="rounded-lg border border-white/15 px-3 py-1.5 text-[11px] font-semibold text-slate-200 disabled:opacity-50"
+                                onClick={() => {
+                                  setAwsBusy(true);
+                                  void fetch("/api/mcp/aws/probe", { method: "POST" })
+                                    .then(async (res) => {
+                                      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; mcp?: { detail?: string } };
+                                      flash(data.ok ? "AWS code mode is connected." : data.mcp?.detail || "AWS check failed");
+                                      await loadPlanAndStatus();
+                                    })
+                                    .finally(() => setAwsBusy(false));
+                                }}
+                              >
+                                Check connection
+                              </button>
+                              <button
+                                type="button"
+                                disabled={awsBusy}
+                                className="rounded-lg border border-rose-400/30 px-3 py-1.5 text-[11px] font-semibold text-rose-200 disabled:opacity-50"
+                                onClick={() => {
+                                  setAwsBusy(true);
+                                  void fetch("/api/mcp/aws/token", { method: "DELETE" })
+                                    .then(async () => {
+                                      flash("Removed the saved AWS token.");
+                                      await loadPlanAndStatus();
+                                    })
+                                    .finally(() => setAwsBusy(false));
+                                }}
+                              >
+                                Remove token
+                              </button>
+                            </div>
+                          ) : null}
+                        </div>
+                      )}
                     </li>
                   ))}
                 </ul>
@@ -3110,7 +3637,10 @@ export function App() {
         </main>
 
         {/* Right Rail: Live Queue & Completed Tracker (collapsed by default) */}
-        <aside aria-label="Queue and completed items" className="flex flex-col gap-4">
+        <aside aria-label="Queue and completed items" className="flex flex-col gap-4 xl:sticky xl:top-3 xl:self-start">
+          <div className="hidden xl:block">
+            <McpLoginPrompt items={expiredMcp} busy={mcpSignInBusy} onSignIn={startMcpSignIn} />
+          </div>
           <details className="factory-accordion panel-surface squircle rounded-2xl p-4">
             <summary className="factory-accordion-summary rounded-lg py-0.5 text-[11px] font-bold uppercase tracking-wider text-slate-300 transition hover:text-white">
               <span className="flex flex-1 items-center justify-between gap-2">
@@ -3342,20 +3872,18 @@ export function App() {
                       setMobileMenuOpen(false);
                       window.scrollTo({ top: 0, behavior: "smooth" });
                     }}
-                    className={`flex min-h-11 w-full items-center justify-between gap-2.5 rounded-xl border px-3 py-2 text-left text-xs font-semibold transition ${
-                      active
+                    className={`flex min-h-11 w-full items-center justify-between gap-2.5 rounded-xl border px-3 py-2 text-left text-xs font-semibold transition ${active
                         ? "border-blue-500/40 bg-gradient-to-r from-blue-500/20 to-indigo-500/10 text-white"
                         : "border-transparent text-slate-300 hover:bg-white/[0.05] hover:text-white"
-                    }`}
+                      }`}
                   >
                     <span className="flex items-center gap-2.5">
                       <Icon className={`h-4 w-4 shrink-0 ${active ? "text-blue-300" : "text-slate-500"}`} aria-hidden="true" />
                       <span>{item.label}</span>
                     </span>
                     <span
-                      className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold tabular-nums ${
-                        active ? "bg-blue-500/25 text-blue-200" : "bg-white/[0.06] text-slate-400"
-                      }`}
+                      className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold tabular-nums ${active ? "bg-blue-500/25 text-blue-200" : "bg-white/[0.06] text-slate-400"
+                        }`}
                     >
                       {item.count}
                     </span>
@@ -3375,6 +3903,12 @@ export function App() {
               </div>
             </div>
           </div>
+        </div>
+      )}
+
+      {expiredMcp.length > 0 && (
+        <div className="fixed bottom-24 right-3 z-50 w-[min(20rem,calc(100%-1.5rem))] xl:hidden">
+          <McpLoginPrompt items={expiredMcp} busy={mcpSignInBusy} onSignIn={startMcpSignIn} />
         </div>
       )}
 
@@ -3404,11 +3938,10 @@ export function App() {
                   setView(tab.id);
                   window.scrollTo({ top: 0, behavior: "smooth" });
                 }}
-                className={`flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-xl px-1 py-1 text-[10px] font-semibold transition ${
-                  active
+                className={`flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-xl px-1 py-1 text-[10px] font-semibold transition ${active
                     ? "bg-blue-500/20 text-blue-200"
                     : "text-slate-400 hover:bg-white/[0.04] hover:text-slate-200"
-                }`}
+                  }`}
               >
                 <Icon className={`h-4 w-4 ${active ? "text-blue-300" : "text-slate-500"}`} aria-hidden="true" />
                 <span>{tab.label}</span>
