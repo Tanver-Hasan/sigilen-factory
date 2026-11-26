@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { sendFactoryAlert } from "./alerts.mjs";
 import { FACTORY_ROOT } from "./config.mjs";
 import { validateDeployedService } from "./deploy-check.mjs";
 import { createIssue, fetchOpenIssuesByLabel } from "./github.mjs";
@@ -151,6 +152,15 @@ export async function runMaintainCheck({
           labels: ["bug", "priority:P1", "factory:queued", "maintain:drift"],
         });
         createdIssues.push(issue);
+        await sendFactoryAlert({
+          event: "maintain_drift",
+          repo: `${repoConfig.owner}/${repoConfig.name}`,
+          title,
+          detail: `${b.reasons.join(", ")} (${b.durationMs}ms vs max ${bands.maxLatencyMs}ms)`,
+          url: issue.url || "",
+          severity: "error",
+          logger,
+        });
       } catch (err) {
         logger?.warn("maintain_issue_create_failed", {
           service: b.service,

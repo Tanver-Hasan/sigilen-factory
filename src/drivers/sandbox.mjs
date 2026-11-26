@@ -50,6 +50,7 @@ export async function runInSandbox({
   timeoutMs = 35 * 60 * 1000,
   shellCmd = null,
   onStdoutLine = null,
+  signal = null,
 }) {
   if (runtime.executionMode !== "docker") {
     // In local/K8s Pod mode, avoid leaking Flue Director's ANTHROPIC_API_KEY into Claude Code CLI
@@ -66,6 +67,7 @@ export async function runInSandbox({
         cwd: worktreePath,
         env: childEnv,
         timeoutMs,
+        signal,
       });
     }
     return runCmd(command, args, {
@@ -74,6 +76,7 @@ export async function runInSandbox({
       input: stdin,
       timeoutMs,
       onStdoutLine,
+      signal,
     });
   }
 
@@ -141,5 +144,6 @@ export async function runInSandbox({
     input: stdin,
     timeoutMs,
     onStdoutLine,
+    signal,
   });
 }

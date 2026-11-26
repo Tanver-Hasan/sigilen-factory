@@ -1,6 +1,8 @@
 import crypto from "node:crypto";
 import path from "node:path";
+import { sendFactoryAlert } from "./alerts.mjs";
 import { renderPrompt } from "./config.mjs";
+import { buildContextPack } from "./context-pack.mjs";
 import { invokeAgent, selectDistributedDrivers } from "./drivers/index.mjs";
 import {
   finishIssuePipeline,
@@ -223,6 +225,15 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
             stage: "needs_owner_approval",
             reason: clarified.decisionNeeded,
           });
+          await sendFactoryAlert({
+            event: "needs_owner_approval",
+            repo: repoFull,
+            title: `Owner decision needed on #${issue.number}: ${issue.title}`,
+            detail: clarified.decisionNeeded,
+            url: `https://github.com/${repoFull}/issues/${issue.number}`,
+            severity: "warning",
+            logger: log,
+          });
           return { status: "needs_owner_approval", issue: issue.number };
         }
 
@@ -260,8 +271,15 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
         // Non-fatal if comments cannot be fetched
       }
 
+      const contextPack = await buildContextPack({
+        worktreePath: wt.worktreePath,
+        issueBody: issue.body || "",
+        epicBody: epic?.body || "",
+      }).catch(() => ({ markdown: "(Context pack unavailable.)", packages: [], files: [] }));
+
       const implPrompt = renderPrompt("implementer", {
         REPO_LESSONS: lessonsStore.formatLessonsPromptBlock(repoFull),
+        CONTEXT_PACK: contextPack.markdown,
         EPIC_CONTEXT: epicContext,
         ISSUE_NUMBER: issue.number,
         ISSUE_TITLE: issue.title,
@@ -325,6 +343,15 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
           ].join("\n")
         );
         state.upsertItem(repoFull, issue.number, { stage: "needs_owner_approval", reason });
+        await sendFactoryAlert({
+          event: "needs_owner_approval",
+          repo: repoFull,
+          title: `Owner approval required on #${issue.number}: ${issue.title}`,
+          detail: reason,
+          url: `https://github.com/${repoFull}/issues/${issue.number}`,
+          severity: "warning",
+          logger: log,
+        });
         return { status: "needs_owner_approval", issue: issue.number };
       }
 
@@ -795,6 +822,7 @@ export async function runFactoryPass({
   const blockingActions = new Set([
     "ci_pending",
     "updated_pr",
+    "updated_branch_for_ci",
     "ready_for_review",
     "needs_owner_approval",
     "auto_merged",
@@ -845,6 +873,15 @@ export async function runFactoryPass({
           repo: `${repoConfig.owner}/${repoConfig.name}`,
           epic: epic.number,
           completedCount: issues.length,
+        });
+        await sendFactoryAlert({
+          event: "epic_completed",
+          repo: `${repoConfig.owner}/${repoConfig.name}`,
+          title: `Epic #${epic.number} completed (${issues.length}/${issues.length} sub-issues)`,
+          detail: epic.title || "",
+          url: `https://github.com/${repoConfig.owner}/${repoConfig.name}/issues/${epic.number}`,
+          severity: "info",
+          logger,
         });
       }
 

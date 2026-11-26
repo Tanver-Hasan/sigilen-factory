@@ -20,7 +20,7 @@ import {
   X,
 } from "lucide-react";
 import { SdlcLiveDiagram } from "./components/SdlcLiveDiagram";
-import { PlannerSlackChat } from "./components/PlannerSlackChat";
+import { PlannerSlackChat, type PlannerLiveStream } from "./components/PlannerSlackChat";
 import { SecurityCenterView } from "./components/SecurityCenterView";
 
 type ViewId = "overview" | "backlog" | "agents" | "planner" | "sdlc" | "security" | "subscriptions" | "shell" | "capabilities";
@@ -328,8 +328,25 @@ export function App() {
     driver: "claude",
     model: "claude-fable-5-2",
   });
+  const [plannerLiveStream, setPlannerLiveStream] = useState<PlannerLiveStream | null>(null);
   const [evalsData, setEvalsData] = useState<{
-    evals?: { totalRuns: number; shipped: number; firstPassRatePct: number; avgDurationSec: number; totalGateBDefectsCaught: number };
+    evals?: {
+      totalRuns: number;
+      shipped: number;
+      firstPassRatePct: number;
+      avgDurationSec: number;
+      totalGateBDefectsCaught: number;
+      byModel?: Array<{
+        key: string;
+        driver: string;
+        model: string;
+        runs: number;
+        shipped: number;
+        firstPassRatePct: number;
+        avgDurationSec: number;
+        defectsCaught: number;
+      }>;
+    };
     lessons?: Array<{ id: string; source: string; rule: string; count: number; lastIssue?: number | null }>;
     bands?: { maxLatencyMs: number; services: Array<{ name: string; enabled: boolean }> };
   } | null>(null);
@@ -474,6 +491,9 @@ export function App() {
       if (data.frontier?.driver && data.frontier?.model) {
         setPlannerFrontier({ driver: data.frontier.driver, model: data.frontier.model });
       }
+      setPlannerLiveStream(data.liveStream || null);
+      const isActive = Boolean(data.running || data.liveStream);
+      setPlannerBusy(isActive);
     } catch {
       // Ignore transient network errors
     }
@@ -491,19 +511,30 @@ export function App() {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ repo, message: msg, driver: runDriver }),
       });
-      const data = await res.json();
-      if (res.ok) {
+      const data = await res.json().catch(() => null);
+      if (res.status === 202 || data?.accepted || data?.running) {
+        if (data?.messages) setPlannerMessages(data.messages);
+        // Keep plannerBusy=true; the planner poller will stream progress & display the final reply.
+        return;
+      }
+      if (res.ok && data) {
         setPlannerMessages(data.messages || []);
         setPlannerDraft(data.draftPlan || null);
         setPlannerPublished(data.published || null);
         if (data.planUpdated) {
           flash("Draft plan updated — review in the Approval panel before publishing");
         }
+        setPlannerBusy(false);
+      } else if (res.status === 524 || res.status === 504) {
+        // Proxy timed out while server is still running — keep polling for the live result.
+        flash("Research still running in background — streaming results automatically");
       } else {
-        flash(data.error || "Research planner request failed");
+        flash(data?.error || "Research planner request failed");
+        setPlannerBusy(false);
       }
-    } finally {
-      setPlannerBusy(false);
+    } catch {
+      // Network interruption while server is still running — poller will pick up the result.
+      void loadPlannerChat();
     }
   };
 
@@ -544,6 +575,15 @@ export function App() {
       void loadPlannerChat();
     }
   }, [view, loadEvals, loadPlannerChat]);
+
+  useEffect(() => {
+    if (view !== "planner" && !plannerBusy) return;
+    const intervalMs = plannerBusy ? 1000 : 3000;
+    const poll = window.setInterval(() => {
+      void loadPlannerChat();
+    }, intervalMs);
+    return () => window.clearInterval(poll);
+  }, [view, plannerBusy, loadPlannerChat]);
 
   useEffect(() => {
     void loadPlanAndStatus();
@@ -652,7 +692,6 @@ export function App() {
           : data.error || "Resume failed"
       );
       if (res.ok) {
-        setView("agents");
         await Promise.all([loadPlanAndStatus(), loadLogs()]);
       }
     } finally {
@@ -2132,6 +2171,7 @@ export function App() {
                   onInputChange={setPlannerInput}
                   onSend={sendPlannerMessage}
                   busy={plannerBusy}
+                  liveStream={plannerLiveStream}
                   frontierDriver={plannerFrontier.driver}
                   frontierModel={plannerFrontier.model}
                   hasDraft={Boolean(plannerDraft)}
@@ -2494,6 +2534,37 @@ export function App() {
                       <div className="text-[10px] text-slate-400">Avg Time</div>
                     </div>
                   </div>
+                  {(evalsData?.evals?.byModel?.length ?? 0) > 0 && (
+                    <div className="mb-3 rounded-xl border border-white/[0.07] bg-[#0e1422] p-2.5">
+                      <div className="mb-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                        Per-Model Eval Scorecards
+                      </div>
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left font-mono text-[11px]">
+                          <thead className="text-[10px] text-slate-500">
+                            <tr>
+                              <th className="pb-1 pr-2 font-semibold">Driver / Model</th>
+                              <th className="pb-1 px-1.5 text-right font-semibold">Runs</th>
+                              <th className="pb-1 px-1.5 text-right font-semibold">1st Pass</th>
+                              <th className="pb-1 px-1.5 text-right font-semibold">Avg</th>
+                              <th className="pb-1 pl-1.5 text-right font-semibold">Defects</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-white/[0.05] text-slate-200">
+                            {(evalsData?.evals?.byModel ?? []).map((m) => (
+                              <tr key={m.key}>
+                                <td className="py-1 pr-2 text-blue-300">{m.key}</td>
+                                <td className="py-1 px-1.5 text-right tabular-nums">{m.runs}</td>
+                                <td className="py-1 px-1.5 text-right tabular-nums text-emerald-300">{m.firstPassRatePct}%</td>
+                                <td className="py-1 px-1.5 text-right tabular-nums text-slate-400">{m.avgDurationSec}s</td>
+                                <td className="py-1 pl-1.5 text-right tabular-nums text-amber-300">{m.defectsCaught}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
                   <div className="text-[11px] font-semibold text-slate-300">Auto-Injected Repo Lessons ({evalsData?.lessons?.length ?? 0})</div>
                   {(evalsData?.lessons?.length ?? 0) === 0 ? (
                     <p className="mt-1.5 rounded-lg border border-dashed border-white/10 p-3 text-xs text-slate-500">

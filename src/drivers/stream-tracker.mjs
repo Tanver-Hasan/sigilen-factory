@@ -106,6 +106,39 @@ function summarizeToolOutput(raw) {
   return combined.slice(0, 180);
 }
 
+/**
+ * In-flight Doom-Loop Circuit Breaker: detects when a worker repeats the exact same
+ * shell/edit tool call N consecutive times without making progress.
+ */
+export function createDoomLoopDetector({ threshold = 4 } = {}) {
+  let lastSig = "";
+  let streak = 0;
+  const ignoreTools = new Set(["read_file", "read", "glob", "grep", "list_dir", "find_by_name"]);
+
+  return {
+    record(toolName, target = "") {
+      const normTool = String(toolName || "").trim().toLowerCase();
+      if (!normTool || ignoreTools.has(normTool)) {
+        lastSig = "";
+        streak = 0;
+        return { tripped: false, count: 0, signature: "" };
+      }
+      const sig = `${normTool}:${String(target || "").trim().slice(0, 140)}`;
+      if (sig === lastSig) {
+        streak += 1;
+      } else {
+        lastSig = sig;
+        streak = 1;
+      }
+      return {
+        tripped: streak >= threshold,
+        count: streak,
+        signature: sig,
+      };
+    },
+  };
+}
+
 export function createWorkerStreamTracker({
   workerId,
   driver,
@@ -113,6 +146,7 @@ export function createWorkerStreamTracker({
   role,
   readOnly,
   logger,
+  onDoomLoop = null,
 }) {
   const worker = {
     id: workerId,
@@ -152,10 +186,38 @@ export function createWorkerStreamTracker({
 
   const openSubagentsByToolId = new Map();
   const seenAgyToolStarts = new Set();
+  const doomLoop = createDoomLoopDetector({
+    threshold: Math.max(2, Number(process.env.FACTORY_DOOM_LOOP_THRESHOLD || 4)),
+  });
+  let doomLoopTripped = null;
   let agyStepTextBuf = "";
   let agyStepThinkBuf = "";
   let finalResultText = null;
   const textFragments = [];
+
+  function checkDoomLoop(toolName, target) {
+    if (doomLoopTripped) return;
+    const res = doomLoop.record(toolName, target);
+    if (res.tripped) {
+      doomLoopTripped = res;
+      worker.currentAction = `doom-loop tripped (${res.count}x ${toolName})`;
+      pushActivity("warning", `Doom-loop circuit breaker tripped (${res.count}x)`, res.signature);
+      logger?.warn("worker_doom_loop_tripped", {
+        workerId,
+        driver,
+        model,
+        role,
+        tool: toolName,
+        count: res.count,
+        signature: res.signature,
+      });
+      try {
+        onDoomLoop?.(res);
+      } catch {
+        // Ignore callback errors
+      }
+    }
+  }
 
   function handleLine(rawLine) {
     let evt;
@@ -249,6 +311,7 @@ export function createWorkerStreamTracker({
             tool: toolName,
             ...(target ? { target } : {}),
           });
+          checkDoomLoop(toolName, target);
         }
         if (su.state === "DONE") {
           const preview = summarizeToolOutput(su.tool_info?.output);
@@ -265,6 +328,39 @@ export function createWorkerStreamTracker({
             });
           }
         }
+      }
+      return;
+    }
+
+    // 1c. Cursor CLI `stream-json` top-level thinking & tool_call events
+    if (evt.type === "thinking") {
+      const thinkText = String(evt.text || evt.thinking || evt.delta || "");
+      if (thinkText) {
+        worker.currentAction = "thinking";
+        pushActivity("thinking", thinkText, "", true);
+      }
+      return;
+    }
+
+    if (evt.type === "tool_call" && evt.tool_call && typeof evt.tool_call === "object") {
+      const subtype = String(evt.subtype || "started").toLowerCase();
+      if (subtype === "started" || subtype === "call" || !evt.subtype) {
+        const entryKey = Object.keys(evt.tool_call)[0] || "tool";
+        const toolObj = evt.tool_call[entryKey] || {};
+        const toolName = entryKey.replace(/ToolCall$/i, "") || "tool";
+        const args = toolObj.args && typeof toolObj.args === "object" ? toolObj.args : toolObj;
+        const target = summarizeToolInput(toolName, args);
+        worker.currentAction = target ? `${toolName}: ${target.slice(0, 70)}` : `tool: ${toolName}`;
+        pushActivity("tool", toolName, target);
+        logger?.info("worker_tool", {
+          workerId,
+          driver,
+          model,
+          role,
+          tool: toolName,
+          ...(target ? { target } : {}),
+        });
+        checkDoomLoop(toolName, target);
       }
       return;
     }
@@ -295,7 +391,7 @@ export function createWorkerStreamTracker({
 
       if (block.type === "text" && typeof block.text === "string") {
         textFragments.push(block.text);
-        pushActivity("text", block.text);
+        pushActivity("text", block.text, "", true);
         if (block.text.trim()) {
           logger?.info("worker_text", {
             workerId,
@@ -345,6 +441,7 @@ export function createWorkerStreamTracker({
             tool: toolName,
             ...(target ? { target } : {}),
           });
+          checkDoomLoop(toolName, target);
         }
       }
 

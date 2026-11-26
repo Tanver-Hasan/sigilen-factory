@@ -366,6 +366,7 @@ export async function fetchPrDetails(owner, name, prNumber) {
           url
           state
           mergeable
+          mergeStateStatus
           headRefName
           headRefOid
           commits(last: 1) {
@@ -469,6 +470,15 @@ export async function mergePullRequest(owner, name, prNumber, { method = "squash
   const args = ["pr", "merge", String(prNumber), "-R", `${owner}/${name}`, flag];
   if (deleteBranch) args.push("--delete-branch");
   await runCmdOrThrow("gh", args, { timeoutMs: 60_000 });
+}
+
+export async function updatePrBranch(owner, name, prNumber) {
+  await runCmdOrThrow(
+    "gh",
+    ["pr", "update-branch", String(prNumber), "-R", `${owner}/${name}`],
+    { timeoutMs: 60_000 }
+  );
+  return true;
 }
 
 export async function listOpenFactoryPrs(owner, name) {

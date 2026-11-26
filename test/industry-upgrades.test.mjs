@@ -1,0 +1,133 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { sendFactoryAlert } from "../src/alerts.mjs";
+import { buildContextPack, extractReferencedTargets } from "../src/context-pack.mjs";
+import { createDoomLoopDetector } from "../src/drivers/stream-tracker.mjs";
+import { LessonsAndEvalsStore } from "../src/lessons.mjs";
+
+test("createDoomLoopDetector trips after threshold identical non-read calls and resets on change", () => {
+  const det = createDoomLoopDetector({ threshold: 3 });
+
+  // Read-only tools are ignored and never trip
+  for (let i = 0; i < 6; i++) {
+    assert.equal(det.record("read_file", "packages/api/index.ts").tripped, false);
+  }
+
+  assert.equal(det.record("Bash", "pnpm test").tripped, false);
+  assert.equal(det.record("Bash", "pnpm test").tripped, false);
+  const third = det.record("Bash", "pnpm test");
+  assert.equal(third.tripped, true);
+  assert.equal(third.count, 3);
+  assert.match(third.signature, /^bash:pnpm test/);
+
+  // Changing target resets streak
+  const next = det.record("Bash", "pnpm typecheck");
+  assert.equal(next.tripped, false);
+  assert.equal(next.count, 1);
+});
+
+test("extractReferencedTargets & buildContextPack preload package AGENTS.md", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vx-ctx-"));
+  try {
+    const pkgDir = path.join(tmpDir, "packages", "control-plane");
+    fs.mkdirSync(pkgDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(pkgDir, "AGENTS.md"),
+      "# Control Plane Rules\nAlways use tenant-scoped D1 queries.\n",
+      "utf8"
+    );
+
+    const body = "Update `packages/control-plane/src/routes/alerts.ts` and `apps/console/src/App.tsx`.";
+    const targets = extractReferencedTargets(body);
+    assert.ok(targets.packages.includes("control-plane"));
+    assert.ok(targets.files.includes("packages/control-plane/src/routes/alerts.ts"));
+
+    const pack = await buildContextPack({ worktreePath: tmpDir, issueBody: body });
+    assert.match(pack.markdown, /packages\/control-plane\/AGENTS\.md/);
+    assert.match(pack.markdown, /tenant-scoped D1 queries/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("sendFactoryAlert dispatches Slack, Discord, and generic webhooks", async () => {
+  const calls = [];
+  const mockFetch = async (url, init) => {
+    calls.push({ url, body: JSON.parse(init.body) });
+    return { ok: true, status: 200 };
+  };
+
+  // No env vars -> cleanly skips
+  const emptyRes = await sendFactoryAlert({
+    event: "epic_completed",
+    title: "Epic done",
+    env: {},
+    fetchImpl: mockFetch,
+  });
+  assert.deepEqual(emptyRes, { sent: false, channels: [] });
+
+  const res = await sendFactoryAlert({
+    event: "deploy_failed_paused",
+    repo: "Tanver-Hasan/VerifyX",
+    title: "Deploy paused",
+    detail: "Cloudflare quota exceeded",
+    url: "https://github.com/Tanver-Hasan/VerifyX/actions/runs/1",
+    env: {
+      FACTORY_SLACK_WEBHOOK_URL: "https://hooks.slack.test/abc",
+      FACTORY_DISCORD_WEBHOOK_URL: "https://discord.test/api/webhooks/1",
+      FACTORY_ALERT_WEBHOOK_URL: "https://alerts.example.test/hook",
+    },
+    fetchImpl: mockFetch,
+  });
+
+  assert.equal(res.sent, true);
+  assert.deepEqual(res.channels.sort(), ["discord", "slack", "webhook"]);
+  assert.equal(calls.length, 3);
+  assert.match(calls[0].body.text, /Deploy paused/);
+  assert.match(calls[1].body.content, /Deploy paused/);
+  assert.equal(calls[2].body.event, "deploy_failed_paused");
+});
+
+test("LessonsAndEvalsStore.getEvalSummary returns per-model scorecards", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vx-evals-"));
+  try {
+    const store = new LessonsAndEvalsStore(path.join(tmpDir, "lessons.json"));
+    assert.deepEqual(store.getEvalSummary().byModel, []);
+
+    store.recordEvalRun({
+      repo: "Tanver-Hasan/VerifyX",
+      issueNumber: 101,
+      outcome: "pr_open",
+      driver: "claude",
+      model: "opus",
+      gateARetries: 0,
+      gateBCycles: 1,
+      gateBDefectsCaught: 0,
+      durationMs: 120_000,
+    });
+    store.recordEvalRun({
+      repo: "Tanver-Hasan/VerifyX",
+      issueNumber: 102,
+      outcome: "pr_open",
+      driver: "antigravity",
+      model: "gemini-4-neon-high",
+      gateARetries: 1,
+      gateBCycles: 2,
+      gateBDefectsCaught: 2,
+      durationMs: 240_000,
+    });
+
+    const summary = store.getEvalSummary();
+    assert.equal(summary.byModel.length, 2);
+    assert.equal(summary.byModel[0].key, "claude/opus");
+    assert.equal(summary.byModel[0].firstPassRatePct, 100);
+    assert.equal(summary.byModel[1].key, "antigravity/gemini-4-neon-high");
+    assert.equal(summary.byModel[1].firstPassRatePct, 0);
+    assert.equal(summary.byModel[1].defectsCaught, 2);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

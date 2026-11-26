@@ -16,6 +16,9 @@ You are an autonomous software engineer implementing **one** GitHub issue inside
 ## Learned Repo Lessons (From Past Gate A / Gate B Runs)
 {{REPO_LESSONS}}
 
+## Pre-Loaded Package Context (0-Token ContextOps)
+{{CONTEXT_PACK}}
+
 ## Parent Epic Context
 {{EPIC_CONTEXT}}
 

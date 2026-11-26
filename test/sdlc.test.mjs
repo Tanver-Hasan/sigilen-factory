@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { LessonsAndEvalsStore } from "../src/lessons.mjs";
 import { loadControlBands, runMaintainCheck } from "../src/maintain.mjs";
-import { checkIssueReadiness } from "../src/planner.mjs";
+import { buildPlannerRuntimeConfig, checkIssueReadiness } from "../src/planner.mjs";
 import { classifyDeployFailure } from "../src/shepherd.mjs";
 
 test("checkIssueReadiness passes well-specified issues and flags missing criteria or open questions", () => {
@@ -113,5 +113,25 @@ test("classifyDeployFailure distinguishes auth/subscription, transient, and code
     classifyDeployFailure("✘ [ERROR] Worker bundle exceeds 10 MiB compressed size limit in wrangler.toml").category,
     "code_or_config"
   );
+});
+
+test("buildPlannerRuntimeConfig prioritizes cursor grok-4.7-xhigh fallback when claude is in cooldown", () => {
+  const cfg = {
+    runtime: {
+      implementerDriver: "claude",
+      models: {
+        claude: { high: "opus" },
+        cursor: { high: "grok-4.7-high" },
+        antigravity: { high: "gemini-4-neon-high" },
+        devin: { high: "default" },
+      },
+    },
+  };
+  const resolved = buildPlannerRuntimeConfig(cfg, "auto");
+  assert.equal(resolved.plannerDriver, "claude");
+  assert.equal(resolved.fallbackDriver, "cursor");
+  assert.equal(resolved.fallbackModel, "grok-4.7-xhigh");
+  assert.equal(resolved.plannerConfig.runtime.models.cursor.high, "grok-4.7-xhigh");
+  assert.ok(resolved.plannerConfig.runtime.verifierFailover.startsWith("cursor,"));
 });
 

@@ -6,6 +6,10 @@
 export function buildCursorInvocation({ prompt, model, readOnly = false, streamJson = false }) {
   const args = ["-p", "--trust", "--output-format", streamJson ? "stream-json" : "text"];
 
+  if (streamJson) {
+    args.push("--stream-partial-output");
+  }
+
   if (model) {
     args.push("--model", model);
   }

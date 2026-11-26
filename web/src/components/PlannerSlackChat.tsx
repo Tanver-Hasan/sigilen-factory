@@ -19,6 +19,15 @@ export interface PlannerChatMessage {
   model?: string;
 }
 
+export interface PlannerLiveStream {
+  id: string;
+  driver: string;
+  model: string;
+  currentAction: string;
+  startedAt: string;
+  activity: Array<{ ts: string; kind: string; text: string; detail?: string }>;
+}
+
 interface PlannerSlackChatProps {
   repo: string;
   messages: PlannerChatMessage[];
@@ -26,6 +35,7 @@ interface PlannerSlackChatProps {
   onInputChange: (value: string) => void;
   onSend: (textOverride?: string) => void | Promise<void>;
   busy: boolean;
+  liveStream?: PlannerLiveStream | null;
   frontierDriver: string;
   frontierModel: string;
   hasDraft: boolean;
@@ -268,6 +278,7 @@ export function PlannerSlackChat({
   onInputChange,
   onSend,
   busy,
+  liveStream = null,
   frontierDriver,
   frontierModel,
   hasDraft,
@@ -312,7 +323,7 @@ export function PlannerSlackChat({
     } else if (messages.length > 0) {
       setShowJumpButton(true);
     }
-  }, [messages.length, busy]);
+  }, [messages.length, busy, liveStream?.activity?.length, liveStream?.currentAction]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -525,37 +536,78 @@ export function PlannerSlackChat({
                 );
               })}
 
-              {/* Slack-style Smooth Typing / Researching Indicator */}
-              {busy && (
-                <div className="slack-msg-in mt-2 flex items-center gap-3 px-5 py-2.5">
-                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-violet-400/35 bg-violet-500/20 text-violet-200">
-                    <Bot className="h-4 w-4" aria-hidden="true" />
-                  </div>
-                  <div className="flex items-center gap-2.5">
-                    <span className="inline-flex items-center gap-1" aria-hidden="true">
-                      <span
-                        className="slack-typing-dot h-1.5 w-1.5 rounded-full bg-violet-400"
-                        style={{ animationDelay: "0ms" }}
-                      />
-                      <span
-                        className="slack-typing-dot h-1.5 w-1.5 rounded-full bg-violet-400"
-                        style={{ animationDelay: "160ms" }}
-                      />
-                      <span
-                        className="slack-typing-dot h-1.5 w-1.5 rounded-full bg-violet-400"
-                        style={{ animationDelay: "320ms" }}
-                      />
-                    </span>
-                    <span className="text-xs text-slate-300">
-                      <strong className="font-semibold text-violet-200">
-                        {frontierDriver}/{frontierModel}
-                      </strong>{" "}
-                      is inspecting <span className="font-mono text-slate-200">{repo}</span>
-                      {elapsedSec > 0 ? ` · ${elapsedSec}s` : "..."}
-                    </span>
-                  </div>
-                </div>
-              )}
+              {/* Slack-style Live Streaming Thinking, Tool Calls & Partial Response */}
+              {busy && (() => {
+                const activeDriver = liveStream?.driver || frontierDriver;
+                const activeModel = liveStream?.model || frontierModel;
+                const activities = liveStream?.activity || [];
+                const thinkingEntries = activities.filter((a) => a.kind === "thinking");
+                const toolEntries = activities.filter((a) => a.kind === "tool" || a.kind === "subagent");
+                const textEntries = activities.filter((a) => a.kind === "text");
+                const latestThinking = thinkingEntries[thinkingEntries.length - 1]?.text || "";
+                const streamedText = textEntries.map((t) => t.text).join("\n").trim();
+
+                return (
+                  <article className="slack-msg-in mt-2 flex gap-3 px-5 py-2.5">
+                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-violet-400/45 bg-violet-500/20 text-violet-200 shadow-sm">
+                      <Bot className="h-4 w-4" aria-hidden="true" />
+                    </div>
+                    <div className="min-w-0 flex-1 space-y-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-[13px] font-bold text-white">Research Planner</span>
+                        <span className="rounded bg-violet-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-violet-200">
+                          {activeDriver}/{activeModel}
+                        </span>
+                        <span className="inline-flex items-center gap-1.5 text-[11px] text-slate-400">
+                          <span className="inline-flex items-center gap-0.5" aria-hidden="true">
+                            <span className="slack-typing-dot h-1.5 w-1.5 rounded-full bg-violet-400" style={{ animationDelay: "0ms" }} />
+                            <span className="slack-typing-dot h-1.5 w-1.5 rounded-full bg-violet-400" style={{ animationDelay: "160ms" }} />
+                            <span className="slack-typing-dot h-1.5 w-1.5 rounded-full bg-violet-400" style={{ animationDelay: "320ms" }} />
+                          </span>
+                          <span className="font-mono text-slate-300">
+                            {liveStream?.currentAction && liveStream.currentAction !== "initializing"
+                              ? liveStream.currentAction
+                              : `inspecting ${repo}`}
+                          </span>
+                          {elapsedSec > 0 && <span className="font-mono text-slate-500">· {elapsedSec}s</span>}
+                        </span>
+                      </div>
+
+                      {/* Live Thinking Trace */}
+                      {latestThinking && (
+                        <div className="rounded-xl border border-violet-500/25 bg-violet-500/[0.06] px-3 py-2 text-[11.5px] leading-relaxed text-violet-200/90">
+                          <div className="mb-0.5 font-mono text-[9.5px] font-bold uppercase tracking-wider text-violet-300">
+                            Thinking
+                          </div>
+                          <div className="line-clamp-4 whitespace-pre-wrap">{latestThinking}</div>
+                        </div>
+                      )}
+
+                      {/* Live Tool Call Pills */}
+                      {toolEntries.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {toolEntries.slice(-5).map((t, idx) => (
+                            <span
+                              key={`${t.ts}-${idx}`}
+                              className="inline-flex max-w-full items-center gap-1 rounded-md border border-white/10 bg-[#101829] px-2 py-0.5 font-mono text-[10px] text-slate-300"
+                            >
+                              <span className="text-sky-300">{t.text}</span>
+                              {t.detail && <span className="truncate text-slate-400">{t.detail}</span>}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      {/* Live Streamed Partial Response */}
+                      {streamedText && (
+                        <div className="rounded-xl border border-white/[0.07] bg-white/[0.02] px-3.5 py-2.5">
+                          <SlackMessageBody text={streamedText} />
+                        </div>
+                      )}
+                    </div>
+                  </article>
+                );
+              })()}
             </div>
           )}
         </div>

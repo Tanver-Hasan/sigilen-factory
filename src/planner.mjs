@@ -40,10 +40,64 @@ export function checkIssueReadiness(issue) {
 }
 
 /**
+ * Build the planner runtime config with frontier model overrides and failover chain.
+ * Defaults to primary `FACTORY_PLANNER_DRIVER` (claude / claude-fable-5-2) with
+ * `cursor` (`grok-4.7-xhigh` extra-high/max) as the immediate fallback if Claude is in cooldown.
+ */
+export function buildPlannerRuntimeConfig(config, driver = "auto") {
+  const defaultDriver =
+    process.env.FACTORY_PLANNER_DRIVER || config.runtime.implementerDriver || "claude";
+  const plannerDriver = driver && driver !== "auto" ? String(driver).toLowerCase() : defaultDriver;
+  const plannerModel = process.env.FACTORY_PLANNER_MODEL || null;
+  const cursorPlannerModel = process.env.FACTORY_PLANNER_CURSOR_MODEL || "grok-4.7-xhigh";
+
+  const configuredFailover = String(
+    process.env.FACTORY_PLANNER_FAILOVER || "cursor,antigravity,claude,devin"
+  )
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  const allDrivers = ["cursor", "antigravity", "claude", "devin"];
+  const failoverChain = [...configuredFailover, ...allDrivers].filter(
+    (d, idx, arr) => d !== plannerDriver && arr.indexOf(d) === idx
+  );
+
+  const modelsOverride = {
+    ...config.runtime.models,
+    cursor: {
+      ...(config.runtime.models?.cursor || {}),
+      high: cursorPlannerModel,
+    },
+  };
+  if (plannerModel && plannerDriver === defaultDriver) {
+    modelsOverride[plannerDriver] = {
+      ...(modelsOverride[plannerDriver] || {}),
+      high: plannerModel,
+    };
+  }
+
+  return {
+    plannerDriver,
+    plannerModel: modelsOverride[plannerDriver]?.high || "default",
+    fallbackDriver: failoverChain[0] || "cursor",
+    fallbackModel: modelsOverride[failoverChain[0] || "cursor"]?.high || cursorPlannerModel,
+    plannerConfig: {
+      ...config,
+      runtime: {
+        ...config.runtime,
+        models: modelsOverride,
+        verifierDriver: plannerDriver,
+        verifierFailover: failoverChain.join(","),
+      },
+    },
+  };
+}
+
+/**
  * Phase 1 & 2 Frontier Research & Planning workflow:
- * Runs a read-only frontier planner agent (defaults to Claude frontier model / opus or FACTORY_PLANNER_MODEL)
- * against the latest repo checkout, synthesizes intent.md + spec.md, and optionally publishes
- * the GitHub Epic and dependency-linked Sub-Issues.
+ * Runs a read-only frontier planner agent (defaults to Claude frontier model / opus or FACTORY_PLANNER_MODEL,
+ * failing over to Cursor grok-4.7-xhigh if Claude is in cooldown) against the latest repo checkout,
+ * synthesizes intent.md + spec.md, and optionally publishes the GitHub Epic and dependency-linked Sub-Issues.
  */
 export async function runResearchAndPlan({
   config,
@@ -59,30 +113,7 @@ export async function runResearchAndPlan({
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const basePath = await ensureBaseRepo(config.runtime.reposDir, repoConfig);
 
-  const plannerDriver =
-    driver && driver !== "auto"
-      ? driver
-      : process.env.FACTORY_PLANNER_DRIVER || config.runtime.implementerDriver || "claude";
-  const plannerModel = process.env.FACTORY_PLANNER_MODEL || null;
-
-  const allDrivers = ["claude", "antigravity", "cursor", "devin"];
-  const modelsOverride = { ...config.runtime.models };
-  if (plannerModel) {
-    modelsOverride[plannerDriver] = {
-      ...(modelsOverride[plannerDriver] || {}),
-      high: plannerModel,
-    };
-  }
-
-  const plannerConfig = {
-    ...config,
-    runtime: {
-      ...config.runtime,
-      models: modelsOverride,
-      verifierDriver: plannerDriver,
-      verifierFailover: allDrivers.filter((d) => d !== plannerDriver).join(","),
-    },
-  };
+  const { plannerDriver, plannerModel, plannerConfig } = buildPlannerRuntimeConfig(config, driver);
 
   const prompt = renderPrompt("planner", {
     REPO_FULL: repoFull,
@@ -93,7 +124,7 @@ export async function runResearchAndPlan({
   logger?.info("planner_start", {
     repo: repoFull,
     driver: plannerDriver,
-    model: plannerModel || modelsOverride[plannerDriver]?.high || "default",
+    model: plannerModel,
     publish: Boolean(publish),
   });
 
@@ -240,30 +271,7 @@ export async function runPlannerChatTurn({
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const basePath = await ensureBaseRepo(config.runtime.reposDir, repoConfig);
 
-  const plannerDriver =
-    driver && driver !== "auto"
-      ? driver
-      : process.env.FACTORY_PLANNER_DRIVER || config.runtime.implementerDriver || "claude";
-  const plannerModel = process.env.FACTORY_PLANNER_MODEL || null;
-
-  const allDrivers = ["claude", "antigravity", "cursor", "devin"];
-  const modelsOverride = { ...config.runtime.models };
-  if (plannerModel) {
-    modelsOverride[plannerDriver] = {
-      ...(modelsOverride[plannerDriver] || {}),
-      high: plannerModel,
-    };
-  }
-
-  const plannerConfig = {
-    ...config,
-    runtime: {
-      ...config.runtime,
-      models: modelsOverride,
-      verifierDriver: plannerDriver,
-      verifierFailover: allDrivers.filter((d) => d !== plannerDriver).join(","),
-    },
-  };
+  const { plannerDriver, plannerModel, plannerConfig } = buildPlannerRuntimeConfig(config, driver);
 
   const transcript = messages
     .slice(-16)
@@ -305,7 +313,7 @@ export async function runPlannerChatTurn({
   logger?.info("planner_chat_turn_start", {
     repo: repoFull,
     driver: plannerDriver,
-    model: plannerModel || modelsOverride[plannerDriver]?.high || "default",
+    model: plannerModel,
     turns: messages.length,
   });
 
@@ -342,12 +350,12 @@ export async function runPlannerChatTurn({
 
   return {
     driver: res.driver || plannerDriver,
-    model: res.model || plannerModel || modelsOverride[plannerDriver]?.high || "default",
+    model: res.model || plannerModel,
     reply: displayReply,
     draftPlan: hasValidPlan
       ? {
           driver: res.driver || plannerDriver,
-          model: res.model || plannerModel || modelsOverride[plannerDriver]?.high || "default",
+          model: res.model || plannerModel,
           intent_md: parsedPlan.intent_md || "",
           spec_md: parsedPlan.spec_md || "",
           epic: parsedPlan.epic,
@@ -374,28 +382,7 @@ export async function clarifyUnclearIssue({
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const basePath = await ensureBaseRepo(config.runtime.reposDir, repoConfig);
 
-  const plannerDriver =
-    process.env.FACTORY_PLANNER_DRIVER || config.runtime.implementerDriver || "claude";
-  const plannerModel = process.env.FACTORY_PLANNER_MODEL || null;
-
-  const allDrivers = ["claude", "antigravity", "cursor", "devin"];
-  const modelsOverride = { ...config.runtime.models };
-  if (plannerModel) {
-    modelsOverride[plannerDriver] = {
-      ...(modelsOverride[plannerDriver] || {}),
-      high: plannerModel,
-    };
-  }
-
-  const plannerConfig = {
-    ...config,
-    runtime: {
-      ...config.runtime,
-      models: modelsOverride,
-      verifierDriver: plannerDriver,
-      verifierFailover: allDrivers.filter((d) => d !== plannerDriver).join(","),
-    },
-  };
+  const { plannerDriver, plannerModel, plannerConfig } = buildPlannerRuntimeConfig(config, "auto");
 
   const prompt = [
     `# Role: Frontier Research & Plan Issue Clarifier (Read-Only) — ${repoFull}`,
@@ -426,7 +413,7 @@ export async function clarifyUnclearIssue({
     issue: issue.number,
     warnings: readinessWarnings,
     driver: plannerDriver,
-    model: plannerModel || modelsOverride[plannerDriver]?.high || "default",
+    model: plannerModel,
   });
 
   const res = await invokeAgent({

@@ -1,3 +1,4 @@
+import { sendFactoryAlert } from "./alerts.mjs";
 import { renderPrompt } from "./config.mjs";
 import { invokeAgent } from "./drivers/index.mjs";
 import { runCmd } from "./exec.mjs";
@@ -15,6 +16,7 @@ import {
   replyToReviewThread,
   rerunFailedWorkflow,
   resolveReviewThread,
+  updatePrBranch,
 } from "./github.mjs";
 import { runMaintainCheck } from "./maintain.mjs";
 import { evaluateMergePolicy } from "./policy.mjs";
@@ -421,6 +423,31 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
     }
 
     if (decision.action === "auto_merge") {
+      // Semantic Merge-Queue Pre-Merge Update: if PR is BEHIND base branch, update branch and wait for fresh green CI
+      if (
+        pr.mergeStateStatus === "BEHIND" &&
+        process.env.FACTORY_MERGE_QUEUE_UPDATE_BEHIND !== "false"
+      ) {
+        try {
+          await updatePrBranch(repoConfig.owner, repoConfig.name, pr.number);
+          logger.info("shepherd_pr_updated_branch", {
+            repo: repoFull,
+            pr: pr.number,
+            issue: issueNumber,
+            mergeStateStatus: pr.mergeStateStatus,
+          });
+          outcomes.push({ pr: pr.number, issue: issueNumber, action: "updated_branch_for_ci" });
+          continue;
+        } catch (err) {
+          logger.warn("shepherd_pr_update_branch_failed", {
+            repo: repoFull,
+            pr: pr.number,
+            issue: issueNumber,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+
       await mergePullRequest(repoConfig.owner, repoConfig.name, pr.number, {
         method: config.mergePolicy.mergeMethod,
         deleteBranch: config.mergePolicy.deleteBranch,
@@ -547,6 +574,15 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
           state.upsertItem(repoFull, item.issueNumber, {
             stage: "deploy_failed",
             reason: `Deploy paused (${classification.reason}): ${deploy.failedRuns.map((r) => r.name).join(", ")}`,
+          });
+          await sendFactoryAlert({
+            event: "deploy_failed_paused",
+            repo: repoFull,
+            title: `Deploy paused after PR #${item.prNumber} (${classification.category})`,
+            detail: `${classification.reason}: ${deploy.failedRuns.map((r) => r.name).join(", ")}`,
+            url: deploy.failedRuns[0]?.htmlUrl || "",
+            severity: "error",
+            logger,
           });
           outcomes.push({ pr: item.prNumber, issue: item.issueNumber, action: "deploy_failed" });
         } else {

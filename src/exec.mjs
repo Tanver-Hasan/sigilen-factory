@@ -14,6 +14,7 @@ export function runCmd(command, args = [], options = {}) {
     timeoutMs = 10 * 60 * 1000,
     shell = false,
     onStdoutLine = null,
+    signal = null,
   } = options;
 
   return new Promise((resolve) => {
@@ -31,13 +32,40 @@ export function runCmd(command, args = [], options = {}) {
     let stderrBytes = 0;
     let stdoutLineBuf = "";
     let timedOut = false;
+    let aborted = false;
+
+    const killChild = () => {
+      try {
+        child.kill("SIGTERM");
+        setTimeout(() => {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // already exited
+          }
+        }, 5000).unref();
+      } catch {
+        // already exited
+      }
+    };
+
+    const onAbort = () => {
+      aborted = true;
+      killChild();
+    };
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+      } else {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
 
     const timer =
       timeoutMs > 0
         ? setTimeout(() => {
             timedOut = true;
-            child.kill("SIGTERM");
-            setTimeout(() => child.kill("SIGKILL"), 5000).unref();
+            killChild();
           }, timeoutMs)
         : null;
 
@@ -71,24 +99,28 @@ export function runCmd(command, args = [], options = {}) {
 
     child.on("error", (err) => {
       if (timer) clearTimeout(timer);
+      if (signal) signal.removeEventListener("abort", onAbort);
       resolve({
-        code: -1,
+        code: aborted ? 124 : -1,
         stdout: Buffer.concat(stdoutChunks).toString("utf8"),
         stderr: `${Buffer.concat(stderrChunks).toString("utf8")}\n${err.message}`.trim(),
         timedOut,
+        aborted,
         durationMs: Date.now() - startedAt,
         error: err.message,
       });
     });
 
-    child.on("close", (code, signal) => {
+    child.on("close", (code, sig) => {
       if (timer) clearTimeout(timer);
+      if (signal) signal.removeEventListener("abort", onAbort);
       resolve({
-        code: code ?? (signal ? 128 : 1),
-        signal: signal ?? null,
+        code: aborted ? 124 : (code ?? (sig ? 128 : 1)),
+        signal: sig ?? null,
         stdout: Buffer.concat(stdoutChunks).toString("utf8"),
         stderr: Buffer.concat(stderrChunks).toString("utf8"),
         timedOut,
+        aborted,
         durationMs: Date.now() - startedAt,
       });
     });

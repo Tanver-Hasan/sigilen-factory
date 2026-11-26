@@ -128,6 +128,7 @@ export class LessonsAndEvalsStore {
         firstPassRatePct: 0,
         avgDurationSec: 0,
         totalGateBDefectsCaught: 0,
+        byModel: [],
         recent: [],
       };
     }
@@ -141,12 +142,51 @@ export class LessonsAndEvalsStore {
     const avgDurationMs = runs.reduce((acc, r) => acc + (Number(r.durationMs) || 0), 0) / total;
     const totalDefects = runs.reduce((acc, r) => acc + (Number(r.gateBDefectsCaught) || 0), 0);
 
+    // Per-Model Eval Scorecards (driver/model breakdown for empirical routing)
+    const modelMap = new Map();
+    for (const r of runs) {
+      const key = `${r.driver || "unknown"}/${r.model || "default"}`;
+      const cur = modelMap.get(key) || {
+        key,
+        driver: r.driver || "unknown",
+        model: r.model || "default",
+        runs: 0,
+        shipped: 0,
+        firstPass: 0,
+        defectsCaught: 0,
+        totalDurationMs: 0,
+      };
+      cur.runs += 1;
+      const isShipped = ["pr_open", "already_completed", "deployed"].includes(r.outcome);
+      if (isShipped) cur.shipped += 1;
+      if (isShipped && (r.gateARetries || 0) === 0 && (r.gateBCycles || 1) <= 1) {
+        cur.firstPass += 1;
+      }
+      cur.defectsCaught += Number(r.gateBDefectsCaught) || 0;
+      cur.totalDurationMs += Number(r.durationMs) || 0;
+      modelMap.set(key, cur);
+    }
+
+    const byModel = [...modelMap.values()]
+      .map((m) => ({
+        key: m.key,
+        driver: m.driver,
+        model: m.model,
+        runs: m.runs,
+        shipped: m.shipped,
+        firstPassRatePct: m.runs > 0 ? Math.round((m.firstPass / m.runs) * 100) : 0,
+        avgDurationSec: m.runs > 0 ? Math.round(m.totalDurationMs / m.runs / 1000) : 0,
+        defectsCaught: m.defectsCaught,
+      }))
+      .sort((a, b) => b.firstPassRatePct - a.firstPassRatePct || b.runs - a.runs);
+
     return {
       totalRuns: total,
       shipped,
       firstPassRatePct: Math.round((firstPass / total) * 100),
       avgDurationSec: Math.round(avgDurationMs / 1000),
       totalGateBDefectsCaught: totalDefects,
+      byModel,
       recent: runs.slice(-20).reverse(),
     };
   }

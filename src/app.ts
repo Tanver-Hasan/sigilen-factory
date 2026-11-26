@@ -8,14 +8,14 @@ import { Hono } from "hono";
 import { FactoryDirector } from "./agents/factory-director.ts";
 import { FACTORY_ROOT, getRepoConfig, loadConfig } from "./config.mjs";
 import { validateDeployedService } from "./deploy-check.mjs";
-import { invokeAgent, probeDrivers } from "./drivers/index.mjs";
+import { invokeAgent, probeDrivers, selectDistributedDrivers } from "./drivers/index.mjs";
 import { getLiveAgentsSnapshot } from "./drivers/stream-tracker.mjs";
 import { closeIssue, commentOnIssue, editIssueLabels, fetchOpenEpics } from "./github.mjs";
 import { LessonsAndEvalsStore } from "./lessons.mjs";
 import { clearRecentLogs, createLogger, getRecentLogs } from "./logger.mjs";
 import { loadControlBands, runMaintainCheck } from "./maintain.mjs";
 import { loadBacklogPlan, runFactoryPass } from "./orchestrator.mjs";
-import { publishPlanToGitHub, runPlannerChatTurn, runResearchAndPlan } from "./planner.mjs";
+import { buildPlannerRuntimeConfig, publishPlanToGitHub, runPlannerChatTurn, runResearchAndPlan } from "./planner.mjs";
 import { selectModelTier } from "./scheduler.mjs";
 import { runManualSecurityReview, SecurityAuditLog } from "./security-gate.mjs";
 import { shepherdOpenPrs } from "./shepherd.mjs";
@@ -1040,26 +1040,58 @@ let plannerSession: PlannerSession = {
 
 function getPlannerFrontierInfo(driverOverride?: string) {
   const config = loadConfig();
-  const driver =
-    driverOverride && driverOverride !== "auto"
-      ? driverOverride
-      : process.env.FACTORY_PLANNER_DRIVER || config.runtime.implementerDriver || "claude";
-  const driverModels = (config.runtime.models as Record<string, { high?: string }>)[driver];
-  const model = process.env.FACTORY_PLANNER_MODEL || driverModels?.high || "default";
-  return { driver, model };
+  const state = getSharedStateStore();
+  const resolved = buildPlannerRuntimeConfig(config, driverOverride || "auto");
+  const primaryCooling = state.isDriverCoolingDown(resolved.plannerDriver);
+  if (primaryCooling && !state.isDriverCoolingDown(resolved.fallbackDriver)) {
+    return {
+      driver: resolved.fallbackDriver,
+      model: resolved.fallbackModel,
+      fallbackActive: true,
+      fallbackDriver: resolved.fallbackDriver,
+      fallbackModel: resolved.fallbackModel,
+    };
+  }
+  return {
+    driver: resolved.plannerDriver,
+    model: resolved.plannerModel,
+    fallbackActive: false,
+    fallbackDriver: resolved.fallbackDriver,
+    fallbackModel: resolved.fallbackModel,
+  };
 }
+
+let plannerTurnInFlight = false;
+let plannerTurnError: string | null = null;
 
 app.get("/api/planner/chat", (c) => {
   const driverOverride = c.req.query("driver") || undefined;
+  const liveSnapshot = getLiveAgentsSnapshot();
+  const activePlanner = liveSnapshot.workers.find(
+    (w) => w.readOnly && w.role === "verifier" && !w.issueNumber
+  );
   return c.json({
     ...plannerSession,
+    running: plannerTurnInFlight || Boolean(activePlanner),
+    lastError: plannerTurnError,
     frontier: getPlannerFrontierInfo(driverOverride),
+    liveStream: activePlanner
+      ? {
+          id: activePlanner.id,
+          driver: activePlanner.driver,
+          model: activePlanner.model,
+          currentAction: activePlanner.currentAction,
+          startedAt: activePlanner.startedAt,
+          activity: (activePlanner.activity || []).slice(-20),
+        }
+      : null,
   });
 });
 
 app.delete("/api/planner/chat", (c) => {
   const repoKey = c.req.query("repo") || getFocusTarget().repo || "VerifyX";
   plannerSession = { repo: repoKey, messages: [], draftPlan: null, published: null };
+  plannerTurnError = null;
   return c.json({ ok: true, ...plannerSession });
 });
 
@@ -1072,6 +1104,9 @@ app.post("/api/planner/chat", async (c) => {
   const message = String(body.message || "").trim();
   if (!message) {
     return c.json({ error: "Provide a research question or planning instruction." }, 400);
+  }
+  if (plannerTurnInFlight) {
+    return c.json({ error: "A research turn is already running. Please wait for it to finish." }, 409);
   }
   try {
     const config = loadConfig();
@@ -1086,31 +1121,51 @@ app.post("/api/planner/chat", async (c) => {
       role: "user",
       text: message,
     });
+    plannerTurnInFlight = true;
+    plannerTurnError = null;
 
-    const turn = await runPlannerChatTurn({
+    // Run in the background so long research turns never hit Cloudflare Tunnel's 100s HTTP timeout.
+    void runPlannerChatTurn({
       config,
       repoConfig,
-      messages: plannerSession.messages,
+      messages: [...plannerSession.messages],
       draftPlan: plannerSession.draftPlan,
       driver: body.driver || "auto",
       state: getSharedStateStore(),
       logger,
-    });
+    })
+      .then((turn) => {
+        plannerSession.messages.push({
+          ts: new Date().toISOString(),
+          role: "assistant",
+          text: turn.reply,
+          driver: turn.driver,
+          model: turn.model,
+        });
+        if (turn.planUpdated && turn.draftPlan) {
+          plannerSession.draftPlan = turn.draftPlan;
+          plannerSession.published = null;
+        }
+      })
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        plannerTurnError = msg;
+        logger.error("planner_chat_failed", { error: msg });
+        plannerSession.messages.push({
+          ts: new Date().toISOString(),
+          role: "assistant",
+          text: `⚠️ Research planner failed: ${msg}`,
+          driver: body.driver || "planner",
+          model: "error",
+        });
+      })
+      .finally(() => {
+        plannerTurnInFlight = false;
+      });
 
-    plannerSession.messages.push({
-      ts: new Date().toISOString(),
-      role: "assistant",
-      text: turn.reply,
-      driver: turn.driver,
-      model: turn.model,
-    });
-    if (turn.planUpdated && turn.draftPlan) {
-      plannerSession.draftPlan = turn.draftPlan;
-      plannerSession.published = null;
-    }
-
-    return c.json({ ok: true, planUpdated: turn.planUpdated, ...plannerSession });
+    return c.json({ ok: true, accepted: true, running: true, ...plannerSession }, 202);
   } catch (err) {
+    plannerTurnInFlight = false;
     const msg = err instanceof Error ? err.message : String(err);
     logger.error("planner_chat_failed", { error: msg });
     return c.json({ error: msg }, 500);
@@ -1367,7 +1422,34 @@ if (process.env.FACTORY_CRON_ENABLED === "true") {
   logger.info("cron_schedule_armed", { schedule, repo, epic, directCron });
 }
 
-// Automatically discover which subscriptions have valid quota shortly after boot
+// Standalone 24/7 Phase 6 Maintain Monitor cron (runs even when no PRs are merging)
+if (process.env.FACTORY_MAINTAIN_CRON_ENABLED !== "false") {
+  const maintainSchedule = process.env.FACTORY_MAINTAIN_CRON_SCHEDULE || "*/30 * * * *";
+  new Cron(
+    maintainSchedule,
+    {
+      protect: true,
+      catch: (err) =>
+        logger.error("maintain_cron_failed", {
+          error: err instanceof Error ? err.message : String(err),
+        }),
+    },
+    async () => {
+      const config = loadConfig();
+      const focus = getFocusTarget();
+      const repoConfig = getRepoConfig(config, focus.repo);
+      await runMaintainCheck({
+        repoConfig,
+        autoCreateIssues: process.env.FACTORY_MAINTAIN_AUTO_CREATE_ISSUES !== "false",
+        logger,
+      });
+    }
+  );
+  logger.info("maintain_cron_armed", { schedule: maintainSchedule });
+}
+
+// Automatically discover which subscriptions have valid quota shortly after boot,
+// and optionally auto-resume any pipelines interrupted mid-flight by a container restart.
 if (process.env.FACTORY_AUTO_PROBE !== "false") {
   setTimeout(() => {
     void (async () => {
@@ -1384,6 +1466,81 @@ if (process.env.FACTORY_AUTO_PROBE !== "false") {
           worktreePath: basePath,
           baseRepoPath: basePath,
         });
+
+        if (process.env.FACTORY_AUTO_RESUME_ON_BOOT !== "false") {
+          const maxSlots = config.runtime.concurrency || 2;
+          const freeSlots = Math.max(0, maxSlots - activeRuns.length);
+          const interrupted = state
+            .listItems()
+            .filter(
+              (it) =>
+                (it.stage === "implementing" || it.stage === "gate_a_passed") &&
+                Number.isInteger(it.issueNumber)
+            )
+            .slice(0, freeSlots);
+
+          if (interrupted.length > 0) {
+            const { assignments } = selectDistributedDrivers({
+              config,
+              state,
+              count: interrupted.length,
+              role: "implementer",
+            });
+            logger.info("boot_auto_resume_start", {
+              count: interrupted.length,
+              issues: interrupted.map((i) => i.issueNumber),
+            });
+
+            interrupted.forEach((item, idx) => {
+              const assigned = assignments[idx];
+              const repoKey = String(item.repo || "").split("/").pop() || focus.repo;
+              const itemRepoConfig = getRepoConfig(config, repoKey);
+              const runEntry: ActiveRun = {
+                id: `boot-resume-${item.issueNumber}-${Date.now().toString(36)}`,
+                kind: "pass",
+                repo: `${itemRepoConfig.owner}/${itemRepoConfig.name}`,
+                epic: focus.epic,
+                driver: assigned?.primary || config.runtime.implementerDriver,
+                startedAt: new Date().toISOString(),
+              };
+              activeRuns.push(runEntry);
+              void (async () => {
+                try {
+                  const resumeConfig = assigned
+                    ? {
+                        ...config,
+                        runtime: {
+                          ...config.runtime,
+                          implementerDriver: assigned.primary,
+                          implementerFailover: assigned.failover,
+                        },
+                      }
+                    : config;
+                  await runFactoryPass({
+                    config: resumeConfig,
+                    repoConfig: itemRepoConfig,
+                    epicNumber: focus.epic,
+                    requireQueuedLabel: false,
+                    maxSubtasks: 1,
+                    concurrency: 1,
+                    bypassDeployWait: true,
+                    targetIssueNumber: item.issueNumber,
+                    state: getSharedStateStore(),
+                    logger,
+                  });
+                } catch (err) {
+                  logger.error("boot_auto_resume_issue_failed", {
+                    issue: item.issueNumber,
+                    error: err instanceof Error ? err.message : String(err),
+                  });
+                } finally {
+                  const i = activeRuns.findIndex((r) => r.id === runEntry.id);
+                  if (i >= 0) activeRuns.splice(i, 1);
+                }
+              })();
+            });
+          }
+        }
       } catch (err) {
         logger.warn("startup_driver_probe_skipped", {
           error: err instanceof Error ? err.message : String(err),

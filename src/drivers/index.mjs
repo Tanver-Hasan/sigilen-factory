@@ -200,6 +200,8 @@ export async function invokeAgent({
     onDriverStart?.({ driver: driverName, model, role });
 
     const workerId = `${driverName}-${role}-${Date.now().toString(36)}`;
+    const abortController = new AbortController();
+    let doomLoopInfo = null;
     const tracker = createWorkerStreamTracker({
       workerId,
       driver: driverName,
@@ -207,6 +209,10 @@ export async function invokeAgent({
       role,
       readOnly,
       logger,
+      onDoomLoop: (info) => {
+        doomLoopInfo = info;
+        abortController.abort();
+      },
     });
 
     let result;
@@ -221,6 +227,7 @@ export async function invokeAgent({
         readOnly,
         timeoutMs: config.budgets.stepTimeoutMin * 60 * 1000,
         onStdoutLine: useStreamJson ? tracker.handleLine : null,
+        signal: abortController.signal,
       });
     } finally {
       tracker.finish(result?.code ?? 1);
@@ -238,6 +245,17 @@ export async function invokeAgent({
         durationMs: result.durationMs,
       });
       return { ok: true, rateLimited: false, ...lastResult };
+    }
+
+    if (doomLoopInfo) {
+      logger?.warn("driver_doom_loop_failover", {
+        driver: driverName,
+        role,
+        count: doomLoopInfo.count,
+        signature: doomLoopInfo.signature,
+      });
+      rateLimitedAll = false;
+      continue;
     }
 
     if (isRateLimitError(result) || isAuthOrCreditError(result)) {
