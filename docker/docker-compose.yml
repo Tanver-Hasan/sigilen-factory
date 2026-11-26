@@ -57,7 +57,7 @@ services:
   # Reads TUNNEL_TOKEN from ../.env automatically.
   cloudflared:
     image: cloudflare/cloudflared:latest
-    command: tunnel --no-autoupdate run
+    command: tunnel --no-autoupdate --protocol http2 run
     env_file:
       - path: ../.env
         required: false
