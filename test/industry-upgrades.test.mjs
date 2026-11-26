@@ -7,10 +7,10 @@ import { sendFactoryAlert } from "../src/alerts.mjs";
 import { buildContextPack, extractReferencedTargets } from "../src/context-pack.mjs";
 import { buildAntigravityInvocation } from "../src/drivers/antigravity.mjs";
 import { buildCursorInvocation } from "../src/drivers/cursor.mjs";
-import { buildWorkerAuthEnvArgs } from "../src/drivers/sandbox.mjs";
+import { acquireSandboxSlot, buildWorkerAuthEnvArgs } from "../src/drivers/sandbox.mjs";
 import { createDoomLoopDetector } from "../src/drivers/stream-tracker.mjs";
 import { LessonsAndEvalsStore } from "../src/lessons.mjs";
-import { findInterruptedResumableIssues } from "../src/orchestrator.mjs";
+import { deployFreesCapacity, findInterruptedResumableIssues, selectBootResumeItems } from "../src/orchestrator.mjs";
 import { formatGithubSnapshotForPlanner } from "../src/planner.mjs";
 
 test("createDoomLoopDetector trips after threshold identical non-read calls and resets on change", () => {
@@ -207,4 +207,52 @@ test("findInterruptedResumableIssues prioritizes non-running gate_a_passed & imp
     resumable.map((i) => i.number),
     [1163, 1150]
   );
+});
+
+test("acquireSandboxSlot enforces hard global container concurrency limit", async () => {
+  const r1 = await acquireSandboxSlot(2);
+  const r2 = await acquireSandboxSlot(2);
+  let thirdAcquired = false;
+  const p3 = acquireSandboxSlot(2).then((rel) => {
+    thirdAcquired = true;
+    return rel;
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(thirdAcquired, false);
+
+  r1();
+  const r3 = await p3;
+  assert.equal(thirdAcquired, true);
+  r2();
+  r3();
+});
+
+test("deferred items stay out of the interrupted queue until an engineer returns them", () => {
+  const items = [
+    { repo: "Tanver-Hasan/VerifyX", issueNumber: 1160, stage: "implementing", updatedAt: "2026-11-26T17:10:00Z", deferred: true },
+    { repo: "Tanver-Hasan/VerifyX", issueNumber: 1144, stage: "implementing", updatedAt: "2026-11-26T17:00:00Z" },
+    { repo: "Tanver-Hasan/VerifyX", issueNumber: 1147, stage: "gate_a_passed", updatedAt: "2026-11-26T16:00:00Z" },
+  ];
+  const issues = items.map((item) => ({
+    number: item.issueNumber,
+    state: "OPEN",
+    labels: [],
+    hasOpenPr: false,
+  }));
+  const resumable = findInterruptedResumableIssues({
+    repoFull: "Tanver-Hasan/VerifyX",
+    issues,
+    state: { listItems: () => items },
+    activePipelineIssues: new Set(),
+  });
+  assert.deepEqual(resumable.map((issue) => issue.number), [1147, 1144]);
+  assert.deepEqual(
+    selectBootResumeItems(items, 4).map((item) => item.issueNumber),
+    [1147, 1144]
+  );
+});
+
+test("a merged deploy frees capacity for the next backlog claim", () => {
+  assert.equal(deployFreesCapacity([{ action: "deployed", issue: 1142 }]), true);
+  assert.equal(deployFreesCapacity([{ action: "ci_pending", issue: 1162 }]), false);
 });

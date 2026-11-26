@@ -1,5 +1,60 @@
+import crypto from "node:crypto";
 import path from "node:path";
+import { ensureAwsMcpAccessToken } from "../aws-mcp.mjs";
 import { runCmd } from "../exec.mjs";
+
+/**
+ * Hard process-wide container semaphore so concurrent heavy worker / Gate A containers
+ * can NEVER exceed FACTORY_CONCURRENCY regardless of how many triggers (cron, boot-resume,
+ * shepherd, manual Run Next) fire simultaneously.
+ */
+let activeHeavyContainers = 0;
+const heavyContainerWaiters = [];
+
+export function getSandboxConcurrencyStats() {
+  const limit = Math.max(
+    1,
+    Number.parseInt(process.env.FACTORY_MAX_CONCURRENT_CONTAINERS || process.env.FACTORY_CONCURRENCY || "4", 10) || 4
+  );
+  return { active: activeHeavyContainers, queued: heavyContainerWaiters.length, limit };
+}
+
+export async function acquireSandboxSlot(limitOverride = null) {
+  const limit =
+    Number.isInteger(limitOverride) && limitOverride > 0
+      ? limitOverride
+      : getSandboxConcurrencyStats().limit;
+  if (activeHeavyContainers < limit) {
+    activeHeavyContainers += 1;
+    return () => releaseSandboxSlot();
+  }
+  await new Promise((resolve) => heavyContainerWaiters.push(resolve));
+  activeHeavyContainers += 1;
+  return () => releaseSandboxSlot();
+}
+
+function releaseSandboxSlot() {
+  activeHeavyContainers = Math.max(0, activeHeavyContainers - 1);
+  const next = heavyContainerWaiters.shift();
+  if (next) next();
+}
+
+/**
+ * Reap any orphaned `vf-worker-*` containers left behind by an earlier crash or restart.
+ */
+export async function cleanupOrphanWorkerContainers(logger = null) {
+  const listRes = await runCmd("docker", ["ps", "-aq", "--filter", "name=vf-worker-"], {
+    timeoutMs: 15_000,
+  }).catch(() => null);
+  const ids = String(listRes?.stdout || "")
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (ids.length === 0) return 0;
+  await runCmd("docker", ["rm", "-f", ...ids], { timeoutMs: 30_000 }).catch(() => {});
+  logger?.warn("sandbox_orphans_reaped", { count: ids.length });
+  return ids.length;
+}
 
 /**
  * Execute a command either:
@@ -23,10 +78,7 @@ export function buildWorkerAuthEnvArgs(env = process.env, { allowGithubCli = fal
   if (env.CURSOR_API_KEY) {
     args.push("-e", `CURSOR_API_KEY=${env.CURSOR_API_KEY}`);
   }
-  // Devin CLI / API key (optional 4th coding provider)
-  if (env.DEVIN_API_KEY) {
-    args.push("-e", `DEVIN_API_KEY=${env.DEVIN_API_KEY}`);
-  }
+  // Devin auth is the CLI session on the auth volume (HOME=/agent-home), not an API key.
   // GitHub CLI (`gh`) write/update/delete access — strictly opt-in for owner-interactive
   // Research & Plan / Agent Shell sessions (never forwarded to autonomous background workers).
   if (allowGithubCli && env.GH_TOKEN) {
@@ -41,6 +93,12 @@ export function buildWorkerAuthEnvArgs(env = process.env, { allowGithubCli = fal
   }
   if (env.CLOUDFLARE_ACCOUNT_ID) {
     args.push("-e", `CLOUDFLARE_ACCOUNT_ID=${env.CLOUDFLARE_ACCOUNT_ID}`);
+  }
+  if (env.AWS_MCP_ACCESS_TOKEN) {
+    args.push("-e", `AWS_MCP_ACCESS_TOKEN=${env.AWS_MCP_ACCESS_TOKEN}`);
+  }
+  if (env.AWS_MCP_URL) {
+    args.push("-e", `AWS_MCP_URL=${env.AWS_MCP_URL}`);
   }
   return args;
 }
@@ -59,6 +117,7 @@ export async function runInSandbox({
   onStdoutLine = null,
   signal = null,
 }) {
+  await ensureAwsMcpAccessToken();
   if (runtime.executionMode !== "docker") {
     // In local/K8s Pod mode, avoid leaking Flue Director's ANTHROPIC_API_KEY into Claude Code CLI
     // unless WORKER_ANTHROPIC_API_KEY was explicitly set.
@@ -78,6 +137,7 @@ export async function runInSandbox({
         cwd: worktreePath,
         env: childEnv,
         timeoutMs,
+        onStdoutLine,
         signal,
       });
     }
@@ -113,9 +173,12 @@ export async function runInSandbox({
         `${resolvedBaseRepo}/.git:${resolvedBaseRepo}/.git:${volumeMode}`,
       ];
 
+  const containerName = `vf-worker-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
   const dockerArgs = [
     "run",
     "--rm",
+    "--name",
+    containerName,
     "-i",
     "--init",
     "--cpus",
@@ -151,10 +214,33 @@ export async function runInSandbox({
     dockerArgs.push(command, ...args);
   }
 
-  return runCmd("docker", dockerArgs, {
-    input: stdin,
-    timeoutMs,
-    onStdoutLine,
-    signal,
-  });
+  const onAbort = () => {
+    void runCmd("docker", ["rm", "-f", containerName], { timeoutMs: 10_000 }).catch(() => {});
+  };
+  if (signal) {
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  }
+
+  const isLightProbe = timeoutMs > 0 && timeoutMs <= 60_000 && readOnly && !shellCmd;
+  const releaseSlot = isLightProbe ? () => {} : await acquireSandboxSlot();
+
+  try {
+    const res = await runCmd("docker", dockerArgs, {
+      input: stdin,
+      timeoutMs,
+      onStdoutLine,
+      signal,
+    });
+    if (res.timedOut || res.aborted) {
+      await runCmd("docker", ["rm", "-f", containerName], { timeoutMs: 10_000 }).catch(() => {});
+    }
+    return res;
+  } finally {
+    signal?.removeEventListener?.("abort", onAbort);
+    releaseSlot();
+  }
 }

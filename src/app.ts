@@ -6,22 +6,47 @@ import { createAgentRouter } from "@flue/runtime/routing";
 import { Cron } from "croner";
 import { Hono } from "hono";
 import { FactoryDirector } from "./agents/factory-director.ts";
+import {
+  awsMcpPublicStatus,
+  awsOAuthRedirectUri,
+  clearAwsMcpToken,
+  completeAwsMcpOAuth,
+  ensureAwsMcpAccessToken,
+  loadAwsMcpAuth,
+  probeAwsMcp,
+  saveAwsMcpToken,
+  startAwsMcpOAuth,
+} from "./aws-mcp.mjs";
+import {
+  clearCloudflareMcpToken,
+  cloudflareMcpPublicStatus,
+  cloudflareOAuthRedirectUri,
+  ensureCloudflareMcpAccessToken,
+  completeCloudflareMcpOAuth,
+  loadCloudflareMcpAuth,
+  probeCloudflareMcp,
+  saveCloudflareMcpToken,
+  startCloudflareMcpOAuth,
+} from "./cloudflare-mcp.mjs";
 import { FACTORY_ROOT, getRepoConfig, loadConfig } from "./config.mjs";
 import { validateDeployedService } from "./deploy-check.mjs";
 import { invokeAgent, probeDrivers, selectDistributedDrivers } from "./drivers/index.mjs";
+import { cleanupOrphanWorkerContainers } from "./drivers/sandbox.mjs";
+import { createQuotaReopenScheduler } from "./drivers/quota-reopen.mjs";
+import { laterQuotaReset } from "./drivers/quota-reset.mjs";
 import {
   cancelDriverOAuthLogin,
   getAllDriverOAuthStatuses,
   startDriverOAuthLogin,
   submitDriverOAuthCode,
 } from "./drivers/oauth-login.mjs";
-import { getLiveAgentsSnapshot } from "./drivers/stream-tracker.mjs";
+import { getLiveAgentsSnapshot, syncPipelinesWithTrackedItems } from "./drivers/stream-tracker.mjs";
 import { closeIssue, commentOnIssue, editIssueLabels, fetchOpenEpics } from "./github.mjs";
 import { LessonsAndEvalsStore } from "./lessons.mjs";
 import { clearRecentLogs, createLogger, getRecentLogs } from "./logger.mjs";
 import { loadControlBands, runMaintainCheck } from "./maintain.mjs";
-import { loadBacklogPlan, runFactoryPass } from "./orchestrator.mjs";
-import { buildPlannerRuntimeConfig, publishPlanToGitHub, runPlannerChatTurn, runResearchAndPlan } from "./planner.mjs";
+import { loadBacklogPlan, runFactoryPass, selectBootResumeItems } from "./orchestrator.mjs";
+import { buildPlannerRuntimeConfig, confirmUnansweredInstructions, publishPlanToGitHub, runPlannerChatTurn, runResearchAndPlan } from "./planner.mjs";
 import { selectModelTier } from "./scheduler.mjs";
 import { runManualSecurityReview, SecurityAuditLog } from "./security-gate.mjs";
 import { shepherdOpenPrs } from "./shepherd.mjs";
@@ -31,6 +56,75 @@ import { ensureBaseRepo } from "./worktree.mjs";
 import { routeGitHubWebhook, verifyGitHubWebhookSignature } from "./webhook.ts";
 
 const logger = createLogger({ service: "verifyx-factory-flue" });
+loadCloudflareMcpAuth();
+loadAwsMcpAuth();
+
+const quotaReopen = createQuotaReopenScheduler();
+const quotaReopenPending = new Set();
+let quotaReopenRunning = false;
+
+function applyKnownQuotaResets() {
+  const state = getSharedStateStore();
+  const health = state.data.driverHealth || {};
+  for (const [driver, entry] of Object.entries(health)) {
+    if (entry?.status !== "rate_limited") continue;
+    const until = laterQuotaReset(entry.detail, state.data.driverCooldowns?.[driver]?.until);
+    if (!until) continue;
+    entry.cooldownUntil = until;
+    state.setDriverCooldown(driver, until, "subscription_rate_limit");
+  }
+}
+
+function armQuotaReopens() {
+  applyKnownQuotaResets();
+  const state = getSharedStateStore();
+  const armed = quotaReopen.sync(state.data.driverCooldowns, (driver) => {
+    quotaReopenPending.add(driver);
+    void runQuotaReopen();
+  });
+  if (armed.changed && armed.drivers.length > 0) {
+    logger.info("quota_reopen_scheduled", {
+      drivers: armed.drivers.map((driver) => ({
+        driver,
+        at: state.data.driverCooldowns?.[driver]?.until,
+      })),
+    });
+  }
+}
+
+async function runQuotaReopen() {
+  if (quotaReopenRunning) return;
+  quotaReopenRunning = true;
+  try {
+    while (quotaReopenPending.size > 0) {
+      const driver = quotaReopenPending.values().next().value;
+      quotaReopenPending.delete(driver);
+      try {
+        logger.info("quota_reopen_probe", { driver });
+        const config = loadConfig();
+        const focus = getFocusTarget();
+        const repoConfig = getRepoConfig(config, focus.repo);
+        const basePath = await ensureBaseRepo(config.runtime.reposDir, repoConfig);
+        await probeDrivers({
+          config,
+          state: getSharedStateStore(),
+          logger,
+          worktreePath: basePath,
+          baseRepoPath: basePath,
+          drivers: [driver],
+        });
+      } catch (err) {
+        logger.warn("quota_reopen_failed", {
+          driver,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  } finally {
+    quotaReopenRunning = false;
+    armQuotaReopens();
+  }
+}
 const app = new Hono();
 
 type ShellMessage = {
@@ -93,11 +187,19 @@ type ActiveRun = {
   kind: "pass" | "shepherd";
   repo: string;
   epic: number | null;
+  issueNumber?: number | null;
   driver: string;
   startedAt: string;
 };
 
 const activeRuns: ActiveRun[] = [];
+function isIssueAlreadyRunning(repoFull: string, issueNumber: number): boolean {
+  if (activeRuns.some((r) => r.repo === repoFull && r.issueNumber === issueNumber)) {
+    return true;
+  }
+  const liveSnap = getLiveAgentsSnapshot();
+  return liveSnap.pipelines.some((p) => p.repo === repoFull && p.issueNumber === issueNumber);
+}
 let sharedStateStore: StateStore | null = null;
 function getSharedStateStore() {
   if (!sharedStateStore) {
@@ -132,25 +234,46 @@ function discoverLoadedSkills() {
 }
 
 function getConfiguredMcpServers() {
-  const hasCfReadonly = Boolean(process.env.CLOUDFLARE_READONLY_API_TOKEN);
+  const cloudflare = cloudflareMcpPublicStatus();
+  const aws = awsMcpPublicStatus();
   return [
     {
       name: "cloudflare-docs",
       url: "https://docs.mcp.cloudflare.com/mcp",
       status: "connected",
       auth: "none (public)",
+      mode: "docs",
+      detail: "Public Cloudflare documentation.",
     },
     {
       name: "playwright",
       url: "stdio://@playwright/mcp (--headless)",
       status: "connected",
       auth: "none (local headless Chromium)",
+      mode: "stdio",
+      detail: "Local browser tools.",
     },
     {
       name: "cloudflare-api",
-      url: "https://mcp.cloudflare.com/mcp",
-      status: hasCfReadonly ? "connected" : "unconfigured",
-      auth: hasCfReadonly ? "CLOUDFLARE_READONLY_API_TOKEN" : "set CLOUDFLARE_READONLY_API_TOKEN to enable",
+      url: cloudflare.url,
+      status: cloudflare.status,
+      auth: cloudflare.auth,
+      login: cloudflare.login,
+      mode: cloudflare.mode,
+      detail: cloudflare.detail,
+      tools: cloudflare.tools,
+    },
+    {
+      name: "aws-mcp",
+      url: aws.url,
+      status: aws.status,
+      auth: aws.auth,
+      login: aws.login,
+      mode: aws.mode,
+      detail: aws.detail,
+      tools: aws.tools,
+      expiresAt: aws.expiresAt,
+      region: aws.region,
     },
   ];
 }
@@ -173,6 +296,105 @@ if (apiToken) {
 }
 
 app.get("/healthz", (c) => c.json({ ok: true, runtime: "flue-2.3" }));
+
+app.get("/api/mcp/cloudflare", (c) => c.json(cloudflareMcpPublicStatus()));
+
+app.post("/api/mcp/cloudflare/token", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { token?: string };
+  const saved = await saveCloudflareMcpToken(body.token);
+  if (!saved.ok) return c.json({ ok: false, error: saved.error }, 400);
+  logger.info("cloudflare_mcp_token_saved", { mode: "code" });
+  return c.json(saved);
+});
+
+app.delete("/api/mcp/cloudflare/token", (c) => {
+  const mcp = clearCloudflareMcpToken();
+  logger.info("cloudflare_mcp_token_cleared");
+  return c.json({ ok: true, mcp });
+});
+
+app.post("/api/mcp/cloudflare/probe", async (c) => {
+  const probed = await probeCloudflareMcp();
+  logger.info("cloudflare_mcp_probe", { ok: probed.ok, codeMode: probed.codeMode });
+  return c.json({ ok: probed.ok, mcp: cloudflareMcpPublicStatus() });
+});
+
+app.post("/api/mcp/cloudflare/oauth/start", async (c) => {
+  const redirectUri = cloudflareOAuthRedirectUri(
+    c.req.url,
+    c.req.header("x-forwarded-proto") || "",
+    c.req.header("x-forwarded-host") || "",
+  );
+  const started = await startCloudflareMcpOAuth({ redirectUri });
+  if (!started.ok) return c.json(started, 400);
+  logger.info("cloudflare_mcp_oauth_start");
+  return c.json(started);
+});
+
+app.get("/api/mcp/aws", (c) => c.json(awsMcpPublicStatus()));
+
+app.post("/api/mcp/aws/token", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { token?: string; region?: string };
+  const saved = await saveAwsMcpToken(body.token, { region: body.region });
+  if (!saved.ok) return c.json({ ok: false, error: saved.error }, 400);
+  logger.info("aws_mcp_token_saved", { mode: "code" });
+  return c.json(saved);
+});
+
+app.delete("/api/mcp/aws/token", (c) => {
+  const mcp = clearAwsMcpToken();
+  logger.info("aws_mcp_token_cleared");
+  return c.json({ ok: true, mcp });
+});
+
+app.post("/api/mcp/aws/probe", async (c) => {
+  const probed = await probeAwsMcp();
+  logger.info("aws_mcp_probe", { ok: probed.ok, codeMode: probed.codeMode });
+  return c.json({ ok: probed.ok, mcp: awsMcpPublicStatus() });
+});
+
+app.post("/api/mcp/aws/oauth/start", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { region?: string };
+  const redirectUri = awsOAuthRedirectUri(
+    c.req.url,
+    c.req.header("x-forwarded-proto") || "",
+    c.req.header("x-forwarded-host") || "",
+  );
+  const started = await startAwsMcpOAuth({ redirectUri, region: body.region });
+  if (!started.ok) return c.json(started, 400);
+  logger.info("aws_mcp_oauth_start");
+  return c.json(started);
+});
+
+app.get("/oauth/aws/callback", async (c) => {
+  const result = await completeAwsMcpOAuth({
+    code: c.req.query("code") || "",
+    state: c.req.query("state") || "",
+  });
+  const title = result.ok ? "AWS code mode connected" : "AWS sign-in failed";
+  const message = result.ok
+    ? "The short-lived token is saved and will be refreshed while the sign-in session lasts. You can close this window."
+    : result.error || "Sign-in failed.";
+  logger.info("aws_mcp_oauth_callback", { ok: result.ok });
+  return c.html(`<!doctype html><html><body style="font-family:sans-serif;background:#0f172a;color:#e2e8f0;padding:32px">
+<h1>${title}</h1><p>${String(message).replace(/[&<>]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[ch] || ch)}</p>
+</body></html>`);
+});
+
+app.get("/oauth/cloudflare/callback", async (c) => {
+  const result = await completeCloudflareMcpOAuth({
+    code: c.req.query("code") || "",
+    state: c.req.query("state") || "",
+  });
+  const title = result.ok ? "Cloudflare code mode connected" : "Cloudflare sign-in failed";
+  const message = result.ok
+    ? "The token is saved. Factory workers can use search() and execute() to troubleshoot. You can close this window."
+    : result.error || "Sign-in failed.";
+  logger.info("cloudflare_mcp_oauth_callback", { ok: result.ok });
+  return c.html(`<!doctype html><html><body style="font-family:sans-serif;background:#0f172a;color:#e2e8f0;padding:32px">
+<h1>${title}</h1><p>${String(message).replace(/[&<>]/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[ch] || ch)}</p>
+</body></html>`);
+});
 
 const WEB_DIST_DIR = path.join(FACTORY_ROOT, "dist", "web");
 
@@ -210,7 +432,9 @@ app.get("/", (c) => {
   );
 });
 
-app.get("/api/status", (c) => {
+app.get("/api/status", async (c) => {
+  await ensureCloudflareMcpAccessToken().catch(() => "");
+  await ensureAwsMcpAccessToken().catch(() => "");
   const config = loadConfig();
   const state = getSharedStateStore();
   state.pruneExpiredCooldowns();
@@ -237,7 +461,7 @@ app.get("/api/status", (c) => {
     models: config.runtime.models,
     skills: discoverLoadedSkills(),
     mcp: getConfiguredMcpServers(),
-    liveAgents: getLiveAgentsSnapshot(),
+    liveAgents: (syncPipelinesWithTrackedItems(state.listItems()), getLiveAgentsSnapshot()),
     driverHealth: (state.data as Record<string, unknown>).driverHealth || {},
     cooldowns: state.data.driverCooldowns,
     items: state.listItems(),
@@ -314,6 +538,7 @@ app.post("/api/drivers/probe", async (c) => {
       worktreePath: basePath,
       baseRepoPath: basePath,
     });
+    armQuotaReopens();
     return c.json({ ok: true, driverHealth: health, cooldowns: state.data.driverCooldowns });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -439,17 +664,20 @@ app.post("/api/shepherd", async (c) => {
   activeRuns.push(runEntry);
 
   void (async () => {
+    let deployed = false;
     try {
       const state = getSharedStateStore();
       logger.info("manual_shepherd_start", { repo: repoKey });
       const outcomes = await shepherdOpenPrs({ config, repoConfig, state, logger });
-      logger.info("manual_shepherd_complete", { repo: repoKey, count: outcomes.length });
+      deployed = outcomes.some((outcome) => outcome.action === "deployed");
+      logger.info("manual_shepherd_complete", { repo: repoKey, count: outcomes.length, deployed });
     } catch (err) {
       logger.error("manual_shepherd_failed", { error: err instanceof Error ? err.message : String(err) });
     } finally {
       const idx = activeRuns.findIndex((r) => r.id === runEntry.id);
       if (idx >= 0) activeRuns.splice(idx, 1);
     }
+    if (deployed) await refillAfterDeploy(repoKey);
   })();
 
   return c.json({ accepted: true, activeRun: runEntry, activeRuns }, 202);
@@ -491,13 +719,14 @@ async function submitOwnerApproval({
 
   const maxSlots = config.runtime.concurrency || 2;
   let runStarted = false;
-  if (triggerRun && activeRuns.length < maxSlots) {
+  if (triggerRun && activeRuns.length < maxSlots && !isIssueAlreadyRunning(repoFull, issueNumber)) {
     const focus = getFocusTarget();
     const runEntry: ActiveRun = {
       id: `appr-${Date.now().toString(36)}`,
       kind: "pass",
       repo: repoFull,
       epic: focus.epic,
+      issueNumber,
       driver: preferredDriver,
       startedAt: new Date().toISOString(),
     };
@@ -537,6 +766,67 @@ async function submitOwnerApproval({
   return { ok: true, repo: repoFull, issue: issueNumber, driver: preferredDriver, runStarted };
 }
 
+async function refillAfterDeploy(repoKey: string) {
+  const config = loadConfig();
+  const maxSlots = config.runtime.concurrency || 2;
+  const freeSlots = Math.max(0, maxSlots - activeRuns.length);
+  if (freeSlots <= 0) {
+    logger.info("deploy_refill_slots_full", { repo: repoKey, maxSlots });
+    return;
+  }
+  const focus = getFocusTarget();
+  const repoConfig = getRepoConfig(config, repoKey || focus.repo);
+  const runEntry: ActiveRun = {
+    id: `deploy-refill-${Date.now().toString(36)}`,
+    kind: "pass",
+    repo: `${repoConfig.owner}/${repoConfig.name}`,
+    epic: focus.epic,
+    driver: "auto",
+    startedAt: new Date().toISOString(),
+  };
+  activeRuns.push(runEntry);
+  try {
+    logger.info("deploy_refill_start", { repo: repoKey, freeSlots, epic: focus.epic });
+    await runFactoryPass({
+      config,
+      repoConfig,
+      epicNumber: focus.epic,
+      requireQueuedLabel: false,
+      maxSubtasks: freeSlots,
+      concurrency: freeSlots,
+      bypassDeployWait: true,
+      state: getSharedStateStore(),
+      logger,
+    });
+  } catch (err) {
+    logger.error("deploy_refill_failed", { error: err instanceof Error ? err.message : String(err) });
+  } finally {
+    const idx = activeRuns.findIndex((r) => r.id === runEntry.id);
+    if (idx >= 0) activeRuns.splice(idx, 1);
+  }
+}
+
+app.post("/api/issues/:number/defer", async (c) => {
+  const issueNumber = Number.parseInt(c.req.param("number"), 10);
+  if (!Number.isInteger(issueNumber) || issueNumber <= 0) {
+    return c.json({ error: "Invalid issue number" }, 400);
+  }
+  const body = (await c.req.json().catch(() => ({}))) as { repo?: string; deferred?: boolean };
+  const deferred = body.deferred !== false;
+  const config = loadConfig();
+  const focus = getFocusTarget();
+  const repoKey = body.repo || focus.repo || "VerifyX";
+  const repoConfig = getRepoConfig(config, repoKey);
+  const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+  const state = getSharedStateStore();
+  const item = state.upsertItem(repoFull, issueNumber, {
+    deferred,
+    deferredAt: deferred ? new Date().toISOString() : null,
+  });
+  logger.info(deferred ? "issue_deferred" : "issue_defer_cleared", { repo: repoFull, issue: issueNumber });
+  return c.json({ ok: true, item });
+});
+
 app.post("/api/issues/:number/resume", async (c) => {
   const issueNumber = Number.parseInt(c.req.param("number"), 10);
   if (!Number.isInteger(issueNumber) || issueNumber <= 0) {
@@ -558,19 +848,13 @@ app.post("/api/issues/:number/resume", async (c) => {
     const repoKey = body.repo || focus.repo || "VerifyX";
     const repoConfig = getRepoConfig(config, repoKey);
     const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
-    const liveSnap = getLiveAgentsSnapshot();
-    if (liveSnap.pipelines.some((p) => p.repo === repoFull && p.issueNumber === issueNumber)) {
+    if (isIssueAlreadyRunning(repoFull, issueNumber)) {
       return c.json({ error: `Issue #${issueNumber} is already running in an active pipeline` }, 409);
     }
     const epicNum =
       body.epic !== undefined && body.epic !== null && body.epic !== ""
         ? Number.parseInt(String(body.epic), 10)
         : focus.epic;
-
-    // Clear stale in-progress / blocked labels so loadBacklogPlan picks up this issue cleanly
-    await editIssueLabels(repoConfig.owner, repoConfig.name, issueNumber, {
-      remove: [config.labels.inProgress, config.labels.blocked],
-    });
 
     const selectedDriver = String(body.driver || "auto").toLowerCase();
     const allDrivers = ["claude", "antigravity", "cursor", "devin"];
@@ -587,15 +871,31 @@ app.post("/api/issues/:number/resume", async (c) => {
           }
         : config;
 
+    // Reserve the slot synchronously before any async GitHub calls to prevent
+    // concurrent resume clicks or boot-resume races from double-booking an issue
+    // or exceeding maxSlots.
     const runEntry: ActiveRun = {
       id: `run-${Date.now().toString(36)}`,
       kind: "pass",
       repo: repoFull,
       epic: Number.isInteger(epicNum) ? epicNum : null,
+      issueNumber,
       driver: selectedDriver,
       startedAt: new Date().toISOString(),
     };
     activeRuns.push(runEntry);
+
+    try {
+      // Clear stale in-progress / blocked labels so loadBacklogPlan picks up this issue cleanly
+      await editIssueLabels(repoConfig.owner, repoConfig.name, issueNumber, {
+        remove: [config.labels.inProgress, config.labels.blocked],
+      });
+    } catch (labelErr) {
+      const idx = activeRuns.findIndex((r) => r.id === runEntry.id);
+      if (idx >= 0) activeRuns.splice(idx, 1);
+      throw labelErr;
+    }
+
     logger.info("owner_issue_resumed", { repo: repoFull, issue: issueNumber, driver: selectedDriver });
 
     void (async () => {
@@ -1053,51 +1353,6 @@ app.post("/api/security/review", async (c) => {
   }
 });
 
-function loadPersistedDriverSecrets() {
-  try {
-    const config = loadConfig();
-    const secretsPath = path.join(path.dirname(config.runtime.stateFile), "driver-secrets.json");
-    if (!fs.existsSync(secretsPath)) return;
-    const parsed = JSON.parse(fs.readFileSync(secretsPath, "utf8")) as Record<string, string>;
-    if (parsed.DEVIN_API_KEY && !process.env.DEVIN_API_KEY) {
-      process.env.DEVIN_API_KEY = parsed.DEVIN_API_KEY;
-    }
-  } catch {
-    // Non-fatal
-  }
-}
-loadPersistedDriverSecrets();
-
-app.post("/api/drivers/devin/key", async (c) => {
-  const body = (await c.req.json().catch(() => ({}))) as { apiKey?: string };
-  const apiKey = String(body.apiKey || "").trim();
-  if (!apiKey) {
-    return c.json({ error: "Provide a non-empty Devin API key." }, 400);
-  }
-  try {
-    const config = loadConfig();
-    const secretsPath = path.join(path.dirname(config.runtime.stateFile), "driver-secrets.json");
-    fs.mkdirSync(path.dirname(secretsPath), { recursive: true });
-    let existing: Record<string, string> = {};
-    try {
-      if (fs.existsSync(secretsPath)) {
-        existing = JSON.parse(fs.readFileSync(secretsPath, "utf8")) as Record<string, string>;
-      }
-    } catch {
-      existing = {};
-    }
-    existing.DEVIN_API_KEY = apiKey;
-    fs.writeFileSync(secretsPath, JSON.stringify(existing, null, 2) + "\n", { mode: 0o600 });
-    process.env.DEVIN_API_KEY = apiKey;
-    getSharedStateStore().clearCooldown("devin");
-    logger.info("driver_devin_key_updated", { configured: true });
-    return c.json({ ok: true, driver: "devin", configured: true });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return c.json({ error: msg }, 500);
-  }
-});
-
 app.get("/api/drivers/oauth", (c) => {
   return c.json({ ok: true, sessions: getAllDriverOAuthStatuses() });
 });
@@ -1216,6 +1471,13 @@ function savePlannerSessionToDisk(session: PlannerSession) {
 }
 
 let plannerSession: PlannerSession = loadPlannerSessionFromDisk();
+{
+  const repaired = confirmUnansweredInstructions(plannerSession.messages);
+  if (repaired.changed) {
+    plannerSession = { ...plannerSession, messages: repaired.messages };
+    savePlannerSessionToDisk(plannerSession);
+  }
+}
 
 function getPlannerFrontierInfo(driverOverride?: string) {
   const config = loadConfig();
@@ -1328,6 +1590,8 @@ app.post("/api/planner/chat", async (c) => {
       role: "user",
       text: message,
     });
+    const repaired = confirmUnansweredInstructions(plannerSession.messages);
+    if (repaired.changed) plannerSession.messages = repaired.messages;
     savePlannerSessionToDisk(plannerSession);
     plannerTurnInFlight = true;
     plannerTurnError = null;
@@ -1392,6 +1656,9 @@ app.post("/api/planner/chat", async (c) => {
 
 app.post("/api/planner/publish", async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as { repo?: string };
+  if (plannerSession.published?.epic?.number) {
+    return c.json({ ok: true, created: plannerSession.published, ...plannerSession });
+  }
   if (!plannerSession.draftPlan) {
     return c.json({ error: "No draft plan ready to publish. Ask the planner to draft a plan first." }, 400);
   }
@@ -1669,11 +1936,16 @@ if (process.env.FACTORY_MAINTAIN_CRON_ENABLED !== "false") {
 
 // Automatically discover which subscriptions have valid quota shortly after boot,
 // and optionally auto-resume any pipelines interrupted mid-flight by a container restart.
+armQuotaReopens();
+
 if (process.env.FACTORY_AUTO_PROBE !== "false") {
   setTimeout(() => {
     void (async () => {
       try {
         const config = loadConfig();
+        if (config.runtime.executionMode === "docker") {
+          await cleanupOrphanWorkerContainers(logger);
+        }
         const focus = getFocusTarget();
         const repoConfig = getRepoConfig(config, focus.repo);
         const basePath = await ensureBaseRepo(config.runtime.reposDir, repoConfig);
@@ -1685,18 +1957,21 @@ if (process.env.FACTORY_AUTO_PROBE !== "false") {
           worktreePath: basePath,
           baseRepoPath: basePath,
         });
+        armQuotaReopens();
+        if (process.env.CLOUDFLARE_READONLY_API_TOKEN) {
+          const cloudflare = await probeCloudflareMcp();
+          logger.info("cloudflare_mcp_probe", { ok: cloudflare.ok, codeMode: cloudflare.codeMode });
+        }
+        const awsToken = await ensureAwsMcpAccessToken();
+        if (awsToken) {
+          const aws = await probeAwsMcp(awsToken);
+          logger.info("aws_mcp_probe", { ok: aws.ok, codeMode: aws.codeMode });
+        }
 
         if (process.env.FACTORY_AUTO_RESUME_ON_BOOT !== "false") {
           const maxSlots = config.runtime.concurrency || 2;
           const freeSlots = Math.max(0, maxSlots - activeRuns.length);
-          const interrupted = state
-            .listItems()
-            .filter(
-              (it) =>
-                (it.stage === "implementing" || it.stage === "gate_a_passed") &&
-                Number.isInteger(it.issueNumber)
-            )
-            .slice(0, freeSlots);
+          const interrupted = selectBootResumeItems(state.listItems(), freeSlots);
 
           if (interrupted.length > 0) {
             const { assignments } = selectDistributedDrivers({
@@ -1714,11 +1989,14 @@ if (process.env.FACTORY_AUTO_PROBE !== "false") {
               const assigned = assignments[idx];
               const repoKey = String(item.repo || "").split("/").pop() || focus.repo;
               const itemRepoConfig = getRepoConfig(config, repoKey);
+              const itemRepoFull = `${itemRepoConfig.owner}/${itemRepoConfig.name}`;
+              if (isIssueAlreadyRunning(itemRepoFull, item.issueNumber)) return;
               const runEntry: ActiveRun = {
                 id: `boot-resume-${item.issueNumber}-${Date.now().toString(36)}`,
                 kind: "pass",
-                repo: `${itemRepoConfig.owner}/${itemRepoConfig.name}`,
+                repo: itemRepoFull,
                 epic: focus.epic,
+                issueNumber: item.issueNumber,
                 driver: assigned?.primary || config.runtime.implementerDriver,
                 startedAt: new Date().toISOString(),
               };
