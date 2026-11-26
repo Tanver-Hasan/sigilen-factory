@@ -299,10 +299,29 @@ export function App() {
   const [shellMessages, setShellMessages] = useState<ShellMessage[]>([]);
   const [shellInput, setShellInput] = useState("");
   const [shellDriver, setShellDriver] = useState("auto");
+  const [shellTargetIssue, setShellTargetIssue] = useState<string>("");
   const [shellBusy, setShellBusy] = useState(false);
   const [approvalNotes, setApprovalNotes] = useState<Record<number, string>>({});
   const [approvingIssue, setApprovingIssue] = useState<number | null>(null);
   const [probingDrivers, setProbingDrivers] = useState(false);
+  const [oauthSessions, setOauthSessions] = useState<
+    Record<
+      string,
+      {
+        driver: string;
+        status: string;
+        authUrl: string | null;
+        needsCode: boolean;
+        startedAt: string;
+        completedAt: string | null;
+        error: string | null;
+        hint: string;
+      }
+    >
+  >({});
+  const [oauthStarting, setOauthStarting] = useState<string | null>(null);
+  const [oauthCodeInputs, setOauthCodeInputs] = useState<Record<string, string>>({});
+  const [oauthSubmitting, setOauthSubmitting] = useState<string | null>(null);
   const [clearingCooldown, setClearingCooldown] = useState<string | null>(null);
   const [plannerMessages, setPlannerMessages] = useState<
     Array<{ ts: string; role: "user" | "assistant"; text: string; driver?: string; model?: string }>
@@ -577,6 +596,32 @@ export function App() {
   }, [view, loadEvals, loadPlannerChat]);
 
   useEffect(() => {
+    const hasActiveOAuth = Object.values(oauthSessions).some((s) =>
+      ["starting", "waiting_for_approval", "waiting_for_code", "completing"].includes(s.status)
+    );
+    if (!hasActiveOAuth) return;
+    const timer = window.setInterval(() => {
+      void fetch("/api/drivers/oauth")
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (!data?.sessions) return;
+          setOauthSessions((prev) => {
+            const next = data.sessions as typeof oauthSessions;
+            for (const [drv, sess] of Object.entries(next)) {
+              if (sess.status === "completed" && prev[drv]?.status !== "completed") {
+                flash(`${drv} OAuth token renewed and saved to persistent volume`);
+                void loadPlanAndStatus();
+              }
+            }
+            return next;
+          });
+        })
+        .catch(() => {});
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [oauthSessions, loadPlanAndStatus]);
+
+  useEffect(() => {
     if (view !== "planner" && !plannerBusy) return;
     const intervalMs = plannerBusy ? 1000 : 3000;
     const poll = window.setInterval(() => {
@@ -739,7 +784,12 @@ export function App() {
       const res = await fetch("/api/agent/chat", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ message: text, repo, driver: shellDriver }),
+        body: JSON.stringify({
+          message: text,
+          repo,
+          driver: shellDriver,
+          targetIssue: shellTargetIssue ? Number(shellTargetIssue) : null,
+        }),
       });
       const data = await res.json();
       if (data.messages) setShellMessages(data.messages);
@@ -2001,7 +2051,23 @@ export function App() {
                     <code className="text-blue-300">/approve 538 &lt;decision&gt;</code>.
                   </p>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <label htmlFor="shell-target-agent" className="text-xs font-medium text-slate-400">
+                    Active Agent
+                  </label>
+                  <select
+                    id="shell-target-agent"
+                    value={shellTargetIssue}
+                    onChange={(e) => setShellTargetIssue(e.target.value)}
+                    className="min-h-9 max-w-[260px] rounded-lg border border-white/10 bg-[#121827] px-3 py-1.5 text-xs font-semibold text-slate-100"
+                  >
+                    <option value="">General ({repo} repo)</option>
+                    {livePipelines.map((p) => (
+                      <option key={p.key} value={String(p.issueNumber)}>
+                        ● #{p.issueNumber} ({p.activeDriver || "auto"} · {p.phase})
+                      </option>
+                    ))}
+                  </select>
                   <label htmlFor="shell-driver" className="text-xs font-medium text-slate-400">
                     LLM
                   </label>
@@ -2015,9 +2081,45 @@ export function App() {
                     <option value="claude">Claude Code</option>
                     <option value="antigravity">Antigravity Pro</option>
                     <option value="cursor">Cursor CLI</option>
+                    <option value="devin">Devin CLI</option>
                   </select>
                 </div>
               </div>
+
+              {livePipelines.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] font-semibold text-slate-400">Send to:</span>
+                  <button
+                    type="button"
+                    onClick={() => setShellTargetIssue("")}
+                    className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition ${
+                      shellTargetIssue === ""
+                        ? "border-blue-500/45 bg-blue-500/20 text-blue-200"
+                        : "border-white/10 bg-white/[0.03] text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    General
+                  </button>
+                  {livePipelines.map((p) => {
+                    const active = shellTargetIssue === String(p.issueNumber);
+                    return (
+                      <button
+                        key={p.key}
+                        type="button"
+                        onClick={() => setShellTargetIssue(String(p.issueNumber))}
+                        className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[11px] font-semibold transition ${
+                          active
+                            ? "border-emerald-500/45 bg-emerald-500/20 text-emerald-200"
+                            : "border-white/10 bg-white/[0.03] text-slate-300 hover:border-emerald-500/30 hover:text-white"
+                        }`}
+                      >
+                        <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" aria-hidden="true" />
+                        #{p.issueNumber} · {p.activeDriver || "auto"}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
 
               <div className="flex flex-wrap gap-2">
                 {[
@@ -2802,6 +2904,157 @@ export function App() {
                           </button>
                         </div>
                       )}
+
+                      {/* Remote Web Console OAuth Renewal (Claude & Cursor) */}
+                      {(name === "claude" || name === "cursor") && (() => {
+                        const oauth = oauthSessions[name];
+                        const isAuthIssue = health?.status === "auth_error" || health?.status === "unconfigured";
+                        const isActive =
+                          oauth &&
+                          ["starting", "waiting_for_approval", "waiting_for_code", "completing"].includes(oauth.status);
+                        return (
+                          <div className="mt-3 border-t border-white/[0.07] pt-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-[11px] text-slate-400">
+                                {oauth?.status === "completed"
+                                  ? "✓ Token renewed & saved to auth volume"
+                                  : isAuthIssue
+                                    ? "Token expired or missing — renew from browser"
+                                    : "Subscription OAuth session"}
+                              </span>
+                              <div className="flex items-center gap-1.5">
+                                {isActive && (
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      await fetch(`/api/drivers/${name}/oauth/cancel`, { method: "POST" });
+                                      setOauthSessions((prev) => {
+                                        const copy = { ...prev };
+                                        delete copy[name];
+                                        return copy;
+                                      });
+                                    }}
+                                    className="rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[11px] font-semibold text-slate-300 hover:bg-white/[0.1]"
+                                  >
+                                    Cancel
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={oauthStarting === name}
+                                  onClick={async () => {
+                                    setOauthStarting(name);
+                                    try {
+                                      const res = await fetch(`/api/drivers/${name}/oauth/start`, { method: "POST" });
+                                      const data = await res.json();
+                                      if (res.ok && data.session) {
+                                        setOauthSessions((prev) => ({ ...prev, [name]: data.session }));
+                                        flash(`Started ${name} OAuth login — open the link to approve`);
+                                      } else {
+                                        flash(data.error || `Failed to start ${name} OAuth login`);
+                                      }
+                                    } finally {
+                                      setOauthStarting(null);
+                                    }
+                                  }}
+                                  className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition disabled:opacity-50 ${
+                                    isAuthIssue
+                                      ? "border-amber-400/50 bg-amber-500/20 text-amber-100 hover:bg-amber-500/30"
+                                      : "border-violet-400/35 bg-violet-500/12 text-violet-200 hover:bg-violet-500/22"
+                                  }`}
+                                >
+                                  {oauthStarting === name ? "Starting…" : isActive ? "Restart OAuth" : "Renew OAuth"}
+                                </button>
+                              </div>
+                            </div>
+
+                            {oauth && oauth.status !== "completed" && (
+                              <div className="mt-2.5 space-y-2 rounded-xl border border-violet-500/25 bg-[#090e1a] p-3 text-[11.5px]">
+                                {oauth.authUrl ? (
+                                  <>
+                                    <p className="text-slate-300">{oauth.hint}</p>
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <a
+                                        href={oauth.authUrl}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                        className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-blue-600 to-indigo-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm hover:from-blue-500 hover:to-indigo-500"
+                                      >
+                                        Open {name} OAuth Login
+                                        <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                                      </a>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          void navigator.clipboard?.writeText(oauth.authUrl || "");
+                                          flash("Copied OAuth login URL");
+                                        }}
+                                        className="rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-[11px] font-medium text-slate-300 hover:bg-white/[0.08]"
+                                      >
+                                        Copy URL
+                                      </button>
+                                    </div>
+                                    {oauth.needsCode ? (
+                                      <form
+                                        onSubmit={async (e) => {
+                                          e.preventDefault();
+                                          const code = (oauthCodeInputs[name] || "").trim();
+                                          if (!code) return;
+                                          setOauthSubmitting(name);
+                                          try {
+                                            const res = await fetch(`/api/drivers/${name}/oauth/code`, {
+                                              method: "POST",
+                                              headers: { "content-type": "application/json" },
+                                              body: JSON.stringify({ code }),
+                                            });
+                                            const data = await res.json();
+                                            if (res.ok && data.session) {
+                                              setOauthSessions((prev) => ({ ...prev, [name]: data.session }));
+                                              setOauthCodeInputs((prev) => ({ ...prev, [name]: "" }));
+                                              flash(`Submitted ${name} OAuth code — completing renewal…`);
+                                            } else {
+                                              flash(data.error || "Failed to submit OAuth code");
+                                            }
+                                          } finally {
+                                            setOauthSubmitting(null);
+                                          }
+                                        }}
+                                        className="flex flex-col gap-2 pt-1 sm:flex-row"
+                                      >
+                                        <input
+                                          type="text"
+                                          value={oauthCodeInputs[name] || ""}
+                                          onChange={(e) =>
+                                            setOauthCodeInputs((prev) => ({ ...prev, [name]: e.target.value }))
+                                          }
+                                          placeholder="Paste OAuth code from Claude here…"
+                                          className="control-input min-h-8 flex-1 rounded-lg px-2.5 py-1 font-mono text-xs placeholder:text-slate-500"
+                                        />
+                                        <button
+                                          type="submit"
+                                          disabled={oauthSubmitting === name || !(oauthCodeInputs[name] || "").trim()}
+                                          className="rounded-lg bg-emerald-600 px-3 py-1 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-45"
+                                        >
+                                          {oauthSubmitting === name ? "Saving…" : "Submit Code"}
+                                        </button>
+                                      </form>
+                                    ) : (
+                                      <div className="flex items-center gap-2 text-[11px] text-emerald-300/90">
+                                        <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-400" aria-hidden="true" />
+                                        Waiting for browser approval — token auto-saves as soon as you approve.
+                                      </div>
+                                    )}
+                                  </>
+                                ) : oauth.status === "failed" ? (
+                                  <div className="text-rose-300">{oauth.error || "OAuth login failed."}</div>
+                                ) : (
+                                  <div className="text-slate-400">Starting OAuth container and generating login link…</div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </li>
                   );
                 })}

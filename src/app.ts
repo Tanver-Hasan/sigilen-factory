@@ -9,6 +9,12 @@ import { FactoryDirector } from "./agents/factory-director.ts";
 import { FACTORY_ROOT, getRepoConfig, loadConfig } from "./config.mjs";
 import { validateDeployedService } from "./deploy-check.mjs";
 import { invokeAgent, probeDrivers, selectDistributedDrivers } from "./drivers/index.mjs";
+import {
+  cancelDriverOAuthLogin,
+  getAllDriverOAuthStatuses,
+  startDriverOAuthLogin,
+  submitDriverOAuthCode,
+} from "./drivers/oauth-login.mjs";
 import { getLiveAgentsSnapshot } from "./drivers/stream-tracker.mjs";
 import { closeIssue, commentOnIssue, editIssueLabels, fetchOpenEpics } from "./github.mjs";
 import { LessonsAndEvalsStore } from "./lessons.mjs";
@@ -739,13 +745,21 @@ app.post("/api/agent/chat", async (c) => {
     message?: string;
     repo?: string;
     driver?: string;
+    targetIssue?: number | null;
   };
   const message = String(body.message || "").trim();
   if (!message) return c.json({ error: "Message is required" }, 400);
 
   const repoKey = body.repo || process.env.FACTORY_REPO || "VerifyX";
   const selectedDriver = String(body.driver || "auto").trim().toLowerCase();
-  pushShellMessage({ ts: new Date().toISOString(), role: "user", text: message });
+  const explicitTargetIssue = Number.isInteger(Number(body.targetIssue)) && Number(body.targetIssue) > 0
+    ? Number(body.targetIssue)
+    : null;
+  pushShellMessage({
+    ts: new Date().toISOString(),
+    role: "user",
+    text: explicitTargetIssue ? `[→ #${explicitTargetIssue}] ${message}` : message,
+  });
 
   // Built-in slash / natural commands for setting Epic or Issue focus right in chat
   const focusEpicMatch = message.match(/^(?:\/focus\s+epic|focus\s+on\s+epic|work\s+on\s+epic)\s+#?(\d+)\b/i);
@@ -811,27 +825,42 @@ app.post("/api/agent/chat", async (c) => {
     const state = new StateStore(config.runtime.stateFile);
 
     const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+    const liveSnap = getLiveAgentsSnapshot();
     const issueMention = message.match(/#(\d+)/);
-    const mentionedItem = issueMention
-      ? state.getItem(repoFull, Number.parseInt(issueMention[1], 10))
+    const resolvedTargetNum = explicitTargetIssue ?? (issueMention ? Number.parseInt(issueMention[1], 10) : null);
+    const activePipeline = resolvedTargetNum
+      ? liveSnap.pipelines.find((p) => p.issueNumber === resolvedTargetNum) || null
       : null;
+    const activeWorker = resolvedTargetNum
+      ? liveSnap.workers.find((w) => w.issueNumber === resolvedTargetNum) || null
+      : null;
+    const mentionedItem = resolvedTargetNum ? state.getItem(repoFull, resolvedTargetNum) : null;
     const latestRepoItem = state
       .listItems()
       .filter((it) => it.repo === repoFull && it.lastDriver)
       .sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")))[0];
-    const targetItem = mentionedItem?.lastDriver ? mentionedItem : latestRepoItem;
+    const targetItem = mentionedItem || latestRepoItem;
 
-    const codingPrimary = targetItem?.lastDriver || config.runtime.implementerDriver;
+    const codingPrimary =
+      activeWorker?.driver ||
+      activePipeline?.activeDriver ||
+      targetItem?.lastDriver ||
+      config.runtime.implementerDriver;
+    const codingModel =
+      activeWorker?.model ||
+      activePipeline?.activeModel ||
+      targetItem?.lastModel ||
+      null;
     const codingFailover = [config.runtime.implementerDriver, config.runtime.implementerFailover]
       .filter(Boolean)
       .join(",");
     const targetTier = targetItem ? selectModelTier(targetItem.labels || []) : "standard";
 
     const modelsOverride = { ...config.runtime.models };
-    if (selectedDriver === "auto" && targetItem?.lastDriver && targetItem?.lastModel) {
-      modelsOverride[targetItem.lastDriver] = {
-        ...(modelsOverride[targetItem.lastDriver] || {}),
-        [targetTier]: targetItem.lastModel,
+    if (selectedDriver === "auto" && codingPrimary && codingModel && codingModel !== "default") {
+      modelsOverride[codingPrimary] = {
+        ...(modelsOverride[codingPrimary] || {}),
+        [targetTier]: codingModel,
       };
     }
 
@@ -850,6 +879,10 @@ app.post("/api/agent/chat", async (c) => {
     };
 
     const basePath = await ensureBaseRepo(config.runtime.reposDir, repoConfig);
+    const targetWorktreePath =
+      mentionedItem?.worktreePath && fs.existsSync(mentionedItem.worktreePath)
+        ? mentionedItem.worktreePath
+        : basePath;
     const trackedSummary = state
       .listItems()
       .slice(-8)
@@ -859,10 +892,30 @@ app.post("/api/agent/chat", async (c) => {
       )
       .join("\n");
 
+    const activeTargetContext = activePipeline || activeWorker
+      ? [
+          "",
+          `## Targeted Active Agent (Issue #${resolvedTargetNum})`,
+          `- **Phase:** ${activePipeline?.phase || activeWorker?.role || "running"}`,
+          `- **Current Step:** ${activePipeline?.currentStep || activeWorker?.currentAction || "working"}`,
+          `- **Driver / Model:** ${codingPrimary}/${codingModel || "default"}`,
+          `- **Workspace Mounted:** ${targetWorktreePath === basePath ? "base repo (read-only)" : `live issue worktree ${targetWorktreePath} (read-only)`}`,
+          ...(activeWorker?.activity?.length
+            ? [
+                "- **Recent Activity:**",
+                ...activeWorker.activity
+                  .slice(-6)
+                  .map((a) => `  - [${a.kind}] ${a.text}${a.detail ? ` (${a.detail})` : ""}`),
+              ]
+            : []),
+        ].join("\n")
+      : "";
+
     const prompt = [
       `You are the VerifyX Factory Agent Shell assistant for repository ${repoFull} (codebase is read-only; GitHub CLI \`gh\` is authenticated for reading, creating, updating, closing, and deleting issues/labels/sub-issues when requested by the owner).`,
       "Answer the owner's question concisely and accurately using the repository, `gh` CLI, and factory state below.",
       "Do not attempt to edit repository files; if the owner wants to approve an issue, remind them they can run `/approve <issue#> <decision>`.",
+      activeTargetContext,
       "",
       "Tracked factory items:",
       trackedSummary || "(none yet)",
@@ -872,6 +925,7 @@ app.post("/api/agent/chat", async (c) => {
 
     logger.info("agent_shell_prompt", {
       repo: repoKey,
+      targetIssue: resolvedTargetNum,
       driver: selectedDriver === "auto" ? codingPrimary : selectedDriver,
       tier: targetTier,
     });
@@ -882,7 +936,7 @@ app.post("/api/agent/chat", async (c) => {
       role: "verifier",
       tier: targetTier,
       prompt,
-      worktreePath: basePath,
+      worktreePath: targetWorktreePath,
       baseRepoPath: basePath,
       readOnly: true,
       allowGithubCli: true,
@@ -997,6 +1051,48 @@ app.post("/api/security/review", async (c) => {
     logger.error("manual_security_review_failed", { error: msg });
     return c.json({ error: msg }, 500);
   }
+});
+
+app.get("/api/drivers/oauth", (c) => {
+  return c.json({ ok: true, sessions: getAllDriverOAuthStatuses() });
+});
+
+app.post("/api/drivers/:driver/oauth/start", async (c) => {
+  const driver = String(c.req.param("driver") || "").trim().toLowerCase();
+  try {
+    const config = loadConfig();
+    const session = await startDriverOAuthLogin({
+      config,
+      driver,
+      state: getSharedStateStore(),
+      logger,
+    });
+    return c.json({ ok: true, session });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return c.json({ error: msg }, 400);
+  }
+});
+
+app.post("/api/drivers/:driver/oauth/code", async (c) => {
+  const driver = String(c.req.param("driver") || "").trim().toLowerCase();
+  const body = (await c.req.json().catch(() => ({}))) as { code?: string };
+  try {
+    const session = submitDriverOAuthCode({
+      driver,
+      code: body.code || "",
+      logger,
+    });
+    return c.json({ ok: true, session });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return c.json({ error: msg }, 400);
+  }
+});
+
+app.post("/api/drivers/:driver/oauth/cancel", (c) => {
+  const driver = String(c.req.param("driver") || "").trim().toLowerCase();
+  return c.json(cancelDriverOAuthLogin(driver));
 });
 
 app.get("/api/evals", (c) => {
