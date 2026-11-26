@@ -12,6 +12,7 @@ import { createDoomLoopDetector } from "../src/drivers/stream-tracker.mjs";
 import { LessonsAndEvalsStore } from "../src/lessons.mjs";
 import { deployFreesCapacity, findInterruptedResumableIssues, runRollingWorkerPool, selectBootResumeItems } from "../src/orchestrator.mjs";
 import { formatGithubSnapshotForPlanner } from "../src/planner.mjs";
+import { combineSecurityVerdicts } from "../src/security-gate.mjs";
 
 test("createDoomLoopDetector trips after threshold identical non-read calls and resets on change", () => {
   const det = createDoomLoopDetector({ threshold: 3 });
@@ -248,6 +249,26 @@ test("runRollingWorkerPool defers needs_owner_approval and immediately starts a 
   assert.equal(results.length, 2);
   assert.equal(results[0].status, "needs_owner_approval");
   assert.equal(results[1].status, "pr_open");
+});
+
+test("combineSecurityVerdicts preserves reviewer summary and synthesizes defect on FAIL with 0 defects", () => {
+  const combined = combineSecurityVerdicts([
+    {
+      driver: "antigravity",
+      model: "gemini-4-neon-high",
+      verdict: {
+        verdict: "FAIL",
+        summary: "Missing tenant isolation assertion in dead-letter handler",
+        criteria: [{ criterion: "Tests pass", status: "PASS", evidence: "ok" }],
+        defects: [],
+      },
+    },
+  ]);
+
+  assert.equal(combined.verdict, "FAIL");
+  assert.match(combined.summary, /Missing tenant isolation assertion/);
+  assert.equal(combined.defects.length, 1);
+  assert.match(combined.defects[0].issue, /Missing tenant isolation assertion/);
 });
 
 test("deferred items stay out of the interrupted queue until an engineer returns them", () => {

@@ -321,12 +321,27 @@ export function combineSecurityVerdicts(reviews = []) {
     }
 
     const rPassed = String(v.verdict || "").toUpperCase() === "PASS";
+    const rSummary = typeof v.summary === "string" ? v.summary.trim() : "";
+    if (!rPassed && defects.length === 0 && rSummary) {
+      const synthKey = `major||0|${rSummary.toLowerCase().slice(0, 120)}`;
+      if (!defectSeen.has(synthKey)) {
+        defectSeen.add(synthKey);
+        mergedDefects.push({
+          severity: "major",
+          file: "",
+          line: 0,
+          issue: `[${tag}] ${rSummary.slice(0, 400)}`,
+          required_fix: "Address the reviewer finding above so verification passes.",
+        });
+      }
+    }
     reviewerSummaries.push({
       driver: r.driver || "verifier",
       model: r.model || "default",
       verdict: rPassed ? "PASS" : "FAIL",
       passed: rPassed,
       defectCount: defects.length,
+      summary: rSummary,
     });
   }
 
@@ -336,9 +351,15 @@ export function combineSecurityVerdicts(reviews = []) {
     !mergedDefects.some((d) => ["blocker", "major"].includes(String(d?.severity || "").toLowerCase()));
 
   const breakdown = reviewerSummaries.map((r) => `${r.driver}/${r.model}: ${r.verdict}`).join(", ");
+  const failNotes = reviewerSummaries
+    .filter((r) => !r.passed && r.summary)
+    .map((r) => `[${r.driver}/${r.model}] ${r.summary}`)
+    .join(" | ");
   return {
     verdict: allPassed ? "PASS" : "FAIL",
-    summary: `Combined ${reviewerSummaries.length}-LLM Security Verdict (${breakdown}).`,
+    summary: failNotes
+      ? `Combined ${reviewerSummaries.length}-LLM Security Verdict (${breakdown}). ${failNotes}`
+      : `Combined ${reviewerSummaries.length}-LLM Security Verdict (${breakdown}).`,
     criteria: [...criteriaMap.values()],
     defects: mergedDefects,
     reviewers: reviewerSummaries,

@@ -76,14 +76,33 @@ export function validateVerifierVerdict(parsed) {
   const hasSeriousDefect = defects.some((d) =>
     ["blocker", "major"].includes(String(d?.severity).toLowerCase())
   );
-  const rawPass = String(parsed.verdict).toUpperCase() === "PASS";
+  const rawVerdict = String(parsed.verdict || "").trim().toUpperCase();
+  const rawPass = ["PASS", "PASSED", "APPROVED", "CONDITIONAL_PASS", "PASS_WITH_MINOR"].includes(
+    rawVerdict
+  );
   const passed = rawPass && !hasFailedCriterion && !hasSeriousDefect;
+  const summaryText = typeof parsed.summary === "string" ? parsed.summary.trim() : "";
+
+  // If the reviewer returned FAIL with 0 defects and all criteria PASS, synthesize a defect
+  // from its summary so the Fixer agent knows exactly what to address instead of stalling blindly.
+  const normalizedDefects =
+    !passed && defects.length === 0 && !hasFailedCriterion && summaryText
+      ? [
+          {
+            severity: "major",
+            file: "",
+            line: 0,
+            issue: summaryText.slice(0, 400),
+            required_fix: "Address the reviewer concern described above and re-verify.",
+          },
+        ]
+      : defects;
 
   return {
     verdict: passed ? "PASS" : "FAIL",
-    summary: typeof parsed.summary === "string" ? parsed.summary : "",
+    summary: summaryText,
     criteria,
-    defects,
+    defects: normalizedDefects,
   };
 }
 
@@ -126,78 +145,145 @@ export async function runGateA({
 
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const gateAPrefix = cycle > 1 ? "Re-verify Gate A (after Gate B fix)" : "Gate A";
+  const checks = repoConfig.gateACommands ?? [];
+  const manifestChanged = (changedFiles ?? []).some((f) =>
+    /(?:^|\/)(?:package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|go\.mod|go\.sum)$/.test(f)
+  );
   updateIssuePipeline(repoFull, issue.number, {
     phase: "gate_a",
-    currentStep: `${gateAPrefix}: installing dependencies`,
-    checks: (repoConfig.gateACommands ?? []).map((c) => ({ name: c.name, status: "pending", durationMs: null })),
+    currentStep: `${gateAPrefix}: running ${checks.length} checks in single container`,
+    checks: checks.map((c) => ({ name: c.name, status: "pending", durationMs: null })),
   });
 
-  // 1. Ensure dependencies are installed inside the worktree (fast with warm pnpm volume)
+  // Batch install (skipped when node_modules already exists and no manifest changed) + all Gate A checks
+  // into a SINGLE Docker container invocation to eliminate 7x cold container startup overhead.
+  const b64 = (s) => Buffer.from(String(s || ""), "utf8").toString("base64");
+  const scriptLines = ["set -uo pipefail"];
+
   if (repoConfig.installCmd) {
-    logger?.info("gate_a_install_start", { repo: repoConfig.name, issue: issue.number });
-    const installRes = await sandboxRunner({
-      runtime: config.runtime,
-      worktreePath,
-      baseRepoPath,
-      shellCmd: repoConfig.installCmd,
-      readOnly: false,
-      timeoutMs: 10 * 60 * 1000,
-    });
-    if (installRes.code !== 0) {
-      return {
-        passed: false,
-        results: [
-          {
-            name: "install",
-            passed: false,
-            durationMs: installRes.durationMs,
-            output: `${installRes.stdout}\n${installRes.stderr}`.trim().slice(-4000),
-          },
-        ],
-      };
-    }
+    const isGoInstall = /\bgo\s+mod\b/.test(repoConfig.installCmd);
+    const installCheck = isGoInstall || manifestChanged
+      ? "true"
+      : "[ ! -d node_modules ]";
+    scriptLines.push(
+      `if ${installCheck}; then`,
+      `  echo "@@GATE_START:install@@"`,
+      `  _t0=$(date +%s%3N 2>/dev/null || echo 0)`,
+      `  bash -euo pipefail -c "$(printf '%s' '${b64(repoConfig.installCmd)}' | base64 -d)"`,
+      `  _rc=$?`,
+      `  _t1=$(date +%s%3N 2>/dev/null || echo 0)`,
+      `  echo "@@GATE_DONE:install:$_rc:$((_t1-_t0))@@"`,
+      `  if [ "$_rc" -ne 0 ]; then exit "$_rc"; fi`,
+      `fi`
+    );
   }
 
-  // 2. Run every configured deterministic check in order, failing fast on error
-  for (const check of repoConfig.gateACommands ?? []) {
-    logger?.info("gate_a_check_start", { check: check.name, issue: issue.number });
-    updateIssuePipeline(repoFull, issue.number, {
-      phase: "gate_a",
-      currentStep: `${gateAPrefix}: ${check.name}`,
-    });
-    upsertPipelineCheck(repoFull, issue.number, { name: check.name, status: "running", durationMs: null });
-    const res = await sandboxRunner({
-      runtime: config.runtime,
-      worktreePath,
-      baseRepoPath,
-      shellCmd: check.cmd,
-      readOnly: false,
-      timeoutMs: 15 * 60 * 1000,
-    });
+  for (const check of checks) {
+    scriptLines.push(
+      `echo "@@GATE_START:${check.name}@@"`,
+      `_t0=$(date +%s%3N 2>/dev/null || echo 0)`,
+      `bash -euo pipefail -c "$(printf '%s' '${b64(check.cmd)}' | base64 -d)"`,
+      `_rc=$?`,
+      `_t1=$(date +%s%3N 2>/dev/null || echo 0)`,
+      `echo "@@GATE_DONE:${check.name}:$_rc:$((_t1-_t0))@@"`,
+      `if [ "$_rc" -ne 0 ]; then exit "$_rc"; fi`
+    );
+  }
 
-    const passed = res.code === 0;
-    upsertPipelineCheck(repoFull, issue.number, {
-      name: check.name,
-      status: passed ? "passed" : "failed",
-      durationMs: res.durationMs,
-    });
-    const combined = `${res.stdout}\n${res.stderr}`.trim();
-    results.push({
-      name: check.name,
-      passed,
-      durationMs: res.durationMs,
-      output: passed ? combined.slice(-600) : combined.slice(-5000),
-    });
+  const checkBuffers = new Map();
+  let activeCheckName = null;
 
-    logger?.info("gate_a_check_done", {
-      check: check.name,
-      passed,
-      durationMs: res.durationMs,
-    });
-
-    if (!passed) {
-      return { passed: false, results };
+  const handleBatchLine = (line) => {
+    const startMatch = line.match(/^@@GATE_START:([^@]+)@@$/);
+    if (startMatch) {
+      activeCheckName = startMatch[1];
+      checkBuffers.set(activeCheckName, []);
+      if (activeCheckName === "install") {
+        logger?.info("gate_a_install_start", { repo: repoConfig.name, issue: issue.number });
+        updateIssuePipeline(repoFull, issue.number, {
+          phase: "gate_a",
+          currentStep: `${gateAPrefix}: installing dependencies`,
+        });
+      } else {
+        logger?.info("gate_a_check_start", { check: activeCheckName, issue: issue.number });
+        updateIssuePipeline(repoFull, issue.number, {
+          phase: "gate_a",
+          currentStep: `${gateAPrefix}: ${activeCheckName}`,
+        });
+        upsertPipelineCheck(repoFull, issue.number, {
+          name: activeCheckName,
+          status: "running",
+          durationMs: null,
+        });
+      }
+      return;
     }
+
+    const doneMatch = line.match(/^@@GATE_DONE:([^:]+):(-?\d+):(-?\d+)@@$/);
+    if (doneMatch) {
+      const name = doneMatch[1];
+      const rc = Number.parseInt(doneMatch[2], 10);
+      const dur = Math.max(0, Number.parseInt(doneMatch[3], 10) || 0);
+      const passed = rc === 0;
+      const out = (checkBuffers.get(name) || []).join("\n").trim();
+      if (name !== "install") {
+        upsertPipelineCheck(repoFull, issue.number, {
+          name,
+          status: passed ? "passed" : "failed",
+          durationMs: dur,
+        });
+        logger?.info("gate_a_check_done", { check: name, passed, durationMs: dur });
+      }
+      if (name !== "install" || !passed) {
+        results.push({
+          name,
+          passed,
+          durationMs: dur,
+          output: passed ? out.slice(-600) : out.slice(-5000),
+        });
+      }
+      activeCheckName = null;
+      return;
+    }
+
+    if (activeCheckName) {
+      const buf = checkBuffers.get(activeCheckName);
+      if (buf) {
+        buf.push(line);
+        if (buf.length > 400) buf.splice(0, buf.length - 400);
+      }
+    }
+  };
+
+  const batchRes = await sandboxRunner({
+    runtime: config.runtime,
+    worktreePath,
+    baseRepoPath,
+    shellCmd: scriptLines.join("\n"),
+    readOnly: false,
+    timeoutMs: 25 * 60 * 1000,
+    onStdoutLine: handleBatchLine,
+  });
+
+  if (batchRes.code !== 0) {
+    // If the container failed before emitting a GATE_DONE marker (e.g. stderr-only failure or timeout),
+    // attach combined stdout+stderr to the active check so the fixer gets full error context.
+    const alreadyHasFailure = results.some((r) => !r.passed);
+    if (!alreadyHasFailure) {
+      const combined = `${batchRes.stdout || ""}\n${batchRes.stderr || ""}`.trim();
+      results.push({
+        name: activeCheckName || "gate-a-batch",
+        passed: false,
+        durationMs: batchRes.durationMs || 0,
+        output: combined.slice(-5000),
+      });
+    } else if (batchRes.stderr?.trim()) {
+      const failed = results.find((r) => !r.passed);
+      if (failed) {
+        failed.output = `${failed.output}\n${batchRes.stderr.trim()}`.trim().slice(-5000);
+      }
+    }
+    return { passed: false, results };
   }
 
   return { passed: true, results };
