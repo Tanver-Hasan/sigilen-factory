@@ -494,6 +494,7 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
         diffSummary,
         worktreePath: wt.worktreePath,
         baseRepoPath: wt.basePath,
+        implementerDriver: state.getItem(repoFull, issue.number)?.lastDriver || config.runtime.implementerDriver,
       });
 
       if (gateB.rateLimited) {

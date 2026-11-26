@@ -222,6 +222,7 @@ export async function runGateB({
   diffSummary,
   worktreePath,
   baseRepoPath,
+  implementerDriver = null,
   sandboxRunner = runInSandbox,
 }) {
   const secReview = buildSecurityReviewInstructions({
@@ -393,7 +394,37 @@ export async function runGateB({
     };
   }
 
-  let agentRes = await invokeVerifier(config);
+  // Enforce cross-model independence: if the primary verifier matches the implementer
+  // (e.g. both antigravity/gemini), rotate another healthy provider (claude, cursor, devin)
+  // to the front and keep the implementer driver only as last-resort fallback.
+  const normImpl = String(implementerDriver || "").trim().toLowerCase();
+  const rawVerifierChain = [
+    ...String(config.runtime.verifierDriver || "").split(","),
+    ...String(config.runtime.verifierFailover || "").split(","),
+  ]
+    .map((s) => s.trim().toLowerCase())
+    .filter((d, idx, arr) => Boolean(d) && arr.indexOf(d) === idx);
+
+  let effectiveVerifierConfig = config;
+  if (normImpl && rawVerifierChain[0] === normImpl && rawVerifierChain.length > 1) {
+    const others = rawVerifierChain.filter((d) => d !== normImpl);
+    const rotated = [...others, normImpl];
+    effectiveVerifierConfig = {
+      ...config,
+      runtime: {
+        ...config.runtime,
+        verifierDriver: rotated[0],
+        verifierFailover: rotated.slice(1).join(","),
+      },
+    };
+    logger?.info("gate_b_cross_model_rotated", {
+      issue: issue.number,
+      implementerDriver: normImpl,
+      verifierChain: rotated,
+    });
+  }
+
+  let agentRes = await invokeVerifier(effectiveVerifierConfig);
   if (agentRes.rateLimited) {
     return { rateLimited: true, passed: false, verdict: null };
   }
