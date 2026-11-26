@@ -33,8 +33,9 @@ function renderInline(text: string): React.ReactNode[] {
   });
 }
 
-function renderStatusCell(cell: string): React.ReactNode {
-  const upper = cell.trim().toUpperCase();
+function renderEvidenceOrCell(cell: string): React.ReactNode {
+  const trimmed = cell.trim();
+  const upper = trimmed.toUpperCase();
   if (upper === "PASS") {
     return (
       <span className="inline-block rounded-full border border-emerald-500/40 bg-emerald-500/20 px-2 py-0.5 font-mono text-[10px] font-bold text-emerald-300">
@@ -56,7 +57,46 @@ function renderStatusCell(cell: string): React.ReactNode {
       </span>
     );
   }
-  return renderInline(cell.trim());
+
+  // Strip optional leading reviewer tag `[driver/model]` and render as a compact badge
+  const tagMatch = trimmed.match(/^\[([a-z0-9_-]+\/[^\]]+)\]\s*([\s\S]*)$/i);
+  const reviewerTag = tagMatch ? tagMatch[1] : null;
+  const body = tagMatch ? tagMatch[2].trim() : trimmed;
+
+  // Format comma-separated file:line references as tidy monospace chips
+  const parts = body.split(/,\s+(?=(?:packages|apps|scripts|architecture|src|test)\/)/);
+  if (parts.length >= 2) {
+    return (
+      <div className="space-y-1.5">
+        {reviewerTag && (
+          <span className="inline-block rounded bg-blue-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-blue-300">
+            {reviewerTag}
+          </span>
+        )}
+        <div className="flex flex-wrap gap-1">
+          {parts.map((p, idx) => (
+            <code
+              key={idx}
+              className="rounded bg-black/35 px-1.5 py-0.5 font-mono text-[10px] text-slate-200"
+            >
+              {p.trim()}
+            </code>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-1">
+      {reviewerTag && (
+        <span className="inline-block rounded bg-blue-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-blue-300">
+          {reviewerTag}
+        </span>
+      )}
+      <div className="leading-relaxed">{renderInline(body)}</div>
+    </div>
+  );
 }
 
 /**
@@ -133,7 +173,7 @@ export function ReadableDetails({ text }: { text: string }) {
                 <tr key={ri} className="align-top text-slate-200">
                   {headers.map((_, ci) => (
                     <td key={ci} className="px-2.5 py-2 break-words">
-                      {renderStatusCell(row[ci] ?? "")}
+                      {renderEvidenceOrCell(row[ci] ?? "")}
                     </td>
                   ))}
                 </tr>
@@ -187,3 +227,4 @@ export function ReadableDetails({ text }: { text: string }) {
 
   return <div className="space-y-2">{blocks}</div>;
 }
+
