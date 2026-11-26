@@ -1,28 +1,30 @@
 ---
 name: cloudflare-security-review
-description: Security review checklist for Cloudflare Workers, Durable Objects, D1/KV bindings, and VerifyX OAuth/OIDC/Agent boundaries. Automatically attached to Gate B when reviewing security-sensitive PRs.
+description: 6-phase Cloudflare security-audit-skill (https://github.com/cloudflare/security-audit-skill) tailored for Cloudflare Workers, Durable Objects, D1/KV bindings, and VerifyX OAuth/OIDC/Agent boundaries. Enforces Hunter != Independent Verifier falsification to eliminate false positives.
 ---
 
-# Cloudflare & VerifyX Security Review Skill (Gate B-Sec)
+# Cloudflare Security Audit Skill (6-Phase Hunter → Independent Verifier)
 
-When reviewing code changes that touch Workers, auth, tenant boundaries, bindings, or migrations, verify every applicable item below and **fail closed** on any violation:
+Derived from [cloudflare/security-audit-skill](https://github.com/cloudflare/security-audit-skill). Follow all 6 phases strictly in **read-only** mode so false positives are falsified before reporting:
 
-1. **Tenant & Binding Isolation (Cloudflare Workers / D1 / KV / DO)**
-   - Every D1 query, KV key, R2 object key, and Durable Object ID MUST be scoped to the verified `tenant_id` / host — never trust a client-supplied tenant ID without checking token/session binding.
-   - Never share mutable module-level state across requests in a Worker isolate.
-   - Verify `wrangler.toml` / `wrangler.jsonc` does not expose internal bindings, secrets, or overly broad routes.
+## Phase 1 — Reconnaissance & Coverage Ledger
+- Map target architecture, trust boundaries, entry points (HTTP routes, Workers, Durable Objects, Queues, Cron, MCP/A2A), and sensitive stores (D1, KV, R2, Vault/Signer).
+- Build an explicit coverage ledger of every security-critical unit in scope.
 
-2. **Secret & Credential Hygiene**
-   - Zero hardcoded tokens, API keys, signing secrets, or PII in code, error messages, or `console.log` / structured logs.
-   - Use constant-time comparison (`crypto.subtle.timingSafeEqual`) for HMACs, API keys, and webhook signatures.
-   - Never pass user-controlled URLs to `fetch()` without strict host/scheme allowlisting and SSRF protection (block loopback, link-local `169.254.169.254`, private CIDRs).
+## Phase 2 — Coverage-Led Vulnerability Hunting
+Systematically audit every ledger unit across Cloudflare & VerifyX attack classes:
+1. **Tenant & Binding Isolation (Workers / D1 / KV / DO):** Every query/key/DO ID MUST be scoped to verified `tenant_id`/host; zero shared mutable module-level state across requests in an isolate; no exposed internal bindings/routes in `wrangler.toml`.
+2. **OAuth 2.0 / OIDC / Cross-Boundary Agent Auth:** Fail closed on `aud`, `iss`, `exp`, `scope`, and delegation (`act`/OBO); enforce strict separation between human admin callers and delegated agent callers.
+3. **Secret Hygiene & SSRF / Egress:** Zero hardcoded secrets or PII in logs/errors; constant-time comparisons (`timingSafeEqual`); strict URL allowlisting blocking loopback, link-local (`169.254.169.254`), and private CIDRs.
+4. **LLM & Prompt Injection Surfaces:** Untrusted external inputs must never alter privileged tool permissions or bypass approval gates.
+5. **Supply Chain & Repo Integrity (VoidZero / pnpm 12):** Reject unauthorized edits to `pnpm-workspace.yaml`, `.npmrc`, `.mcp.json`, or `preinstall`/`postinstall` scripts.
 
-3. **OAuth 2.0 / OIDC / Cross-Boundary Agent Auth**
-   - Fail closed on missing/invalid scopes, audience (`aud`), issuer (`iss`), expiration (`exp`), or delegation claims (`act` / OBO).
-   - Distinguish human admin callers vs. delegated agent callers explicitly — never let an agent bypass human approval gates or inadvertently inherit/fail human-only AAL checks.
-   - Ensure audit events and signed decision receipts attribute the exact acting `client_id` and `actor`.
+## Phase 3 — Independent Candidate Validation (Falsification)
+- **Golden Rule:** The agent that discovers a candidate vulnerability MUST NOT be the final validator.
+- An independent verifier attempts to **disprove/falsify** every candidate by checking actual call paths, guards, middleware, and tests.
 
-4. **Supply Chain & Repo Integrity (VoidZero / pnpm 12)**
-   - Reject unapproved weakening of `pnpm-workspace.yaml` (`allowBuilds`, `minimumReleaseAgeExclude`, `overrides`), `.npmrc`, or CI security gates.
-   - Reject new `preinstall`/`postinstall` lifecycle scripts or untrusted external binary downloads.
-
+## Phase 4–6 — Structured Target-Neutral Report
+Classify every finding into exactly one bucket:
+- **`CONFIRMED`** — Verified exploitable or policy-violating with exact `file:line`, attack path, impact, and concrete fix.
+- **`NEEDS_VALIDATION`** — Plausible risk that requires runtime/config verification outside static source.
+- **`REJECTED`** — Disproved by independent falsification (state the exact guard/line that mitigates it).

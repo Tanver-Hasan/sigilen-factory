@@ -232,26 +232,32 @@ const VALID_SECURITY_DRIVERS = ["claude", "antigravity", "cursor", "devin"];
  * Defaults to a 2-LLM ensemble (e.g. antigravity + claude) so Cloudflare & VerifyX
  * security reviews combine multiple model families fail-closed.
  */
-export function resolveSecurityReviewDrivers(config, requestedDrivers = null) {
+export function resolveSecurityReviewDrivers(config, requestedDrivers = null, state = null) {
+  const filterHealthy = (list) => {
+    if (!state?.isDriverCoolingDown) return list;
+    const healthy = list.filter((d) => !state.isDriverCoolingDown(d));
+    return healthy.length > 0 ? healthy : list;
+  };
+
   if (Array.isArray(requestedDrivers) && requestedDrivers.length > 0) {
     const cleaned = requestedDrivers
       .map((d) => String(d || "").trim().toLowerCase())
       .filter((d, idx, arr) => VALID_SECURITY_DRIVERS.includes(d) && arr.indexOf(d) === idx);
-    if (cleaned.length > 0) return cleaned;
+    if (cleaned.length > 0) return filterHealthy(cleaned);
   }
 
   const envList = String(process.env.FACTORY_SECURITY_DRIVERS || "")
     .split(",")
     .map((s) => s.trim().toLowerCase())
     .filter((d, idx, arr) => VALID_SECURITY_DRIVERS.includes(d) && arr.indexOf(d) === idx);
-  if (envList.length > 0) return envList;
+  if (envList.length > 0) return filterHealthy(envList);
 
-  const ordered = [
+  const ordered = filterHealthy([
     ...String(config?.runtime?.verifierDriver || "antigravity").split(","),
     ...String(config?.runtime?.verifierFailover || "claude,cursor,devin").split(","),
   ]
     .map((s) => s.trim().toLowerCase())
-    .filter((d, idx, arr) => VALID_SECURITY_DRIVERS.includes(d) && arr.indexOf(d) === idx);
+    .filter((d, idx, arr) => VALID_SECURITY_DRIVERS.includes(d) && arr.indexOf(d) === idx));
 
   const multiEnabled = process.env.FACTORY_SECURITY_MULTI_LLM !== "false";
   const count = multiEnabled ? Math.min(2, ordered.length) : 1;
@@ -376,14 +382,18 @@ export async function runManualSecurityReview({
   repoConfig,
   prNumber = null,
   scope = "",
+  customInstructions = "",
+  methodology = "cloudflare-6-phase",
   driver = "auto",
   drivers = null,
+  onProgress = null,
   state,
   logger,
   sandboxRunner,
   agentInvoker = invokeAgent,
 }) {
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+  onProgress?.({ phase: "recon", step: "Syncing read-only repo checkout & running 0-token diff scan" });
   const basePath = await ensureBaseRepo(config.runtime.reposDir, repoConfig);
   const auditLog = new SecurityAuditLog(config.runtime?.stateFile);
 
@@ -424,34 +434,44 @@ export async function runManualSecurityReview({
     ? `Pull Request #${prNumber} (${changedFiles.length} changed files)`
     : `Repository scope: ${scope || "packages/server, packages/management, packages/agent-gateway"}`;
 
+  const customBlock = String(customInstructions || "").trim()
+    ? `\n## Custom Owner Focus\n${String(customInstructions).trim()}\n`
+    : "";
+
   const prompt = [
-    `# Role: Manual Security Audit Agent (Read-Only) — ${repoFull}`,
+    `# Role: Cloudflare Security Audit Agent (Read-Only, 6-Phase Methodology) — ${repoFull}`,
     `Target: **${targetDesc}**`,
     "",
-    "Apply all attached security skills strictly in read-only mode:",
-    "- `cloudflare-security-review` (Workers/D1/KV/DO tenant isolation, SSRF, binding/secret hygiene)",
+    "Follow the **Cloudflare `security-audit-skill` 6-phase workflow** (`https://github.com/cloudflare/security-audit-skill`) plus VerifyX security skills strictly in read-only mode:",
+    "- `cloudflare-security-review` (Workers/D1/KV/DO tenant isolation, SSRF/egress, binding/secret hygiene, isolate mutable state)",
     "- `VerifyX/.agents/skills/security-audit`",
     "- `VerifyX/.agents/skills/threat-model-review`",
-    "",
-    "Check for: tenant isolation bypasses, OAuth/OIDC/agent-boundary (`act`/OBO) flaws, secret/token leakage, timing attacks, injection/SSRF, and supply-chain risks (`pnpm-workspace.yaml`, lifecycle scripts).",
+    customBlock,
+    "Execute these phases:",
+    "1. **Reconnaissance & Coverage Ledger:** Map trust boundaries, entry points, and data stores in scope.",
+    "2. **Coverage-Led Hunting:** Check tenant isolation, OAuth/OIDC/agent delegation (`act`/OBO), secret hygiene, timing attacks, SSRF/injection, LLM prompt injection, and supply-chain integrity.",
+    "3. **Self-Falsification Check:** Verify every candidate against actual middleware/guards/tests to eliminate false positives.",
     prNumber
       ? `\n## Changed Files\n${changedFiles.map((f) => `- ${f}`).join("\n")}\n\n## PR Diff\n\`\`\`diff\n${diffText}\n\`\`\``
       : `\nInspect the files in \`${scope || "packages/server"}\` directly using read-only tools.`,
     "",
-    "Respond concisely in Markdown with:",
+    "Respond cleanly in Markdown with:",
     "1. **Verdict:** `PASS` or `FAIL`",
-    "2. **Executive Summary** (2-3 sentences)",
-    "3. **Findings** (severity `blocker`/`major`/`minor`, `file:line`, impact, and concrete fix)",
+    "2. **Coverage Ledger** (compact table of audited surfaces)",
+    "3. **Confirmed Findings** (severity `blocker`/`major`/`minor`, `file:line`, exploit path, concrete fix — or `None`)",
+    "4. **Needs Validation** (items requiring runtime/config verification — or `None`)",
   ].join("\n");
 
   logger?.info("manual_security_review_start", {
     repo: repoFull,
     pr: prNumber || null,
     scope: scope || null,
+    methodology,
     drivers: targetDrivers,
   });
 
-  const runSingleReviewer = async (drv) => {
+  const runSingleReviewer = async (drv, customPrompt = prompt, phaseLabel = "hunting") => {
+    onProgress?.({ phase: phaseLabel, step: `Running ${drv} (${phaseLabel})` });
     const reviewConfig = {
       ...config,
       runtime: {
@@ -466,7 +486,7 @@ export async function runManualSecurityReview({
       logger,
       role: "verifier",
       tier: "high",
-      prompt,
+      prompt: customPrompt,
       worktreePath: basePath,
       baseRepoPath: basePath,
       readOnly: true,
@@ -494,8 +514,39 @@ export async function runManualSecurityReview({
     };
   };
 
-  const reviewers = await Promise.all(targetDrivers.map((drv) => runSingleReviewer(drv)));
-  const passed = diffScan.passed && reviewers.length > 0 && reviewers.every((r) => r.passed);
+  let reviewers = [];
+  if (methodology === "hunter-verifier" && targetDrivers.length >= 2) {
+    // True cloudflare/security-audit-skill 2-stage pipeline: Hunter != Independent Falsifier
+    onProgress?.({ phase: "hunting", step: `Phase 1-2: ${targetDrivers[0]} mapping coverage ledger & hunting candidates` });
+    const hunter = await runSingleReviewer(targetDrivers[0], prompt, "hunting");
+    onProgress?.({ phase: "validating", step: `Phase 3-5: ${targetDrivers[1]} independently falsifying candidate findings` });
+    const falsifierPrompt = [
+      `# Role: Independent Security Falsifier / Verifier (Phase 3–5) — ${repoFull}`,
+      `Target: **${targetDesc}**`,
+      "",
+      `An independent Hunter agent (\`${hunter.driver}/${hunter.model}\`) produced the candidate security audit below.`,
+      "**Your job (Cloudflare `security-audit-skill` Phase 3):** Independently inspect the referenced `file:line` locations in this read-only repo and **attempt to disprove/falsify each candidate**.",
+      "- Classify every candidate as **`CONFIRMED`**, **`NEEDS_VALIDATION`**, or **`REJECTED`** (false positive, citing the exact guard/test that disproves it).",
+      "- End with **Verdict:** `PASS` if zero `CONFIRMED` blocker/major vulnerabilities remain, otherwise **Verdict:** `FAIL`.",
+      "",
+      "## Hunter Candidate Report",
+      hunter.report.slice(0, 24_000),
+    ].join("\n");
+    const verifier = await runSingleReviewer(targetDrivers[1], falsifierPrompt, "validating");
+    reviewers = [
+      { ...hunter, role: "hunter" },
+      { ...verifier, role: "falsifier" },
+    ];
+  } else {
+    onProgress?.({ phase: "hunting", step: `Running ${targetDrivers.join(" + ")} in parallel (6-phase Cloudflare skill)` });
+    reviewers = await Promise.all(targetDrivers.map((drv) => runSingleReviewer(drv, prompt, "hunting")));
+  }
+
+  onProgress?.({ phase: "reporting", step: "Compiling verified security report & audit log" });
+  const passed =
+    methodology === "hunter-verifier" && reviewers.length === 2
+      ? diffScan.passed && reviewers[1].passed
+      : diffScan.passed && reviewers.length > 0 && reviewers.every((r) => r.passed);
 
   const combinedReport =
     reviewers.length === 1

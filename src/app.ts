@@ -1387,13 +1387,38 @@ app.get("/api/security/audit", (c) => {
   return c.json(audit.getSummary(40));
 });
 
+type SecurityReviewRunRecord = {
+  id: string;
+  ts: string;
+  repo: string;
+  prNumber: number | null;
+  scope: string;
+  customInstructions: string;
+  methodology: string;
+  drivers: string[];
+  status: "running" | "completed" | "failed";
+  phase: "recon" | "hunting" | "validating" | "reporting" | "done" | "error";
+  step: string;
+  result: Record<string, unknown> | null;
+  error: string | null;
+};
+
+const securityReviewRuns: SecurityReviewRunRecord[] = [];
+
+app.get("/api/security/reviews", (c) => {
+  return c.json({ ok: true, runs: securityReviewRuns.slice(-20) });
+});
+
 app.post("/api/security/review", async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as {
     repo?: string;
     prNumber?: number | string | null;
     scope?: string;
+    customInstructions?: string;
+    methodology?: string;
     driver?: string;
     drivers?: string[];
+    async?: boolean;
   };
   try {
     const config = loadConfig();
@@ -1403,11 +1428,72 @@ app.post("/api/security/review", async (c) => {
       body.prNumber !== undefined && body.prNumber !== null && String(body.prNumber).trim() !== ""
         ? Number.parseInt(String(body.prNumber).replace(/^#/, ""), 10)
         : null;
+    const validPr = Number.isInteger(parsedPr) && parsedPr > 0 ? parsedPr : null;
+    const scope = String(body.scope || "").trim();
+    const customInstructions = String(body.customInstructions || "").trim();
+    const methodology = String(body.methodology || "hunter-verifier").trim();
+    const driversList = Array.isArray(body.drivers) && body.drivers.length > 0 ? body.drivers : ["antigravity", "cursor"];
+
+    if (body.async) {
+      const run: SecurityReviewRunRecord = {
+        id: `sec-${Date.now().toString(36)}`,
+        ts: new Date().toISOString(),
+        repo: `${repoConfig.owner}/${repoConfig.name}`,
+        prNumber: validPr,
+        scope,
+        customInstructions,
+        methodology,
+        drivers: driversList,
+        status: "running",
+        phase: "recon",
+        step: "Starting Cloudflare 6-phase security audit pipeline…",
+        result: null,
+        error: null,
+      };
+      securityReviewRuns.push(run);
+      if (securityReviewRuns.length > 25) securityReviewRuns.splice(0, securityReviewRuns.length - 25);
+
+      void (async () => {
+        try {
+          const result = await runManualSecurityReview({
+            config,
+            repoConfig,
+            prNumber: validPr,
+            scope,
+            customInstructions,
+            methodology,
+            driver: body.driver || "auto",
+            drivers: driversList,
+            onProgress: ({ phase, step }: { phase?: string; step?: string }) => {
+              if (phase) run.phase = phase as SecurityReviewRunRecord["phase"];
+              if (step) run.step = step;
+            },
+            state: getSharedStateStore(),
+            logger,
+          });
+          run.status = "completed";
+          run.phase = "done";
+          run.step = result.passed ? "Verified PASS" : "Findings detected (FAIL)";
+          run.result = result as unknown as Record<string, unknown>;
+        } catch (err) {
+          run.status = "failed";
+          run.phase = "error";
+          run.error = err instanceof Error ? err.message : String(err);
+          run.step = run.error;
+          logger.error("manual_security_review_failed", { error: run.error });
+        }
+      })();
+
+      return c.json({ ok: true, accepted: true, run, runs: securityReviewRuns.slice(-20) }, 202);
+    }
+
     const result = await runManualSecurityReview({
       config,
       repoConfig,
-      prNumber: Number.isInteger(parsedPr) && parsedPr > 0 ? parsedPr : null,
-      scope: String(body.scope || "").trim(),
+      prNumber: validPr,
+      scope,
+      customInstructions,
+      methodology,
       driver: body.driver || "auto",
       drivers: Array.isArray(body.drivers) ? body.drivers : null,
       state: getSharedStateStore(),
