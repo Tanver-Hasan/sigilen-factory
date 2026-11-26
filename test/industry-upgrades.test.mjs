@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { sendFactoryAlert } from "../src/alerts.mjs";
 import { buildContextPack, extractReferencedTargets } from "../src/context-pack.mjs";
+import { buildWorkerAuthEnvArgs } from "../src/drivers/sandbox.mjs";
 import { createDoomLoopDetector } from "../src/drivers/stream-tracker.mjs";
 import { LessonsAndEvalsStore } from "../src/lessons.mjs";
 import { formatGithubSnapshotForPlanner } from "../src/planner.mjs";
@@ -160,4 +161,14 @@ test("formatGithubSnapshotForPlanner renders epics, orphan issues, and parenting
   assert.match(md, /WITHOUT a Parent Epic \(1\)/);
   assert.match(md, /#1202.*Orphan task/);
   assert.match(md, /#1130.*\(parent: #1128\)/);
+});
+
+test("buildWorkerAuthEnvArgs forwards GH_TOKEN only when allowGithubCli is true", () => {
+  const env = { GH_TOKEN: "ghp_test_token_123" };
+  const defaultArgs = buildWorkerAuthEnvArgs(env);
+  assert.equal(defaultArgs.some((a) => a.includes("GH_TOKEN")), false);
+
+  const chatArgs = buildWorkerAuthEnvArgs(env, { allowGithubCli: true });
+  assert.ok(chatArgs.includes("GH_TOKEN=ghp_test_token_123"));
+  assert.ok(chatArgs.includes("GITHUB_TOKEN=ghp_test_token_123"));
 });

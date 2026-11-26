@@ -152,6 +152,7 @@ export async function invokeAgent({
   worktreePath,
   baseRepoPath,
   readOnly = false,
+  allowGithubCli = false,
   sandboxRunner = runInSandbox,
   onDriverStart = null,
 }) {
@@ -225,6 +226,7 @@ export async function invokeAgent({
         args: inv.args,
         stdin: inv.stdin,
         readOnly,
+        allowGithubCli,
         timeoutMs: config.budgets.stepTimeoutMin * 60 * 1000,
         onStdoutLine: useStreamJson ? tracker.handleLine : null,
         signal: abortController.signal,

@@ -860,9 +860,9 @@ app.post("/api/agent/chat", async (c) => {
       .join("\n");
 
     const prompt = [
-      `You are the VerifyX Factory Agent Shell assistant inspecting repository ${repoFull} (read-only).`,
-      "Answer the owner's question concisely and accurately using the repository and factory state below.",
-      "Do not attempt to edit files; if the owner wants to approve an issue, remind them they can run `/approve <issue#> <decision>`.",
+      `You are the VerifyX Factory Agent Shell assistant for repository ${repoFull} (codebase is read-only; GitHub CLI \`gh\` is authenticated for reading, creating, updating, closing, and deleting issues/labels/sub-issues when requested by the owner).`,
+      "Answer the owner's question concisely and accurately using the repository, `gh` CLI, and factory state below.",
+      "Do not attempt to edit repository files; if the owner wants to approve an issue, remind them they can run `/approve <issue#> <decision>`.",
       "",
       "Tracked factory items:",
       trackedSummary || "(none yet)",
@@ -885,6 +885,7 @@ app.post("/api/agent/chat", async (c) => {
       worktreePath: basePath,
       baseRepoPath: basePath,
       readOnly: true,
+      allowGithubCli: true,
     });
 
     const replyText = res.ok

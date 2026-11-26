@@ -8,7 +8,7 @@ import { runCmd } from "../exec.mjs";
  *   - `local`: directly in the current container/WSL environment (used when the orchestrator
  *     itself is already running inside a Kubernetes worker Job or local WSL sandbox).
  */
-export function buildWorkerAuthEnvArgs(env = process.env) {
+export function buildWorkerAuthEnvArgs(env = process.env, { allowGithubCli = false } = {}) {
   const args = [];
   // Claude subscription headless token (`claude setup-token`) — uses flat-rate Claude subscription
   if (env.CLAUDE_CODE_OAUTH_TOKEN) {
@@ -26,6 +26,12 @@ export function buildWorkerAuthEnvArgs(env = process.env) {
   // Devin CLI / API key (optional 4th coding provider)
   if (env.DEVIN_API_KEY) {
     args.push("-e", `DEVIN_API_KEY=${env.DEVIN_API_KEY}`);
+  }
+  // GitHub CLI (`gh`) write/update/delete access — strictly opt-in for owner-interactive
+  // Research & Plan / Agent Shell sessions (never forwarded to autonomous background workers).
+  if (allowGithubCli && env.GH_TOKEN) {
+    args.push("-e", `GH_TOKEN=${env.GH_TOKEN}`);
+    args.push("-e", `GITHUB_TOKEN=${env.GH_TOKEN}`);
   }
   // Strictly READ-ONLY Cloudflare token for `cf` CLI & Cloudflare MCP inspection.
   // Never forwards a host write/deploy CLOUDFLARE_API_TOKEN.
@@ -47,6 +53,7 @@ export async function runInSandbox({
   args = [],
   stdin = null,
   readOnly = false,
+  allowGithubCli = false,
   timeoutMs = 35 * 60 * 1000,
   shellCmd = null,
   onStdoutLine = null,
@@ -60,6 +67,10 @@ export async function runInSandbox({
       childEnv.ANTHROPIC_API_KEY = childEnv.WORKER_ANTHROPIC_API_KEY;
     } else if (command === "claude") {
       delete childEnv.ANTHROPIC_API_KEY;
+    }
+    if (!allowGithubCli) {
+      delete childEnv.GH_TOKEN;
+      delete childEnv.GITHUB_TOKEN;
     }
 
     if (shellCmd) {
@@ -123,7 +134,7 @@ export async function runInSandbox({
     "PNPM_STORE_DIR=/pnpm-store",
     "-e",
     "HOME=/agent-home",
-    ...buildWorkerAuthEnvArgs(process.env),
+    ...buildWorkerAuthEnvArgs(process.env, { allowGithubCli }),
     ...repoMounts,
     "-v",
     `${runtime.pnpmVolume}:/pnpm-store:rw`,

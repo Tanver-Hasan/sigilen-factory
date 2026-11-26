@@ -9,7 +9,7 @@ export function formatGithubSnapshotForPlanner(snapshot) {
   const lines = [
     `## Live Read-Only GitHub Snapshot (fetched ${snapshot.fetchedAt})`,
     `- **Parenting style used in this repo:** ${snapshot.parentingStyle}`,
-    `- **Note:** \`GH_TOKEN\` stays isolated on the host orchestrator for security; use this live snapshot instead of running \`gh\`.`,
+    `- **GitHub CLI (\`gh\`) enabled:** You also have authenticated \`gh\` CLI access (\`gh issue list/view/create/edit/close/delete\`, \`gh api .../sub_issues\`) for this interactive owner session. Ask for owner confirmation before executing bulk writes/closes/deletes, then run \`gh\` directly once approved.`,
     "",
     `### Open Epics (${snapshot.epics.length})`,
   ];
@@ -186,6 +186,7 @@ export async function runResearchAndPlan({
     worktreePath: basePath,
     baseRepoPath: basePath,
     readOnly: true,
+    allowGithubCli: true,
     ...(sandboxRunner ? { sandboxRunner } : {}),
   });
 
@@ -381,6 +382,7 @@ export async function runPlannerChatTurn({
     worktreePath: basePath,
     baseRepoPath: basePath,
     readOnly: true,
+    allowGithubCli: true,
     ...(sandboxRunner ? { sandboxRunner } : {}),
   });
 
@@ -480,6 +482,7 @@ export async function clarifyUnclearIssue({
     worktreePath: basePath,
     baseRepoPath: basePath,
     readOnly: true,
+    allowGithubCli: false,
     ...(sandboxRunner ? { sandboxRunner } : {}),
   });
 
