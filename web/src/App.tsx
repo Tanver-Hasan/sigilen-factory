@@ -630,8 +630,10 @@ export function App() {
     });
     const data = await res.json();
     flash(res.ok ? `Started pass on ${repo}${epic ? ` #${epic}` : ""} (${runDriver})` : data.error || "Failed to start");
-    if (res.ok) setView("agents");
     await Promise.all([loadPlanAndStatus(), loadLogs()]);
+    if (res.ok) {
+      window.setTimeout(() => void loadPlanAndStatus(), 1500);
+    }
   };
 
   const handleShepherd = async () => {
@@ -693,6 +695,7 @@ export function App() {
       );
       if (res.ok) {
         await Promise.all([loadPlanAndStatus(), loadLogs()]);
+        window.setTimeout(() => void loadPlanAndStatus(), 1500);
       }
     } finally {
       setApprovingIssue(null);
