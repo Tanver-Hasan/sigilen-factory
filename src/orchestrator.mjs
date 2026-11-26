@@ -8,8 +8,31 @@ import {
   finishIssuePipeline,
   getLiveAgentsSnapshot,
   startIssuePipeline,
+  syncPipelinesWithTrackedItems,
   updateIssuePipeline,
 } from "./drivers/stream-tracker.mjs";
+
+// Process-wide claim set shared across all concurrent runFactoryPass() calls
+// (boot-resume, manual Resume, Approve, Run Next, cron) so two passes can never
+// pick the same issue while the first is still syncing git/GitHub.
+const globallyClaimedIssues = new Set();
+
+export function reserveGlobalIssueClaim(repoFull, issueNumber) {
+  if (!repoFull || !Number.isInteger(issueNumber) || issueNumber <= 0) return false;
+  const key = `${repoFull}#${issueNumber}`;
+  if (globallyClaimedIssues.has(key)) return false;
+  globallyClaimedIssues.add(key);
+  return true;
+}
+
+export function releaseGlobalIssueClaim(repoFull, issueNumber) {
+  if (!repoFull || !Number.isInteger(issueNumber) || issueNumber <= 0) return;
+  globallyClaimedIssues.delete(`${repoFull}#${issueNumber}`);
+}
+
+export function isGloballyClaimed(repoFull, issueNumber) {
+  return globallyClaimedIssues.has(`${repoFull}#${issueNumber}`);
+}
 import {
   extractFinalJson,
   formatGateASummary,
@@ -143,6 +166,7 @@ export function findInterruptedResumableIssues({
 
   for (const item of state?.listItems?.() || []) {
     if (repoFull && item.repo !== repoFull) continue;
+    if (item.deferred) continue;
     if (!(item.stage in RESUMABLE_STAGE_PRIORITY)) continue;
     if (runningSet.has(item.issueNumber)) continue;
 
@@ -169,6 +193,28 @@ export function findInterruptedResumableIssues({
   return candidates.map((c) => c.issue);
 }
 
+/** Interrupted items to resume after a restart. Deferred items stay out until an engineer returns them. */
+export function selectBootResumeItems(items = [], limit = 1) {
+  return [...items]
+    .filter(
+      (item) =>
+        !item?.deferred &&
+        Number.isInteger(item?.issueNumber) &&
+        item.stage in RESUMABLE_STAGE_PRIORITY &&
+        item.stage !== "approved"
+    )
+    .sort(
+      (a, b) =>
+        RESUMABLE_STAGE_PRIORITY[a.stage] - RESUMABLE_STAGE_PRIORITY[b.stage] ||
+        String(b.updatedAt || "").localeCompare(String(a.updatedAt || ""))
+    )
+    .slice(0, Math.max(0, limit));
+}
+
+export function deployFreesCapacity(outcomes = []) {
+  return outcomes.some((outcome) => outcome?.action === "deployed");
+}
+
 export async function processSingleIssue({ config, repoConfig, epic, issue, state, logger }) {
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const log = logger.child({ repo: repoFull, issue: issue.number });
@@ -180,6 +226,7 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
   let gateARetriesUsed = 0;
   let gateBCyclesUsed = 0;
   let gateBDefectsCaught = 0;
+  let keepPipelineUntilDeploy = false;
 
   const readiness = checkIssueReadiness(issue);
   if (!readiness.ready) {
@@ -741,9 +788,14 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
     });
 
     log.info("pr_created", { pr: pr.number, url: pr.url });
+    updateIssuePipeline(repoFull, issue.number, {
+      phase: "awaiting_deploy",
+      currentStep: `PR #${pr.number} opened — tracking until deploy`,
+    });
+    keepPipelineUntilDeploy = true;
     return { status: "pr_open", issue: issue.number, prNumber: pr.number, prUrl: pr.url };
   } finally {
-    finishIssuePipeline(repoFull, issue.number);
+    if (!keepPipelineUntilDeploy) finishIssuePipeline(repoFull, issue.number);
     await removeIssueWorktree(wt.basePath, wt.worktreePath);
   }
 }
@@ -764,9 +816,94 @@ async function markBlocked(config, repoConfig, issueNumber, state, detail) {
 }
 
 /**
+ * Continuous rolling worker pool (replaces wave barriers).
+ * Keeps up to `maxParallel` slots saturated by refilling any freed slot the instant
+ * a worker finishes, rather than waiting for the slowest task in a wave.
+ */
+export async function runRollingWorkerPool({
+  maxParallel,
+  maxItems,
+  claimNext,
+  runTask,
+  onError = null,
+}) {
+  const limit = Math.max(1, Number(maxParallel) || 1);
+  const cap = Math.max(1, Number(maxItems) || 1);
+  const results = [];
+  const inFlight = new Map();
+  let launched = 0;
+  let deferredApprovals = 0;
+  const maxDeferredRefills = 5;
+  let hitRateLimit = false;
+  let slotSeq = 0;
+
+  while (true) {
+    while (!hitRateLimit && launched < cap && inFlight.size < limit) {
+    const reservedForDeploy = (getLiveAgentsSnapshot().pipelines || []).filter(
+      (p) => p.phase === "awaiting_deploy"
+    ).length;
+    if (inFlight.size + reservedForDeploy >= limit) break;
+      const activeIssues = [...inFlight.values()].map((entry) => entry.issue);
+      const activeDriverCounts = {};
+      for (const entry of inFlight.values()) {
+        if (entry.driver) {
+          activeDriverCounts[entry.driver] = (activeDriverCounts[entry.driver] || 0) + 1;
+        }
+      }
+
+      const claimed = await claimNext({ activeIssues, activeDriverCounts });
+      if (!claimed || !claimed.issue) break;
+
+      const slotId = ++slotSeq;
+      launched += 1;
+      const entry = {
+        slotId,
+        issue: claimed.issue,
+        driver: claimed.driver || null,
+        promise: null,
+      };
+
+      entry.promise = Promise.resolve()
+        .then(() => runTask(claimed))
+        .then((res) => {
+          results.push(res);
+          if (res?.status === "rate_limited") {
+            hitRateLimit = true;
+          } else if (
+            res?.status === "needs_owner_approval" &&
+            deferredApprovals < maxDeferredRefills
+          ) {
+            // Defer human-approval items and immediately backfill this slot with a new item
+            deferredApprovals += 1;
+            launched = Math.max(0, launched - 1);
+          }
+          return { slotId, ok: true, res };
+        })
+        .catch((err) => {
+          onError?.(err, claimed);
+          return { slotId, ok: false, err };
+        })
+        .finally(() => {
+          inFlight.delete(slotId);
+        });
+
+      inFlight.set(slotId, entry);
+    }
+
+    if (inFlight.size === 0) break;
+
+    // Wait for the FIRST slot to finish so we immediately backfill it
+    await Promise.race([...inFlight.values()].map((e) => e.promise));
+  }
+
+  return { results, hitRateLimit };
+}
+
+/**
  * Main closed-loop factory pass:
  *   1. Shepherd existing open factory PRs (CI, Devin/Cursor reviews, merge/park)
- *   2. Pick and execute up to `maxSubtasks` eligible subtasks sequentially
+ *   2. Run a continuous rolling worker pool up to `concurrency` parallel slots,
+ *      with automatic cross-epic backfilling so idle slots never wait on a wave barrier.
  */
 export async function runFactoryPass({
   config,
@@ -830,6 +967,7 @@ export async function runFactoryPass({
   }
 
   const shepherdOutcomes = await shepherdOpenPrs({ config, repoConfig, state, logger });
+  syncPipelinesWithTrackedItems(state.listItems?.() || []);
 
   // If a code/config deploy failure auto-filed a P0 remediation issue, immediately auto-start fixing it
   const deployFixOutcome = shepherdOutcomes.find(
@@ -882,16 +1020,17 @@ export async function runFactoryPass({
     "ci_pending",
     "updated_pr",
     "updated_branch_for_ci",
-    "ready_for_review",
-    "needs_owner_approval",
     "auto_merged",
     "deploy_pending",
     "deploy_rerun",
     "deploy_failed",
     "rate_limited",
+    "devin_review_pending",
+    "devin_review_comments",
   ]);
   const pendingPrs = shepherdOutcomes.filter((o) => blockingActions.has(o.action));
-  if (waitForPrDeploy && pendingPrs.length > 0) {
+  const deployedIssues = shepherdOutcomes.filter((outcome) => outcome.action === "deployed");
+  if (waitForPrDeploy && pendingPrs.length > 0 && deployedIssues.length === 0) {
     logger.info("factory_waiting_on_pr_deploy", {
       repo: `${repoConfig.owner}/${repoConfig.name}`,
       epic: epicNumber ?? null,
@@ -899,32 +1038,108 @@ export async function runFactoryPass({
     });
     return { shepherdOutcomes, results: [] };
   }
+  if (deployedIssues.length > 0) {
+    logger.info("factory_refill_after_deploy", {
+      repo: `${repoConfig.owner}/${repoConfig.name}`,
+      deployed: deployedIssues.map((outcome) => outcome.issue),
+    });
+  }
 
-  const results = [];
+  const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const maxParallel = Math.max(1, Number(concurrency) || 1);
   let activeEpicNumber = epicNumber ?? null;
   const triedEpics = new Set(activeEpicNumber ? [activeEpicNumber] : []);
+  const claimedIssueNumbers = new Set();
+  const backfillEnabled = process.env.FACTORY_CROSS_EPIC_BACKFILL !== "false";
 
-  while (results.length < maxSubtasks) {
-    const remaining = maxSubtasks - results.length;
-    const { epic, issues, issueStates, plan } = await loadBacklogPlan({
+  const assignDriver = (activeDriverCounts) => {
+    const { assignments } = selectDistributedDrivers({
+      config,
+      state,
+      count: 1,
+      role: "implementer",
+      activeDriverCounts,
+    });
+    return assignments[0] || null;
+  };
+
+  const tryClaimFromEpic = async (targetEpicNum, activeIssues) => {
+    const loaded = await loadBacklogPlan({
       config,
       repoConfig,
-      epicNumber: activeEpicNumber,
+      epicNumber: targetEpicNum,
       requireQueuedLabel,
+      activeIssues,
     });
+    const deferredIssueNumbers = new Set(
+      (state.listItems?.() || [])
+        .filter((item) => item.deferred && item.repo === repoFull)
+        .map((item) => item.issueNumber)
+    );
+    const livePipelineNumbers = new Set(
+      (getLiveAgentsSnapshot().pipelines || [])
+        .filter((p) => p.repo === repoFull && Number.isInteger(p.issueNumber))
+        .map((p) => p.issueNumber)
+    );
+    const isClaimedElsewhere = (num) =>
+      claimedIssueNumbers.has(num) ||
+      deferredIssueNumbers.has(num) ||
+      livePipelineNumbers.has(num) ||
+      isGloballyClaimed(repoFull, num);
 
-    const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
-    const interruptedResumable = findInterruptedResumableIssues({
+    const interrupted = findInterruptedResumableIssues({
       repoFull,
-      issues,
+      issues: loaded.issues,
       state,
       labelsConfig: config.labels,
-    });
+    }).filter((i) => !isClaimedElsewhere(i.number));
 
-    if (interruptedResumable.length === 0 && plan.eligible.length === 0) {
-      // Auto-close the parent Epic when every sub-issue is closed
+    if (interrupted.length > 0) {
+      return { loaded, issue: interrupted[0], resumedInterrupted: true };
+    }
+
+    const eligible = loaded.plan.eligible.find(
+      (e) => !isClaimedElsewhere(e.issue.number)
+    );
+    if (eligible) {
+      return { loaded, issue: eligible.issue, resumedInterrupted: false };
+    }
+    return { loaded, issue: null, resumedInterrupted: false };
+  };
+
+  const { results, hitRateLimit } = await runRollingWorkerPool({
+    maxParallel,
+    maxItems: maxSubtasks,
+    claimNext: async ({ activeIssues, activeDriverCounts }) => {
+      // 1. Try primary active Epic first
+      const primary = await tryClaimFromEpic(activeEpicNumber, activeIssues);
+      if (primary.issue && reserveGlobalIssueClaim(repoFull, primary.issue.number)) {
+        claimedIssueNumbers.add(primary.issue.number);
+        const assigned = assignDriver(activeDriverCounts);
+        startIssuePipeline({
+          repo: repoFull,
+          issueNumber: primary.issue.number,
+          title: primary.issue.title,
+          tier: selectModelTier(primary.issue),
+        });
+        if (primary.resumedInterrupted) {
+          logger.info("run_next_prioritized_interrupted", {
+            repo: repoFull,
+            issues: [primary.issue.number],
+          });
+        }
+        return {
+          issue: primary.issue,
+          epic: primary.loaded.epic,
+          assigned,
+          driver: assigned?.primary || config.runtime.implementerDriver,
+        };
+      }
+
+      // 2. If primary Epic has nothing running and nothing eligible, auto-close if complete
+      const { epic, issues, plan } = primary.loaded;
       if (
+        activeIssues.length === 0 &&
         epic &&
         String(epic.state || "OPEN").toUpperCase() === "OPEN" &&
         issues.length > 0 &&
@@ -937,114 +1152,88 @@ export async function runFactoryPass({
           `### Factory Auto-Closed Epic\n\nAll ${issues.length}/${issues.length} sub-issues in Epic #${epic.number} are completed and closed.`
         ).catch(() => {});
         logger.info("epic_auto_closed_complete", {
-          repo: `${repoConfig.owner}/${repoConfig.name}`,
+          repo: repoFull,
           epic: epic.number,
           completedCount: issues.length,
         });
         await sendFactoryAlert({
           event: "epic_completed",
-          repo: `${repoConfig.owner}/${repoConfig.name}`,
+          repo: repoFull,
           title: `Epic #${epic.number} completed (${issues.length}/${issues.length} sub-issues)`,
           detail: epic.title || "",
-          url: `https://github.com/${repoConfig.owner}/${repoConfig.name}/issues/${epic.number}`,
+          url: `https://github.com/${repoFull}/issues/${epic.number}`,
           severity: "info",
           logger,
         });
       }
 
-      // Auto-advance to the next open Epic with eligible sub-issues so the factory never sits idle
-      if (autoAdvanceEpic && activeEpicNumber) {
+      // 3. Cross-Epic Backfill (when slots are idle) or Auto-Advance (when primary Epic is empty)
+      if ((autoAdvanceEpic || backfillEnabled) && activeEpicNumber) {
         const openEpics = await fetchOpenEpics(repoConfig.owner, repoConfig.name).catch(() => []);
         const candidates = openEpics.filter(
           (ep) =>
-            !triedEpics.has(ep.number) &&
+            ep.number !== activeEpicNumber &&
             ep.progress?.total > 0 &&
             ep.progress.completed < ep.progress.total
         );
-        let advanced = false;
         for (const cand of candidates) {
-          triedEpics.add(cand.number);
-          const candPlan = await loadBacklogPlan({
-            config,
-            repoConfig,
-            epicNumber: cand.number,
-            requireQueuedLabel,
-          }).catch(() => null);
-          if (candPlan && candPlan.plan.eligible.length > 0) {
-            const fromEpic = activeEpicNumber;
-            activeEpicNumber = cand.number;
-            logger.info("epic_auto_advanced", {
-              repo: `${repoConfig.owner}/${repoConfig.name}`,
-              fromEpic,
-              toEpic: cand.number,
-              title: cand.title,
-              eligibleCount: candPlan.plan.eligible.length,
+          const candClaim = await tryClaimFromEpic(cand.number, activeIssues).catch(() => null);
+          if (candClaim?.issue && reserveGlobalIssueClaim(repoFull, candClaim.issue.number)) {
+            claimedIssueNumbers.add(candClaim.issue.number);
+            const assigned = assignDriver(activeDriverCounts);
+            startIssuePipeline({
+              repo: repoFull,
+              issueNumber: candClaim.issue.number,
+              title: candClaim.issue.title,
+              tier: selectModelTier(candClaim.issue),
             });
-            try {
-              onEpicAdvance?.(cand.number, cand.title);
-            } catch {
-              // Non-fatal focus persistence hook
+            if (activeIssues.length === 0 && autoAdvanceEpic && !triedEpics.has(cand.number)) {
+              const fromEpic = activeEpicNumber;
+              activeEpicNumber = cand.number;
+              triedEpics.add(cand.number);
+              logger.info("epic_auto_advanced", {
+                repo: repoFull,
+                fromEpic,
+                toEpic: cand.number,
+                title: cand.title,
+                eligibleCount: candClaim.loaded.plan.eligible.length,
+              });
+              try {
+                onEpicAdvance?.(cand.number, cand.title);
+              } catch {
+                // Non-fatal focus persistence hook
+              }
+            } else {
+              logger.info("cross_epic_slot_backfill", {
+                repo: repoFull,
+                primaryEpic: activeEpicNumber,
+                backfillEpic: cand.number,
+                issue: candClaim.issue.number,
+                driver: assigned?.primary || config.runtime.implementerDriver,
+              });
             }
-            advanced = true;
-            break;
+            return {
+              issue: candClaim.issue,
+              epic: candClaim.loaded.epic,
+              assigned,
+              driver: assigned?.primary || config.runtime.implementerDriver,
+            };
           }
         }
-        if (advanced) continue;
       }
 
-      logger.info("factory_queue_empty", {
-        repo: `${repoConfig.owner}/${repoConfig.name}`,
-        epic: activeEpicNumber ?? null,
-        skippedCount: plan.skipped.length,
-      });
-      break;
-    }
-
-    // Prioritize interrupted/paused items with preserved worktrees FIRST, then fill with new eligible issues
-    const waveLimit = Math.min(maxParallel, remaining);
-    const wave = interruptedResumable.slice(0, waveLimit);
-    if (wave.length > 0) {
-      logger.info("run_next_prioritized_interrupted", {
-        repo: repoFull,
-        issues: wave.map((i) => i.number),
-      });
-    }
-    if (wave.length === 0 && plan.eligible.length > 0) {
-      wave.push(plan.eligible[0].issue);
-    }
-    while (wave.length < waveLimit) {
-      const nextPlan = planBacklog({
-        issues: issues.filter((iss) => !wave.some((w) => w.number === iss.number)),
-        issueStates,
-        labelsConfig: config.labels,
-        requireQueuedLabel: Boolean(requireQueuedLabel),
-        activeIssues: wave,
-      });
-      if (nextPlan.eligible.length === 0) break;
-      wave.push(nextPlan.eligible[0].issue);
-    }
-
-    const { healthyPool, assignments } = selectDistributedDrivers({
-      config,
-      state,
-      count: wave.length,
-      role: "implementer",
-    });
-
-    if (wave.length > 1) {
-      logger.info("parallel_wave_start", {
-        repo: `${repoConfig.owner}/${repoConfig.name}`,
-        issues: wave.map((i) => i.number),
-        concurrency: wave.length,
-        healthyPool,
-        assignments: wave.map((iss, idx) => `#${iss.number}->${assignments[idx].primary}`),
-      });
-    }
-
-    const settled = await Promise.allSettled(
-      wave.map((issue, idx) => {
-        const assigned = assignments[idx];
-        const issueConfig = assigned
+      if (activeIssues.length === 0) {
+        logger.info("factory_queue_empty", {
+          repo: repoFull,
+          epic: activeEpicNumber ?? null,
+          skippedCount: plan.skipped.length,
+        });
+      }
+      return null;
+    },
+    runTask: async ({ issue, epic: issueEpic, assigned }) => {
+      const issueConfig =
+        assigned && !config.runtime.driverPinned
           ? {
               ...config,
               runtime: {
@@ -1054,33 +1243,35 @@ export async function runFactoryPass({
               },
             }
           : config;
-        return processSingleIssue({
+      logger.info("rolling_pool_slot_start", {
+        repo: repoFull,
+        issue: issue.number,
+        driver: issueConfig.runtime.implementerDriver,
+        epic: issueEpic?.number ?? null,
+      });
+      try {
+        return await processSingleIssue({
           config: issueConfig,
           repoConfig,
-          epic,
+          epic: issueEpic,
           issue,
           state,
           logger,
         });
-      })
-    );
-
-    let hitRateLimit = false;
-    for (const entry of settled) {
-      if (entry.status === "fulfilled") {
-        results.push(entry.value);
-        if (entry.value?.status === "rate_limited") hitRateLimit = true;
-      } else {
-        logger.error("parallel_issue_error", {
-          error: entry.reason instanceof Error ? entry.reason.message : String(entry.reason),
-        });
+      } finally {
+        releaseGlobalIssueClaim(repoFull, issue.number);
       }
-    }
+    },
+    onError: (err, claimed) => {
+      logger.error("parallel_issue_error", {
+        issue: claimed?.issue?.number ?? null,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    },
+  });
 
-    if (hitRateLimit) {
-      logger.warn("factory_pausing_all_drivers_rate_limited");
-      break;
-    }
+  if (hitRateLimit) {
+    logger.warn("factory_pausing_all_drivers_rate_limited");
   }
 
   return { shepherdOutcomes, results };

@@ -10,7 +10,7 @@ import { buildCursorInvocation } from "../src/drivers/cursor.mjs";
 import { acquireSandboxSlot, buildWorkerAuthEnvArgs } from "../src/drivers/sandbox.mjs";
 import { createDoomLoopDetector } from "../src/drivers/stream-tracker.mjs";
 import { LessonsAndEvalsStore } from "../src/lessons.mjs";
-import { deployFreesCapacity, findInterruptedResumableIssues, selectBootResumeItems } from "../src/orchestrator.mjs";
+import { deployFreesCapacity, findInterruptedResumableIssues, runRollingWorkerPool, selectBootResumeItems } from "../src/orchestrator.mjs";
 import { formatGithubSnapshotForPlanner } from "../src/planner.mjs";
 
 test("createDoomLoopDetector trips after threshold identical non-read calls and resets on change", () => {
@@ -225,6 +225,29 @@ test("acquireSandboxSlot enforces hard global container concurrency limit", asyn
   assert.equal(thirdAcquired, true);
   r2();
   r3();
+});
+
+test("runRollingWorkerPool defers needs_owner_approval and immediately starts a new item", async () => {
+  const queue = [{ number: 1 }, { number: 2 }];
+  const started = [];
+  const { results } = await runRollingWorkerPool({
+    maxParallel: 1,
+    maxItems: 1,
+    claimNext: async () => {
+      const next = queue.shift();
+      return next ? { issue: next, driver: "cursor" } : null;
+    },
+    runTask: async ({ issue }) => {
+      started.push(issue.number);
+      if (issue.number === 1) return { status: "needs_owner_approval", issue: 1 };
+      return { status: "pr_open", issue: 2 };
+    },
+  });
+
+  assert.deepEqual(started, [1, 2]);
+  assert.equal(results.length, 2);
+  assert.equal(results[0].status, "needs_owner_approval");
+  assert.equal(results[1].status, "pr_open");
 });
 
 test("deferred items stay out of the interrupted queue until an engineer returns them", () => {
