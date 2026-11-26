@@ -3,17 +3,23 @@
  * Uses the user's Google Antigravity Pro subscription inside the sandboxed worker container,
  * persisted in the `/agent-home` auth volume after one-time `agy` sign-in in `worker-shell`.
  */
-export function buildAntigravityInvocation({ prompt, model, readOnly = false, streamJson = false }) {
+export function buildAntigravityInvocation({
+  prompt,
+  model,
+  readOnly = false,
+  allowGithubCli = false,
+  streamJson = false,
+}) {
   const args = ["--output-format", streamJson ? "stream-json" : "text"];
 
   if (model) {
     args.push("--model", model);
   }
 
-  if (!readOnly) {
-    // Auto-approve edits/commands strictly inside the isolated worker container.
-    // For read-only verifier runs, Docker enforces a kernel-level :ro worktree mount;
-    // omit `--mode plan` so agy outputs the requested JSON verdict instead of a prose plan.
+  if (!readOnly || allowGithubCli) {
+    // Auto-approve commands strictly inside the isolated worker container.
+    // For read-only planner/verifier runs, Docker enforces a kernel-level :ro worktree mount;
+    // when allowGithubCli=true, this lets the Research & Plan Agent run `gh` write/update/delete commands.
     args.push("--dangerously-skip-permissions");
   }
 

@@ -165,6 +165,7 @@ export async function invokeAgent({
   allowGithubCli = false,
   sandboxRunner = runInSandbox,
   onDriverStart = null,
+  signal = null,
 }) {
   const isVerifier = role === "verifier";
   const primary = isVerifier ? config.runtime.verifierDriver : config.runtime.implementerDriver;
@@ -197,6 +198,7 @@ export async function invokeAgent({
       prompt,
       model,
       readOnly,
+      allowGithubCli,
       streamJson: useStreamJson,
     });
 
@@ -212,6 +214,13 @@ export async function invokeAgent({
 
     const workerId = `${driverName}-${role}-${Date.now().toString(36)}`;
     const abortController = new AbortController();
+    const onExternalAbort = () => abortController.abort();
+    if (signal) {
+      if (signal.aborted) {
+        return { ok: false, aborted: true, rateLimited: false, driver: driverName, model, code: 130, stdout: "", stderr: "Aborted by user" };
+      }
+      signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
     let doomLoopInfo = null;
     const tracker = createWorkerStreamTracker({
       workerId,
@@ -242,7 +251,22 @@ export async function invokeAgent({
         signal: abortController.signal,
       });
     } finally {
+      signal?.removeEventListener?.("abort", onExternalAbort);
       tracker.finish(result?.code ?? 1);
+    }
+
+    if (signal?.aborted) {
+      logger?.info("agent_invoke_aborted", { driver: driverName, role });
+      return {
+        ok: false,
+        aborted: true,
+        rateLimited: false,
+        driver: driverName,
+        model,
+        code: result?.code ?? 130,
+        stdout: useStreamJson ? tracker.extractFinalText(result?.stdout || "") : (result?.stdout || ""),
+        stderr: "Stopped by owner",
+      };
     }
 
     const normalizedStdout = useStreamJson

@@ -3,7 +3,13 @@
  * Uses the user's existing Cursor subscription for cross-agent verification and
  * automatic failover when Claude Code hits a subscription rate-limit window.
  */
-export function buildCursorInvocation({ prompt, model, readOnly = false, streamJson = false }) {
+export function buildCursorInvocation({
+  prompt,
+  model,
+  readOnly = false,
+  allowGithubCli = false,
+  streamJson = false,
+}) {
   const args = ["-p", "--trust", "--output-format", streamJson ? "stream-json" : "text"];
 
   if (streamJson) {
@@ -14,8 +20,8 @@ export function buildCursorInvocation({ prompt, model, readOnly = false, streamJ
     args.push("--model", model);
   }
 
-  if (!readOnly) {
-    // Auto-approve edits/commands strictly inside the isolated worker container
+  if (!readOnly || allowGithubCli) {
+    // Auto-approve commands inside the isolated worker container (repo remains kernel-enforced :ro when readOnly=true)
     args.push("--force");
   }
 

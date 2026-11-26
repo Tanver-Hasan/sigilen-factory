@@ -5,6 +5,8 @@ import path from "node:path";
 import test from "node:test";
 import { sendFactoryAlert } from "../src/alerts.mjs";
 import { buildContextPack, extractReferencedTargets } from "../src/context-pack.mjs";
+import { buildAntigravityInvocation } from "../src/drivers/antigravity.mjs";
+import { buildCursorInvocation } from "../src/drivers/cursor.mjs";
 import { buildWorkerAuthEnvArgs } from "../src/drivers/sandbox.mjs";
 import { createDoomLoopDetector } from "../src/drivers/stream-tracker.mjs";
 import { LessonsAndEvalsStore } from "../src/lessons.mjs";
@@ -172,6 +174,12 @@ test("buildWorkerAuthEnvArgs forwards GH_TOKEN only when allowGithubCli is true"
   const chatArgs = buildWorkerAuthEnvArgs(env, { allowGithubCli: true });
   assert.ok(chatArgs.includes("GH_TOKEN=ghp_test_token_123"));
   assert.ok(chatArgs.includes("GITHUB_TOKEN=ghp_test_token_123"));
+
+  // Cursor & Antigravity allow non-interactive gh CLI execution when allowGithubCli=true even with readOnly=true
+  assert.equal(buildCursorInvocation({ prompt: "hi", readOnly: true, allowGithubCli: false }).args.includes("--force"), false);
+  assert.equal(buildCursorInvocation({ prompt: "hi", readOnly: true, allowGithubCli: true }).args.includes("--force"), true);
+  assert.equal(buildAntigravityInvocation({ prompt: "hi", readOnly: true, allowGithubCli: false }).args.includes("--dangerously-skip-permissions"), false);
+  assert.equal(buildAntigravityInvocation({ prompt: "hi", readOnly: true, allowGithubCli: true }).args.includes("--dangerously-skip-permissions"), true);
 });
 
 test("findInterruptedResumableIssues prioritizes non-running gate_a_passed & implementing items over new work", () => {

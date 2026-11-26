@@ -1053,6 +1053,51 @@ app.post("/api/security/review", async (c) => {
   }
 });
 
+function loadPersistedDriverSecrets() {
+  try {
+    const config = loadConfig();
+    const secretsPath = path.join(path.dirname(config.runtime.stateFile), "driver-secrets.json");
+    if (!fs.existsSync(secretsPath)) return;
+    const parsed = JSON.parse(fs.readFileSync(secretsPath, "utf8")) as Record<string, string>;
+    if (parsed.DEVIN_API_KEY && !process.env.DEVIN_API_KEY) {
+      process.env.DEVIN_API_KEY = parsed.DEVIN_API_KEY;
+    }
+  } catch {
+    // Non-fatal
+  }
+}
+loadPersistedDriverSecrets();
+
+app.post("/api/drivers/devin/key", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { apiKey?: string };
+  const apiKey = String(body.apiKey || "").trim();
+  if (!apiKey) {
+    return c.json({ error: "Provide a non-empty Devin API key." }, 400);
+  }
+  try {
+    const config = loadConfig();
+    const secretsPath = path.join(path.dirname(config.runtime.stateFile), "driver-secrets.json");
+    fs.mkdirSync(path.dirname(secretsPath), { recursive: true });
+    let existing: Record<string, string> = {};
+    try {
+      if (fs.existsSync(secretsPath)) {
+        existing = JSON.parse(fs.readFileSync(secretsPath, "utf8")) as Record<string, string>;
+      }
+    } catch {
+      existing = {};
+    }
+    existing.DEVIN_API_KEY = apiKey;
+    fs.writeFileSync(secretsPath, JSON.stringify(existing, null, 2) + "\n", { mode: 0o600 });
+    process.env.DEVIN_API_KEY = apiKey;
+    getSharedStateStore().clearCooldown("devin");
+    logger.info("driver_devin_key_updated", { configured: true });
+    return c.json({ ok: true, driver: "devin", configured: true });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return c.json({ error: msg }, 500);
+  }
+});
+
 app.get("/api/drivers/oauth", (c) => {
   return c.json({ ok: true, sessions: getAllDriverOAuthStatuses() });
 });
@@ -1128,12 +1173,49 @@ type PlannerSession = {
   } | null;
 };
 
-let plannerSession: PlannerSession = {
-  repo: "VerifyX",
-  messages: [],
-  draftPlan: null,
-  published: null,
-};
+function getPlannerSessionFilePath() {
+  const config = loadConfig();
+  return path.join(path.dirname(config.runtime.stateFile), "planner-session.json");
+}
+
+function loadPlannerSessionFromDisk(): PlannerSession {
+  try {
+    const filePath = getPlannerSessionFilePath();
+    if (fs.existsSync(filePath)) {
+      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as Partial<PlannerSession>;
+      return {
+        repo: parsed.repo || process.env.FACTORY_REPO || "VerifyX",
+        messages: Array.isArray(parsed.messages) ? parsed.messages : [],
+        draftPlan: parsed.draftPlan ?? null,
+        published: parsed.published ?? null,
+      };
+    }
+  } catch {
+    // Fall back to empty session if corrupted/missing
+  }
+  return {
+    repo: process.env.FACTORY_REPO || "VerifyX",
+    messages: [],
+    draftPlan: null,
+    published: null,
+  };
+}
+
+function savePlannerSessionToDisk(session: PlannerSession) {
+  try {
+    const filePath = getPlannerSessionFilePath();
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const tmpPath = `${filePath}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(session, null, 2) + "\n", "utf8");
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    logger.warn("planner_session_save_failed", {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+let plannerSession: PlannerSession = loadPlannerSessionFromDisk();
 
 function getPlannerFrontierInfo(driverOverride?: string) {
   const config = loadConfig();
@@ -1160,6 +1242,7 @@ function getPlannerFrontierInfo(driverOverride?: string) {
 
 let plannerTurnInFlight = false;
 let plannerTurnError: string | null = null;
+let plannerAbortController: AbortController | null = null;
 
 app.get("/api/planner/chat", (c) => {
   const driverOverride = c.req.query("driver") || undefined;
@@ -1186,10 +1269,37 @@ app.get("/api/planner/chat", (c) => {
 });
 
 app.delete("/api/planner/chat", (c) => {
+  if (plannerAbortController) {
+    plannerAbortController.abort();
+    plannerAbortController = null;
+  }
+  plannerTurnInFlight = false;
   const repoKey = c.req.query("repo") || getFocusTarget().repo || "VerifyX";
   plannerSession = { repo: repoKey, messages: [], draftPlan: null, published: null };
   plannerTurnError = null;
+  savePlannerSessionToDisk(plannerSession);
   return c.json({ ok: true, ...plannerSession });
+});
+
+app.post("/api/planner/chat/stop", (c) => {
+  const wasRunning = plannerTurnInFlight;
+  if (plannerAbortController) {
+    plannerAbortController.abort();
+    plannerAbortController = null;
+  }
+  plannerTurnInFlight = false;
+  if (wasRunning) {
+    plannerSession.messages.push({
+      ts: new Date().toISOString(),
+      role: "assistant",
+      text: "_Stopped by owner._",
+      driver: "system",
+      model: "interrupted",
+    });
+    savePlannerSessionToDisk(plannerSession);
+    logger.info("planner_chat_stopped_by_owner", { repo: plannerSession.repo });
+  }
+  return c.json({ ok: true, stopped: wasRunning, running: false, ...plannerSession });
 });
 
 app.post("/api/planner/chat", async (c) => {
@@ -1218,8 +1328,11 @@ app.post("/api/planner/chat", async (c) => {
       role: "user",
       text: message,
     });
+    savePlannerSessionToDisk(plannerSession);
     plannerTurnInFlight = true;
     plannerTurnError = null;
+    const turnController = new AbortController();
+    plannerAbortController = turnController;
 
     // Run in the background so long research turns never hit Cloudflare Tunnel's 100s HTTP timeout.
     void runPlannerChatTurn({
@@ -1230,8 +1343,10 @@ app.post("/api/planner/chat", async (c) => {
       driver: body.driver || "auto",
       state: getSharedStateStore(),
       logger,
+      signal: turnController.signal,
     })
       .then((turn) => {
+        if (turnController.signal.aborted || turn.aborted) return;
         plannerSession.messages.push({
           ts: new Date().toISOString(),
           role: "assistant",
@@ -1243,8 +1358,10 @@ app.post("/api/planner/chat", async (c) => {
           plannerSession.draftPlan = turn.draftPlan;
           plannerSession.published = null;
         }
+        savePlannerSessionToDisk(plannerSession);
       })
       .catch((err) => {
+        if (turnController.signal.aborted) return;
         const msg = err instanceof Error ? err.message : String(err);
         plannerTurnError = msg;
         logger.error("planner_chat_failed", { error: msg });
@@ -1255,9 +1372,13 @@ app.post("/api/planner/chat", async (c) => {
           driver: body.driver || "planner",
           model: "error",
         });
+        savePlannerSessionToDisk(plannerSession);
       })
       .finally(() => {
-        plannerTurnInFlight = false;
+        if (plannerAbortController === turnController) {
+          plannerAbortController = null;
+          plannerTurnInFlight = false;
+        }
       });
 
     return c.json({ ok: true, accepted: true, running: true, ...plannerSession }, 202);
@@ -1286,6 +1407,7 @@ app.post("/api/planner/publish", async (c) => {
       logger,
     });
     plannerSession.published = created;
+    savePlannerSessionToDisk(plannerSession);
     if (created.epic?.number) {
       pushShellMessage({
         ts: new Date().toISOString(),
