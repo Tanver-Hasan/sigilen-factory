@@ -5,6 +5,7 @@ logs/
 worktrees/
 repos/
 node_modules/
+dist/
 k8s/secret.yaml
 *.log
 .DS_Store

@@ -4,8 +4,13 @@ metadata:
   name: verifyx-factory-config
   namespace: verifyx-factory
 data:
-  # Inside a Kubernetes Job Pod, each Pod IS the isolated sandbox (no Docker socket needed).
+  # Inside a Kubernetes Pod, the Pod itself IS the isolated sandbox (no Docker socket needed).
   FACTORY_EXECUTION_MODE: "local"
+  PORT: "3000"
+  FLUE_DIRECTOR_MODEL: "anthropic/claude-haiku-4-5"
+  FLUE_DB_PATH: "/state/flue.db"
+  FACTORY_CRON_ENABLED: "true"
+  FACTORY_CRON_SCHEDULE: "*/10 * * * *"
   FACTORY_REPO: "VerifyX"
   FACTORY_EPIC: "541"
   FACTORY_MAX_SUBTASKS: "1"

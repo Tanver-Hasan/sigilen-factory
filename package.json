@@ -11,11 +11,28 @@
     "verifyx-factory": "./src/cli.mjs"
   },
   "scripts": {
+    "dev": "vite dev",
+    "build": "vite build",
+    "start": "node dist/server.mjs",
+    "typecheck": "tsc --noEmit",
     "test": "node --test test/*.test.mjs",
     "plan": "node src/cli.mjs plan",
     "run": "node src/cli.mjs run",
     "shepherd": "node src/cli.mjs shepherd",
     "status": "node src/cli.mjs status",
     "labels:sync": "node src/cli.mjs labels"
+  },
+  "dependencies": {
+    "@flue/cli": "^2.3.1",
+    "@flue/runtime": "^2.3.1",
+    "@flue/vite": "^2.3.1",
+    "croner": "^11.0.1",
+    "hono": "^4.13.22",
+    "valibot": "^1.5.0",
+    "vite": "^8.3.8"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.10",
+    "typescript": "^7.0.2"
   }
 }

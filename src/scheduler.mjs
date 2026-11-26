@@ -79,15 +79,26 @@ export function getAreaSet(labels = []) {
 }
 
 /**
+ * @typedef {object} FactoryIssue
+ * @property {number} number
+ * @property {string} title
+ * @property {string} state
+ * @property {string[]} labels
+ * @property {string} body
+ * @property {boolean} [hasOpenPr]
+ * @property {number[]} [blockedBy]
+ */
+
+/**
  * Evaluate all subtasks of an Epic (or candidate issue list) and classify each as
  * eligible or skipped with an explicit machine-readable reason.
  *
  * @param {object} params
- * @param {Array<object>} params.issues
+ * @param {Array<FactoryIssue>} params.issues
  * @param {Map<number, string>} params.issueStates  map of issueNumber -> "OPEN" | "CLOSED"
  * @param {object} params.labelsConfig              { queued, inProgress, readyForReview, blocked, needsApproval }
  * @param {boolean} [params.requireQueuedLabel]
- * @param {Array<object>} [params.activeIssues]     currently running issues for area-overlap check
+ * @param {Array<FactoryIssue>} [params.activeIssues]     currently running issues for area-overlap check
  */
 export function planBacklog({
   issues,

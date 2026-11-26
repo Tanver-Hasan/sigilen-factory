@@ -1,5 +1,5 @@
 services:
-  # Build the ephemeral worker image (used by orchestrator via `docker run`).
+  # Build the ephemeral worker image (used by Flue tools via `docker run`).
   # Also doubles as a one-time interactive shell to authenticate Claude Code & Cursor CLI
   # into the persistent `verifyx-factory-agent-auth` volume:
   #   docker compose -f docker/docker-compose.yml --profile setup run --rm worker-shell
@@ -16,38 +16,40 @@ services:
       - verifyx-factory-pnpm-store:/pnpm-store
     entrypoint: ["bash"]
 
-  # Long-running factory orchestrator (polls Epic/queue, runs Implementer + Gate A + Gate B,
-  # opens PRs, and shepherds VMware CI + Devin Review / Cursor threads).
-  orchestrator:
+  # Flue 2.3 Durable Factory Control Plane + Local Web UI (http://127.0.0.1:3000)
+  # Runs durable SQLite WAL event streams, GitHub webhook ingress, croner schedule,
+  # and spawns isolated rw/:ro worker containers running Claude Code / Cursor CLI.
+  flue-factory:
     build:
       context: ..
       dockerfile: docker/Dockerfile.orchestrator
-    image: verifyx-factory-orchestrator:latest
+    image: verifyx-factory-flue:latest
     env_file:
       - path: ../.env
         required: false
     environment:
+      PORT: "3000"
       FACTORY_EXECUTION_MODE: ${FACTORY_EXECUTION_MODE:-docker}
       FACTORY_WORKER_IMAGE: ${FACTORY_WORKER_IMAGE:-verifyx-factory-worker:latest}
       FACTORY_REPOS_DIR: /data/repos
       FACTORY_WORKTREES_DIR: /data/worktrees
       FACTORY_STATE_FILE: /state/state.json
+      FLUE_DB_PATH: /state/flue.db
       FACTORY_REPOS_VOLUME: verifyx-factory-repos
       FACTORY_PNPM_VOLUME: verifyx-factory-pnpm-store
       FACTORY_AUTH_VOLUME: verifyx-factory-agent-auth
+      FACTORY_CRON_ENABLED: ${FACTORY_CRON_ENABLED:-true}
+      FACTORY_REPO: ${FACTORY_REPO:-VerifyX}
+      FACTORY_EPIC: ${FACTORY_EPIC:-541}
+    ports:
+      # Bound to loopback by default; put behind Cloudflare Tunnel or FACTORY_API_TOKEN for webhooks
+      - "127.0.0.1:3000:3000"
     volumes:
-      # Docker socket lets orchestrator launch isolated rw/:ro worker containers
+      # Docker socket lets durable Flue tools launch isolated rw/:ro worker containers
       - /var/run/docker.sock:/var/run/docker.sock
-      # Shared named volumes live on fast native WSL2 ext4 (never /mnt/c)
+      # Named volumes live on fast native WSL2 ext4 (never /mnt/c)
       - verifyx-factory-repos:/data
       - verifyx-factory-state:/state
-    command:
-      - run
-      - --repo
-      - ${FACTORY_REPO:-VerifyX}
-      - --epic
-      - ${FACTORY_EPIC:-541}
-      - --loop
     restart: unless-stopped
 
 volumes:

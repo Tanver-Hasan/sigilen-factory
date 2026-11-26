@@ -56,12 +56,19 @@ RUN useradd -m -u 1001 -d /agent-home -s /bin/bash factory \
   && chown -R factory:factory /agent-home /pnpm-store /workspace
 
 USER factory
-WORKDIR /workspace
+WORKDIR /opt/factory
 
-COPY --chown=factory:factory package.json /opt/factory/package.json
+COPY --chown=factory:factory package.json package-lock.json /opt/factory/
+RUN npm ci
+
+COPY --chown=factory:factory flue.config.ts vite.config.ts tsconfig.json /opt/factory/
 COPY --chown=factory:factory config /opt/factory/config
 COPY --chown=factory:factory prompts /opt/factory/prompts
 COPY --chown=factory:factory src /opt/factory/src
+
+RUN npm run build
+
+WORKDIR /workspace
 
 # Optional Cursor CLI installation (installed into /agent-home/.local/bin or /usr/local/bin)
 RUN if [ "${INSTALL_CURSOR_CLI}" = "true" ]; then \
@@ -71,3 +78,4 @@ RUN if [ "${INSTALL_CURSOR_CLI}" = "true" ]; then \
 ENV HOME=/agent-home
 ENV PNPM_STORE_DIR=/pnpm-store
 ENV CI=true
+EXPOSE 3000

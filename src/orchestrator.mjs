@@ -56,7 +56,7 @@ export async function loadBacklogPlan({ config, repoConfig, epicNumber, requireQ
   return { epic, issues, issueStates, plan };
 }
 
-async function processSingleIssue({ config, repoConfig, epic, issue, state, logger }) {
+export async function processSingleIssue({ config, repoConfig, epic, issue, state, logger }) {
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const log = logger.child({ repo: repoFull, issue: issue.number });
 

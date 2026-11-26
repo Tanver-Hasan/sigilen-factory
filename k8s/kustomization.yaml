@@ -5,4 +5,6 @@ resources:
   - namespace.yaml
   - pvc.yaml
   - configmap.yaml
-  - cronjob-factory.yaml
+  - deployment-flue.yaml
+  # Optional alternative: swap deployment-flue.yaml for cronjob-factory.yaml if you prefer
+  # zero-API-key periodic K8s CronJob runs instead of the always-on Flue server + Web UI.

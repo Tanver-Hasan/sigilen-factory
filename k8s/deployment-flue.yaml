@@ -1,0 +1,96 @@
+# Always-on rootless Flue 2.3 Control Plane + Local Web UI on Kubernetes.
+# Uses `strategy: Recreate` and `replicas: 1` because SQLite WAL requires single-writer ownership.
+# Access locally via: kubectl -n verifyx-factory port-forward svc/verifyx-factory-flue 3000:3000
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: verifyx-factory-flue
+  namespace: verifyx-factory
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: verifyx-factory-flue
+  template:
+    metadata:
+      labels:
+        app: verifyx-factory-flue
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        runAsGroup: 1001
+        fsGroup: 1001
+      containers:
+        - name: flue-factory
+          image: verifyx-factory-worker:latest
+          imagePullPolicy: IfNotPresent
+          command: ["node", "/opt/factory/dist/server.mjs"]
+          ports:
+            - name: http
+              containerPort: 3000
+          envFrom:
+            - configMapRef:
+                name: verifyx-factory-config
+            - secretRef:
+                name: verifyx-factory-secrets
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: "2"
+              memory: "4Gi"
+            limits:
+              cpu: "4"
+              memory: "8Gi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: repos
+              mountPath: /data
+            - name: pnpm-store
+              mountPath: /pnpm-store
+            - name: agent-auth
+              mountPath: /agent-home
+            - name: state
+              mountPath: /state
+      volumes:
+        - name: repos
+          persistentVolumeClaim:
+            claimName: verifyx-factory-repos
+        - name: pnpm-store
+          persistentVolumeClaim:
+            claimName: verifyx-factory-pnpm-store
+        - name: agent-auth
+          persistentVolumeClaim:
+            claimName: verifyx-factory-agent-auth
+        - name: state
+          persistentVolumeClaim:
+            claimName: verifyx-factory-state
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: verifyx-factory-flue
+  namespace: verifyx-factory
+spec:
+  selector:
+    app: verifyx-factory-flue
+  ports:
+    - name: http
+      port: 3000
+      targetPort: http

@@ -1,0 +1,57 @@
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import test from "node:test";
+import { routeGitHubWebhook, verifyGitHubWebhookSignature } from "../src/webhook.ts";
+
+test("verifyGitHubWebhookSignature validates HMAC-SHA256 and fails closed", () => {
+  const secret = "test-webhook-secret";
+  const body = JSON.stringify({ action: "labeled" });
+  const goodSig =
+    "sha256=" + crypto.createHmac("sha256", secret).update(body, "utf8").digest("hex");
+
+  assert.equal(verifyGitHubWebhookSignature(body, goodSig, secret), true);
+  assert.equal(verifyGitHubWebhookSignature(body, "sha256=" + "0".repeat(64), secret), false);
+  assert.equal(verifyGitHubWebhookSignature(body, "", secret), false);
+  assert.equal(verifyGitHubWebhookSignature(body, goodSig, ""), false);
+  assert.equal(verifyGitHubWebhookSignature(body, "md5=abcd", secret), false);
+});
+
+test("routeGitHubWebhook dispatches queued issues, factory PR reviews, and CI completions", () => {
+  const queued = routeGitHubWebhook("issues", {
+    action: "labeled",
+    label: { name: "factory:queued" },
+    issue: { number: 1137, title: "Cut logs" },
+    repository: { name: "VerifyX" },
+  });
+  assert.equal(queued?.signalType, "github.issue.queued");
+  assert.equal(queued?.conversationId, "factory-verifyx");
+
+  const ignoredLabel = routeGitHubWebhook("issues", {
+    action: "labeled",
+    label: { name: "bug" },
+    issue: { number: 1137, title: "Cut logs" },
+    repository: { name: "VerifyX" },
+  });
+  assert.equal(ignoredLabel, null);
+
+  const review = routeGitHubWebhook("pull_request_review", {
+    action: "submitted",
+    pull_request: { number: 1205, head: { ref: "factory/issue-1137-cut-logs" } },
+    repository: { name: "VerifyX" },
+  });
+  assert.equal(review?.signalType, "github.pr.review");
+
+  const nonFactoryPr = routeGitHubWebhook("pull_request_review", {
+    action: "submitted",
+    pull_request: { number: 1206, head: { ref: "feat/manual-branch" } },
+    repository: { name: "VerifyX" },
+  });
+  assert.equal(nonFactoryPr, null);
+
+  const ci = routeGitHubWebhook("check_suite", {
+    action: "completed",
+    check_suite: { head_branch: "factory/issue-539-invites", conclusion: "success" },
+    repository: { name: "VerifyX" },
+  });
+  assert.equal(ci?.signalType, "github.ci.completed");
+});
