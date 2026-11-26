@@ -1,6 +1,7 @@
 # Ephemeral VerifyX Factory Worker Image
-# Contains all toolchains needed by VerifyX (Node 26, pnpm 12, Vite+ vp),
-# verifyx-agentd (Go 1.26.11), GitHub CLI (gh), Claude Code CLI, and Cursor CLI.
+# Contains all toolchains needed by VerifyX (Node 26, pnpm, Vite+ vp), verifyx-agentd (Go 1.26.11),
+# GitHub CLI (gh), Cloudflare `cf` CLI + `wrangler`, Claude Code CLI, Cursor CLI,
+# official `cloudflare/skills`, VerifyX factory skills, and Cloudflare MCP configs.
 # Never bake secrets, tokens, or .dev.vars into this image.
 
 FROM ubuntu:24.04
@@ -9,6 +10,7 @@ ARG DEBIAN_FRONTEND=noninteractive
 ARG NODE_MAJOR=26
 ARG GO_VERSION=1.26.11
 ARG INSTALL_CURSOR_CLI=true
+ARG INSTALL_CLOUDFLARE_SKILLS=true
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bash \
@@ -34,13 +36,13 @@ RUN mkdir -p -m 755 /etc/apt/keyrings \
   && apt-get update && apt-get install -y --no-install-recommends gh \
   && rm -rf /var/lib/apt/lists/*
 
-# Node.js (matches VerifyX/.node-version) + pnpm + Vite+ (vp) + Claude Code CLI
+# Node.js (matches VerifyX/.node-version) + pnpm + Vite+ (vp) + Cloudflare `cf` CLI + `wrangler` + Claude Code CLI
 RUN curl -fsSL "https://deb.nodesource.com/setup_${NODE_MAJOR}.x" | bash - \
   && apt-get install -y --no-install-recommends nodejs \
   && rm -rf /var/lib/apt/lists/* \
   && corepack enable \
   && corepack prepare pnpm@latest --activate \
-  && npm install -g vite-plus @anthropic-ai/claude-code
+  && npm install -g vite-plus cf wrangler @anthropic-ai/claude-code
 
 # Go toolchain (matches verifyx-agentd go.mod)
 RUN ARCH=$(dpkg --print-architecture) \
@@ -52,8 +54,11 @@ ENV PATH="/usr/local/go/bin:/agent-home/.local/bin:${PATH}"
 
 # Non-root user with dedicated /agent-home (mounted as persistent auth volume)
 RUN useradd -m -u 1001 -d /agent-home -s /bin/bash factory \
-  && mkdir -p /agent-home /pnpm-store /workspace \
-  && chown -R factory:factory /agent-home /pnpm-store /workspace
+  && mkdir -p /agent-home /pnpm-store /workspace /opt/factory/vendor \
+  && chown -R factory:factory /agent-home /pnpm-store /workspace /opt/factory
+
+COPY docker/worker-entrypoint.sh /usr/local/bin/worker-entrypoint.sh
+RUN chmod +x /usr/local/bin/worker-entrypoint.sh
 
 USER factory
 WORKDIR /opt/factory
@@ -64,13 +69,20 @@ RUN npm ci
 COPY --chown=factory:factory flue.config.ts vite.config.ts tsconfig.json /opt/factory/
 COPY --chown=factory:factory config /opt/factory/config
 COPY --chown=factory:factory prompts /opt/factory/prompts
+COPY --chown=factory:factory skills /opt/factory/skills
 COPY --chown=factory:factory src /opt/factory/src
 
 RUN npm run build
 
+# Official Cloudflare Agent Skills (https://github.com/cloudflare/skills)
+RUN if [ "${INSTALL_CLOUDFLARE_SKILLS}" = "true" ]; then \
+      git clone --depth=1 https://github.com/cloudflare/skills.git /opt/factory/vendor/cloudflare-skills \
+      || echo "cloudflare/skills clone skipped"; \
+    fi
+
 WORKDIR /workspace
 
-# Optional Cursor CLI installation (installed into /agent-home/.local/bin or /usr/local/bin)
+# Optional Cursor CLI installation (installed into /agent-home/.local/bin)
 RUN if [ "${INSTALL_CURSOR_CLI}" = "true" ]; then \
       curl -fsSL https://cursor.com/install | bash || echo "Cursor CLI install skipped; install manually inside worker-shell if needed"; \
     fi
@@ -79,3 +91,6 @@ ENV HOME=/agent-home
 ENV PNPM_STORE_DIR=/pnpm-store
 ENV CI=true
 EXPOSE 3000
+
+ENTRYPOINT ["/usr/local/bin/worker-entrypoint.sh"]
+CMD ["bash"]

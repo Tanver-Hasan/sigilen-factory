@@ -142,6 +142,30 @@ Expose `POST /webhooks/github` (e.g. via a Cloudflare Tunnel to `http://127.0.0.
 
 ---
 
+## Skills, MCP & Post-Deploy Validation
+
+### Bundled Agent Skills (Flue + Claude Code + Cursor CLI)
+- `skills/cloudflare-platform/SKILL.md` — `cf` CLI, `wrangler`, VerifyX Worker fleet, two-vault rules, read-only guardrails
+- `skills/typescript-codex/SKILL.md` — VerifyX strict TypeScript Codex rules (Zod 3, zero `any`/`!`, boundary validation, typed D1 rows, `vp lint`/`fmt`, `audit:codex`)
+- `skills/verify-deployed-task/SKILL.md` — post-deploy verification runbook for live Cloudflare Workers
+- **Official `cloudflare/skills`** — cloned into the worker image at build time and automatically symlinked into `/agent-home/.claude/skills` and `/agent-home/.cursor/skills` by `docker/worker-entrypoint.sh`
+
+### MCP Servers (Flue `useMcpConnection` + Worker CLIs)
+- **Cloudflare Docs MCP** (`https://docs.mcp.cloudflare.com/mcp`) — enabled automatically (zero auth) in both Flue and Claude/Cursor worker containers.
+- **Cloudflare Code-Mode API MCP** (`https://mcp.cloudflare.com/mcp`) — enabled automatically when `CLOUDFLARE_READONLY_API_TOKEN` is set in `.env` / K8s Secret.
+
+### Validate a Deployed Task (Read-Only)
+Set a **read-only** Cloudflare token (`CLOUDFLARE_READONLY_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID`) with only Read scopes (`Workers Scripts:Read`, `Workers Tail:Read`, `Workers Observability:Read`, `D1:Read`, `Zone:Read`, `WAF:Read` — never Edit/Deploy/Secrets). Then validate from:
+- **Flue Control UI / Chat:** ask `FactoryDirector` *"Validate deployed platform-idp"* (calls `validate_deployment` + read-only Cloudflare MCP).
+- **HTTP API:** `GET http://127.0.0.1:3000/api/validate?service=platform-idp` (or `?tenant=<slug>`).
+- **CLI:**
+  ```powershell
+  docker compose --env-file .env -f docker/docker-compose.yml run --rm flue-factory `
+    node /app/src/cli.mjs validate --service platform-idp
+  ```
+
+---
+
 ## Development & Verification
 
 ```bash

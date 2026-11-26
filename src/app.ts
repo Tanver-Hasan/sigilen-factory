@@ -5,6 +5,7 @@ import { Cron } from "croner";
 import { Hono } from "hono";
 import { FactoryDirector } from "./agents/factory-director.ts";
 import { getRepoConfig, loadConfig } from "./config.mjs";
+import { validateDeployedService } from "./deploy-check.mjs";
 import { createLogger } from "./logger.mjs";
 import { loadBacklogPlan } from "./orchestrator.mjs";
 import { selectModelTier } from "./scheduler.mjs";
@@ -98,6 +99,18 @@ app.get("/api/plan", async (c) => {
   } catch (err) {
     logger.error("api_plan_failed", { error: err instanceof Error ? err.message : String(err) });
     return c.json({ error: "Failed to load Epic backlog plan" }, 500);
+  }
+});
+
+app.get("/api/validate", async (c) => {
+  try {
+    const service = c.req.query("service") || "platform-idp";
+    const tenant = c.req.query("tenant") || null;
+    const report = await validateDeployedService({ service, tenant });
+    return c.json(report, report.verdict === "PASS" ? 200 : 502);
+  } catch (err) {
+    logger.error("api_validate_failed", { error: err instanceof Error ? err.message : String(err) });
+    return c.json({ error: err instanceof Error ? err.message : "Validation failed" }, 400);
   }
 });
 

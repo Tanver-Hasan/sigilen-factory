@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { getRepoConfig, loadConfig } from "./config.mjs";
+import { validateDeployedService } from "./deploy-check.mjs";
 import { ensureFactoryLabels } from "./github.mjs";
 import { createLogger } from "./logger.mjs";
 import { loadBacklogPlan, runFactoryPass } from "./orchestrator.mjs";
@@ -37,6 +38,7 @@ Usage:
   node src/cli.mjs plan     --repo VerifyX [--epic 541] [--queued-only]
   node src/cli.mjs run      --repo VerifyX [--epic 541] [--max 5] [--loop] [--queued-only]
   node src/cli.mjs shepherd --repo VerifyX
+  node src/cli.mjs validate --service platform-idp | --tenant <slug>
   node src/cli.mjs labels   --repo VerifyX
   node src/cli.mjs status
   node src/cli.mjs reset    --repo VerifyX --issue 1137
@@ -71,6 +73,16 @@ async function main() {
         2
       )
     );
+    return;
+  }
+
+  if (command === "validate") {
+    const report = await validateDeployedService({
+      service: flags.service || "platform-idp",
+      tenant: flags.tenant || null,
+    });
+    console.log(JSON.stringify(report, null, 2));
+    if (report.verdict !== "PASS") process.exitCode = 1;
     return;
   }
 

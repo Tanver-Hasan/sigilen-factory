@@ -9,17 +9,26 @@ import { invokeAgent, isRateLimitError } from "../src/drivers/index.mjs";
 import { buildWorkerAuthEnvArgs } from "../src/drivers/sandbox.mjs";
 import { StateStore } from "../src/state.mjs";
 
-test("buildWorkerAuthEnvArgs forwards subscription/cursor tokens without leaking Flue Director ANTHROPIC_API_KEY", () => {
+test("buildWorkerAuthEnvArgs forwards subscription/cursor/read-only-CF tokens without leaking write or director keys", () => {
   const args = buildWorkerAuthEnvArgs({
     ANTHROPIC_API_KEY: "sk-ant-director-only",
+    CLOUDFLARE_API_TOKEN: "cf-write-never-forward",
     CLAUDE_CODE_OAUTH_TOKEN: "oauth-sub-token",
     CURSOR_API_KEY: "cursor-key-123",
+    CLOUDFLARE_READONLY_API_TOKEN: "cf-ro-123",
+    CLOUDFLARE_ACCOUNT_ID: "acct-999",
   });
   assert.deepEqual(args, [
     "-e",
     "CLAUDE_CODE_OAUTH_TOKEN=oauth-sub-token",
     "-e",
     "CURSOR_API_KEY=cursor-key-123",
+    "-e",
+    "CLOUDFLARE_READONLY_API_TOKEN=cf-ro-123",
+    "-e",
+    "CLOUDFLARE_API_TOKEN=cf-ro-123",
+    "-e",
+    "CLOUDFLARE_ACCOUNT_ID=acct-999",
   ]);
 
   const optInApi = buildWorkerAuthEnvArgs({

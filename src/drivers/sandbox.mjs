@@ -23,6 +23,15 @@ export function buildWorkerAuthEnvArgs(env = process.env) {
   if (env.CURSOR_API_KEY) {
     args.push("-e", `CURSOR_API_KEY=${env.CURSOR_API_KEY}`);
   }
+  // Strictly READ-ONLY Cloudflare token for `cf` CLI & Cloudflare MCP inspection.
+  // Never forwards a host write/deploy CLOUDFLARE_API_TOKEN.
+  if (env.CLOUDFLARE_READONLY_API_TOKEN) {
+    args.push("-e", `CLOUDFLARE_READONLY_API_TOKEN=${env.CLOUDFLARE_READONLY_API_TOKEN}`);
+    args.push("-e", `CLOUDFLARE_API_TOKEN=${env.CLOUDFLARE_READONLY_API_TOKEN}`);
+  }
+  if (env.CLOUDFLARE_ACCOUNT_ID) {
+    args.push("-e", `CLOUDFLARE_ACCOUNT_ID=${env.CLOUDFLARE_ACCOUNT_ID}`);
+  }
   return args;
 }
 
