@@ -58,9 +58,9 @@ export function loadConfig(configPath = path.join(FACTORY_ROOT, "config", "repos
         fast: process.env.CLAUDE_MODEL_FAST || "haiku",
       },
       cursor: {
-        high: process.env.CURSOR_MODEL_HIGH || "claude-4.5-opus-high-thinking",
-        standard: process.env.CURSOR_MODEL_STANDARD || "claude-4.5-sonnet",
-        fast: process.env.CURSOR_MODEL_FAST || "composer-1",
+        high: process.env.CURSOR_MODEL_HIGH || "grok-4.7",
+        standard: process.env.CURSOR_MODEL_STANDARD || "grok-4.6",
+        fast: process.env.CURSOR_MODEL_FAST || "composer-2.5",
       },
     },
   };
