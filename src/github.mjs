@@ -252,6 +252,89 @@ export async function fetchOpenEpics(owner, name) {
   }));
 }
 
+/**
+ * Fetch a read-only snapshot of live Epics, native sub-issue parent links, open issues,
+ * and recently closed issues for the Research & Plan Agent (keeps GH_TOKEN isolated on host).
+ */
+export async function fetchRepoIssuesSnapshot(owner, name, { maxOpen = 100, maxClosed = 25 } = {}) {
+  const query = `
+    query($owner: String!, $name: String!, $maxOpen: Int!, $maxClosed: Int!) {
+      repository(owner: $owner, name: $name) {
+        epics: issues(first: 30, states: OPEN, labels: ["epic"], orderBy: { field: UPDATED_AT, direction: DESC }) {
+          nodes {
+            number
+            title
+            labels(first: 10) { nodes { name } }
+            subIssuesSummary { total completed percentCompleted }
+            subIssues(first: 100) {
+              nodes { number state }
+            }
+          }
+        }
+        openIssues: issues(first: $maxOpen, states: OPEN, orderBy: { field: UPDATED_AT, direction: DESC }) {
+          nodes {
+            number
+            title
+            state
+            labels(first: 12) { nodes { name } }
+          }
+        }
+        closedIssues: issues(first: $maxClosed, states: CLOSED, orderBy: { field: UPDATED_AT, direction: DESC }) {
+          nodes {
+            number
+            title
+            state
+            labels(first: 10) { nodes { name } }
+          }
+        }
+      }
+    }
+  `;
+
+  const data = await ghGraphql(query, { owner, name, maxOpen, maxClosed });
+  const repo = data.repository || {};
+  const parentByIssue = new Map();
+
+  const epics = (repo.epics?.nodes ?? []).map((ep) => {
+    const subs = (ep.subIssues?.nodes ?? []).map((s) => {
+      parentByIssue.set(s.number, ep.number);
+      return { number: s.number, state: s.state };
+    });
+    return {
+      number: ep.number,
+      title: ep.title,
+      labels: (ep.labels?.nodes ?? []).map((l) => l.name),
+      progress: ep.subIssuesSummary ?? { total: subs.length, completed: 0, percentCompleted: 0 },
+      subIssueNumbers: subs.map((s) => s.number),
+    };
+  });
+
+  const epicNumbers = new Set(epics.map((e) => e.number));
+  const mapIssue = (n) => {
+    const labels = (n.labels?.nodes ?? []).map((l) => l.name);
+    return {
+      number: n.number,
+      title: n.title,
+      state: n.state,
+      labels,
+      isEpic: epicNumbers.has(n.number) || labels.includes("epic"),
+      parentEpic: parentByIssue.get(n.number) ?? null,
+    };
+  };
+
+  const openIssues = (repo.openIssues?.nodes ?? []).map(mapIssue).filter((i) => !i.isEpic);
+  const recentClosedIssues = (repo.closedIssues?.nodes ?? []).map(mapIssue).filter((i) => !i.isEpic);
+
+  return {
+    fetchedAt: new Date().toISOString(),
+    parentingStyle: "GitHub native sub-issues (linked to parent Epic) + `Parent Epic: #<N>` in body",
+    epics,
+    openIssues,
+    orphanOpenIssues: openIssues.filter((i) => !i.parentEpic),
+    recentClosedOrphans: recentClosedIssues.filter((i) => !i.parentEpic),
+  };
+}
+
 export async function fetchIssueComments(owner, name, issueNumber, limit = 15) {
   const { stdout } = await runCmdOrThrow(
     "gh",

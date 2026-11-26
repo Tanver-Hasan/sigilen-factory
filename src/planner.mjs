@@ -1,8 +1,56 @@
 import { renderPrompt } from "./config.mjs";
 import { invokeAgent } from "./drivers/index.mjs";
 import { extractFinalJson } from "./gates.mjs";
-import { createIssue, linkSubIssue } from "./github.mjs";
+import { createIssue, fetchRepoIssuesSnapshot, linkSubIssue } from "./github.mjs";
 import { ensureBaseRepo } from "./worktree.mjs";
+
+export function formatGithubSnapshotForPlanner(snapshot) {
+  if (!snapshot) return "";
+  const lines = [
+    `## Live Read-Only GitHub Snapshot (fetched ${snapshot.fetchedAt})`,
+    `- **Parenting style used in this repo:** ${snapshot.parentingStyle}`,
+    `- **Note:** \`GH_TOKEN\` stays isolated on the host orchestrator for security; use this live snapshot instead of running \`gh\`.`,
+    "",
+    `### Open Epics (${snapshot.epics.length})`,
+  ];
+  if (snapshot.epics.length === 0) {
+    lines.push("- (None)");
+  } else {
+    for (const ep of snapshot.epics) {
+      const lbls = ep.labels.length ? ` [${ep.labels.join(", ")}]` : "";
+      lines.push(
+        `- **#${ep.number}** ${ep.title} (${ep.progress.completed}/${ep.progress.total}, ${ep.progress.percentCompleted}%)${lbls}`
+      );
+    }
+  }
+
+  lines.push("", `### Open Issues WITHOUT a Parent Epic (${snapshot.orphanOpenIssues.length})`);
+  if (snapshot.orphanOpenIssues.length === 0) {
+    lines.push("- (None — all open issues have a parent Epic)");
+  } else {
+    for (const iss of snapshot.orphanOpenIssues.slice(0, 80)) {
+      const lbls = iss.labels.length ? ` [${iss.labels.join(", ")}]` : "";
+      lines.push(`- **#${iss.number}** ${iss.title}${lbls}`);
+    }
+  }
+
+  const parentedOpen = snapshot.openIssues.filter((i) => i.parentEpic);
+  lines.push("", `### Open Issues WITH a Parent Epic (${parentedOpen.length})`);
+  for (const iss of parentedOpen.slice(0, 60)) {
+    const lbls = iss.labels.length ? ` [${iss.labels.join(", ")}]` : "";
+    lines.push(`- **#${iss.number}** (parent: #${iss.parentEpic}) ${iss.title}${lbls}`);
+  }
+
+  if (snapshot.recentClosedOrphans.length > 0) {
+    lines.push("", `### Recently Closed Issues WITHOUT a Parent Epic (${snapshot.recentClosedOrphans.length})`);
+    for (const iss of snapshot.recentClosedOrphans.slice(0, 20)) {
+      const lbls = iss.labels.length ? ` [${iss.labels.join(", ")}]` : "";
+      lines.push(`- **#${iss.number}** (CLOSED) ${iss.title}${lbls}`);
+    }
+  }
+
+  return lines.join("\n").slice(0, 14_000);
+}
 
 /**
  * Deterministic Phase 2 Issue Readiness Gate.
@@ -282,9 +330,14 @@ export async function runPlannerChatTurn({
     ? `\n\n## Current Draft Plan (awaiting owner approval)\nEpic: ${draftPlan.epic?.title || "Untitled"}\nSubtasks (${draftPlan.subtasks?.length || 0}):\n${(draftPlan.subtasks || []).map((s, i) => `${i + 1}. [${s.id || `S${i + 1}`}] ${s.title}`).join("\n")}`
     : "";
 
+  const githubSnapshot = await fetchRepoIssuesSnapshot(repoConfig.owner, repoConfig.name).catch(
+    () => null
+  );
+  const githubContext = githubSnapshot ? `\n\n${formatGithubSnapshotForPlanner(githubSnapshot)}` : "";
+
   const prompt = [
     `You are the Frontier Research & Architecture Planner for **${repoFull}** (AI-Native SDLC Phase 1 & 2).`,
-    "You have **read-only** access to the entire live repository checkout mounted at the workspace root. Before making claims or proposals, inspect root `AGENTS.md` / `CLAUDE.md`, relevant `packages/*/AGENTS.md`, `architecture/` (including threat-model docs), `migrations/`, source code, routes, schemas, and tests.",
+    "You have **read-only** access to the entire live repository checkout mounted at the workspace root, PLUS a live read-only GitHub Epics & Issues snapshot injected below by the orchestrator. Before making claims or proposals, inspect root `AGENTS.md` / `CLAUDE.md`, relevant `packages/*/AGENTS.md`, `architecture/` (including threat-model docs), `migrations/`, source code, routes, schemas, and tests.",
     "",
     "## Your Role in This Interactive Session",
     "1. Research the codebase thoroughly and explain findings clearly to the owner.",
@@ -302,6 +355,7 @@ export async function runPlannerChatTurn({
     '}',
     "```",
     "5. If the owner is only asking research questions or exploring options, respond in crisp Markdown WITHOUT needing to emit the JSON block yet.",
+    githubContext,
     draftContext,
     "",
     "## Conversation History",

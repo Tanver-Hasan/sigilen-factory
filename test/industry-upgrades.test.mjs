@@ -7,6 +7,7 @@ import { sendFactoryAlert } from "../src/alerts.mjs";
 import { buildContextPack, extractReferencedTargets } from "../src/context-pack.mjs";
 import { createDoomLoopDetector } from "../src/drivers/stream-tracker.mjs";
 import { LessonsAndEvalsStore } from "../src/lessons.mjs";
+import { formatGithubSnapshotForPlanner } from "../src/planner.mjs";
 
 test("createDoomLoopDetector trips after threshold identical non-read calls and resets on change", () => {
   const det = createDoomLoopDetector({ threshold: 3 });
@@ -130,4 +131,33 @@ test("LessonsAndEvalsStore.getEvalSummary returns per-model scorecards", () => {
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("formatGithubSnapshotForPlanner renders epics, orphan issues, and parenting style", () => {
+  const md = formatGithubSnapshotForPlanner({
+    fetchedAt: "2026-11-26T17:30:00Z",
+    parentingStyle: "GitHub native sub-issues",
+    epics: [
+      {
+        number: 1128,
+        title: "Epic: Zero-Trust",
+        labels: ["epic"],
+        progress: { total: 10, completed: 3, percentCompleted: 30 },
+        subIssueNumbers: [1130],
+      },
+    ],
+    openIssues: [
+      { number: 1130, title: "Linked task", state: "OPEN", labels: ["P1"], parentEpic: 1128 },
+      { number: 1202, title: "Orphan task", state: "OPEN", labels: ["chore"], parentEpic: null },
+    ],
+    orphanOpenIssues: [
+      { number: 1202, title: "Orphan task", state: "OPEN", labels: ["chore"], parentEpic: null },
+    ],
+    recentClosedOrphans: [],
+  });
+
+  assert.match(md, /#1128.*3\/10, 30%/);
+  assert.match(md, /WITHOUT a Parent Epic \(1\)/);
+  assert.match(md, /#1202.*Orphan task/);
+  assert.match(md, /#1130.*\(parent: #1128\)/);
 });
