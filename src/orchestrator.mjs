@@ -258,6 +258,25 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
     title: issue.title,
   });
 
+  if (!priorState?.claimCommentPosted) {
+    const driverLabel = config.runtime.implementerDriver || "auto";
+    await commentOnIssue(
+      repoConfig.owner,
+      repoConfig.name,
+      issue.number,
+      [
+        "<!-- factory:claimed -->",
+        "### Claimed by VerifyX Factory",
+        `- **Status:** In Progress (\`${config.labels.inProgress}\`)`,
+        `- **Branch:** \`${wt.branch}\``,
+        `- **Driver:** \`${driverLabel}\``,
+        "",
+        "_Automated agent work is underway on this issue — other agents should skip it until a PR is opened or the `factory:in-progress` label is removed._",
+      ].join("\n")
+    ).catch(() => {});
+    state.upsertItem(repoFull, issue.number, { claimCommentPosted: true });
+  }
+
   let resumeDiffSummary = null;
   let resumeStage = "implementing";
   if (wt.resumed) {
