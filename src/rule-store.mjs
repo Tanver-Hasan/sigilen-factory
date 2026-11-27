@@ -9,7 +9,7 @@ import path from "node:path";
 export class RuleStore {
   constructor(filePath) {
     this.filePath = filePath;
-    this.data = { proposals: [], cursors: {}, stats: {} };
+    this.data = { proposals: [], cursors: {}, stats: {}, overrides: [], autoRetired: [] };
     try {
       this.data = { ...this.data, ...JSON.parse(fs.readFileSync(filePath, "utf8")) };
     } catch {
@@ -53,6 +53,9 @@ export class RuleStore {
         severity: ["blocker", "major", "minor"].includes(d.severity) ? d.severity : "major",
         sources: Array.isArray(d.sources) ? d.sources.map(String).slice(0, 10) : [],
         semgrep: d.semgrep ? { yaml: String(d.semgrep).slice(0, 6000), ...(d.semgrepCheck || { validated: false }) } : null,
+        kind: ["edit", "merge", "retire"].includes(d.kind) ? d.kind : "new",
+        target: String(d.target || "").slice(0, 200),
+        mergeWith: String(d.mergeWith || "").slice(0, 200),
         createdAt: new Date().toISOString(),
         decidedAt: null,
         committedPr: null,
@@ -76,8 +79,68 @@ export class RuleStore {
       ...(["blocker", "major", "minor"].includes(severity) ? { severity } : {}),
       decidedAt: new Date().toISOString(),
     });
+    if (status === "approved" && p.kind && p.kind !== "new") this._applyUpdate(p);
     this._save();
     return p;
+  }
+
+  /** An approved edit / merge / retire of an existing rule: learned rules change in place; starting rules get an override. */
+  _applyUpdate(p) {
+    const learned = (title) => this.approved(p.repo).find((r) => r.kind === "new" && r.title.toLowerCase() === String(title).toLowerCase());
+    const override = (match, action, text = "") => this.data.overrides.push({ repo: p.repo, match: String(match), action, text, at: new Date().toISOString(), from: p.id });
+    const target = learned(p.target);
+    if (p.kind === "retire") {
+      if (target) Object.assign(target, { status: "retired", retiredReason: p.why || "retired by an approved proposal" });
+      else override(p.target, "retire");
+      return;
+    }
+    if (target) target.rule = p.rule;
+    else override(p.target, "replace", p.rule);
+    if (p.kind === "merge" && p.mergeWith) {
+      const other = learned(p.mergeWith);
+      if (other) Object.assign(other, { status: "retired", retiredReason: `merged into "${p.target}"` });
+      else override(p.mergeWith, "retire");
+    }
+  }
+
+  /** A new finding an existing rule should have prevented. */
+  recordRecurrence(repo, ruleTitle, at = new Date().toISOString()) {
+    const key = `${repo}::${ruleTitle}`;
+    const s = (this.data.stats[key] ||= { repo, rule: ruleTitle, semgrep: 0, gate_b: 0, suppressed: 0, lastAt: null });
+    s.recurrences = [...(s.recurrences || []), at].slice(-50);
+    this._save();
+  }
+
+  /** Did this kind of mistake become rarer once the rule existed? */
+  effect(p) {
+    const s = this.data.stats[`${p.repo}::${p.title}`];
+    const since = p.decidedAt || p.createdAt;
+    return { before: p.sources.length, after: (s?.recurrences || []).filter((t) => t > since).length, since };
+  }
+
+  /**
+   * Retire rules that mostly raise false alarms: silenced (nosemgrep) at least 5 times and in at least 60% of
+   * their hits. Learned rules are retired in place; starting rules get a retire override. Returns what changed.
+   */
+  autoRetire(repo, { minSuppressed = 5, ratio = 0.6 } = {}) {
+    const done = new Set(this.data.autoRetired.filter((r) => r.repo === repo).map((r) => r.rule));
+    const retired = [];
+    for (const s of this.stats(repo)) {
+      if (done.has(s.rule) || s.suppressed < minSuppressed || s.suppressed < ratio * (s.semgrep + s.gate_b + s.suppressed) * 0.999) continue;
+      const reason = `silenced ${s.suppressed}× vs ${s.semgrep + s.gate_b} hits`;
+      const learned = this.approved(repo).find((r) => r.title === s.rule || /id:\s*([\w.-]+)/.exec(r.semgrep?.yaml || "")?.[1] === s.rule);
+      if (learned) Object.assign(learned, { status: "retired", retiredReason: `auto: ${reason}` });
+      else this.data.overrides.push({ repo, match: s.rule, action: "retire", text: "", at: new Date().toISOString(), from: "auto" });
+      const entry = { repo, rule: s.rule, reason, at: new Date().toISOString() };
+      this.data.autoRetired.push(entry);
+      retired.push(entry);
+    }
+    if (retired.length) this._save();
+    return retired;
+  }
+
+  overridesFor(repo) {
+    return (this.data.overrides || []).filter((o) => o.repo === repo);
   }
 
   approved(repo) {
@@ -157,4 +220,27 @@ export function semgrepRuleIdsFromOutput(text) {
 /** Rule ids silenced with nosemgrep on lines a diff adds. */
 export function suppressedRuleIds(diffText) {
   return [...String(diffText || "").matchAll(/^\+.*nosemgrep:\s*([\w.-]+(?:\s*,\s*[\w.-]+)*)/gm)].flatMap((m) => m[1].split(/\s*,\s*/));
+}
+
+/** Apply approved overrides to a rules document: retired bullets are dropped, edited ones replaced. */
+export function applyRuleOverrides(text, overrides = []) {
+  if (!overrides.length) return text;
+  return String(text)
+    .split("\n")
+    .flatMap((line) => {
+      if (!/^\s*- /.test(line)) return [line];
+      const o = overrides.find((ov) => ov.match && line.toLowerCase().includes(String(ov.match).toLowerCase()));
+      if (!o) return [line];
+      return o.action === "retire" ? [] : [`- ${o.text}`];
+    })
+    .join("\n");
+}
+
+/** Semgrep rule ids retired by override (passed to Semgrep as --exclude-rule). */
+export function retiredSemgrepIds(stateFile, repo) {
+  try {
+    return ruleStoreFor(stateFile).overridesFor(repo).filter((o) => o.action === "retire" && /^[\w.-]+$/.test(o.match)).map((o) => o.match);
+  } catch {
+    return [];
+  }
 }

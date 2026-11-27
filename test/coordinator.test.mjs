@@ -51,6 +51,7 @@ test("the coordinator declares hidden dependencies, opens missing prerequisites 
     { number: 1096, title: "Identifier-first login", body: "Spec", labels: [{ name: "factory:queued" }] },
     { number: 1093, title: "Membership contract", body: "Spec", labels: [{ name: "factory:queued" }] },
     { number: 1090, title: "Organizations", body: "Spec", labels: [{ name: "factory:queued" }] },
+    { number: 1237, title: "Leaked creds (copy)", body: "Spec", labels: [{ name: "factory:queued" }] },
   ];
   const gh = {
     fetchOpenIssuesByLabel: async () => issues,
@@ -60,6 +61,8 @@ test("the coordinator declares hidden dependencies, opens missing prerequisites 
     commentOnIssue: async (_o, _n, num, body) => calls.push(["comment", num, body]),
     editIssueLabels: async (_o, _n, num, change) => calls.push(["labels", num, change]),
     createIssue: async (_o, _n, spec) => (calls.push(["create", spec.title]), { number: 1300 }),
+    closeIssue: async (_o, _n, num, comment) => calls.push(["close", num, comment]),
+    fetchIssueComments: async (_o, _n, num) => (num === 1237 ? [{ body: "## Do not implement this issue\n\nThis is a copy of #1154 on epic #1128." }] : []),
   };
   const agent = async ({ prompt }) => {
     assert.match(prompt, /#1094: Organization connections/);
@@ -82,7 +85,8 @@ test("the coordinator declares hidden dependencies, opens missing prerequisites 
       gh,
       mainWorktree: async () => ({ path: dir, basePath: dir, sha: "a".repeat(40) }),
     });
-    assert.deepEqual([run.checked, run.declared, run.created, run.decisions], [4, 2, 1, 1]);
+    assert.deepEqual([run.checked, run.declared, run.created, run.decisions, run.duplicates], [5, 2, 1, 1, 1]);
+    assert.ok(calls.some((c) => c[0] === "close" && c[1] === 1237 && /Duplicate of #1154/.test(c[2])), "the marked copy is closed, not analysed");
     const body1094 = calls.find((c) => c[0] === "body" && c[1] === 1094)[2];
     assert.deepEqual(parseDependencies(body1094, 1094), [1090], "the scheduler now holds #1094 until #1090 lands");
     assert.deepEqual(parseDependencies(calls.find((c) => c[0] === "body" && c[1] === 1096)[2], 1096), [1300], "the missing prerequisite got an issue");

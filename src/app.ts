@@ -788,7 +788,15 @@ app.get("/api/rules", (c) => {
   const repoConfig = getRepoConfig(config, c.req.query("repo") || getFocusTarget().repo);
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const store = ruleStoreFor(config.runtime.stateFile);
-  return c.json({ repo: repoFull, proposals: store.list(repoFull), stats: store.stats(repoFull), learning: ruleLearning, since: store.cursor(repoFull) });
+  return c.json({
+    repo: repoFull,
+    proposals: store.list(repoFull).map((p: Record<string, any>) => ({ ...p, effect: p.status === "approved" ? store.effect(p) : null })),
+    stats: store.stats(repoFull),
+    overrides: store.overridesFor(repoFull),
+    autoRetired: (store.data.autoRetired || []).filter((r: Record<string, any>) => r.repo === repoFull),
+    learning: ruleLearning,
+    since: store.cursor(repoFull),
+  });
 });
 
 app.post("/api/rules/learn", async (c) => {

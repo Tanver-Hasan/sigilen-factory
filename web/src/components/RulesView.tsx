@@ -3,7 +3,12 @@ import { BookCheck, Check, GitPullRequest, Pencil, Sparkles, X } from "lucide-re
 
 interface Proposal {
   id: string;
-  status: "pending" | "approved" | "rejected";
+  status: "pending" | "approved" | "rejected" | "retired";
+  kind?: "new" | "edit" | "merge" | "retire";
+  target?: string;
+  retiredReason?: string;
+  decidedAt?: string | null;
+  effect?: { before: number; after: number; since: string } | null;
   title: string;
   rule: string;
   why: string;
@@ -28,6 +33,7 @@ interface RulesPayload {
   proposals: Proposal[];
   stats: Stat[];
   learning: { running: boolean; lastRunAt: string | null; lastResult: Record<string, unknown> | null };
+  autoRetired?: Array<{ rule: string; reason: string; at: string }>;
 }
 
 const SEVERITY_STYLE: Record<string, string> = {
@@ -79,7 +85,7 @@ export function RulesView({ repo }: { repo: string }) {
   const proposals = data?.proposals || [];
   const pending = proposals.filter((p) => p.status === "pending");
   const approved = proposals.filter((p) => p.status === "approved");
-  const rejected = proposals.filter((p) => p.status === "rejected");
+  const rejected = proposals.filter((p) => p.status === "rejected" || p.status === "retired");
   const toCommit = approved.filter((p) => !p.committedPr).length;
   const statFor = (p: Proposal) => (data?.stats || []).filter((s) => s.rule === p.title || (semgrepId(p) && s.rule === semgrepId(p)));
   const last = data?.learning?.lastResult;
@@ -115,7 +121,14 @@ export function RulesView({ repo }: { repo: string }) {
           <>
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div className="min-w-0">
-                <div className="text-[13px] font-semibold text-white">{p.title}</div>
+                <div className="text-[13px] font-semibold text-white">
+                  {p.title}
+                  {p.kind && p.kind !== "new" && (
+                    <span className="ml-2 rounded border border-blue-500/35 bg-blue-500/10 px-1.5 py-0.5 text-[11px] font-semibold text-blue-200">
+                      {p.kind === "retire" ? "retires" : p.kind === "merge" ? "merges" : "edits"} an existing rule
+                    </span>
+                  )}
+                </div>
                 <div className="mt-0.5 text-[12px] leading-relaxed text-slate-300">{p.rule}</div>
               </div>
               <span className={`rounded-md border px-1.5 py-0.5 text-[11px] font-semibold ${SEVERITY_STYLE[p.severity] || SEVERITY_STYLE.minor}`}>{p.severity}</span>
@@ -146,6 +159,17 @@ export function RulesView({ repo }: { repo: string }) {
                 <span className="text-slate-400">
                   Gate B cited {sum("gate_b")} · Semgrep hits {sum("semgrep")} · silenced {sum("suppressed")}
                 </span>
+                {p.effect && (
+                  <span
+                    className={`rounded border px-1.5 py-0.5 ${p.effect.after === 0 ? "border-emerald-500/30 text-emerald-200" : "border-amber-500/35 text-amber-200"}`}
+                    title="Findings this rule came from, and findings of the same kind since it was approved"
+                  >
+                    Effect: {p.effect.before} finding{p.effect.before === 1 ? "" : "s"} before · {p.effect.after} since approval
+                  </span>
+                )}
+                {p.decidedAt && Date.now() - Date.parse(p.decidedAt) > 90 * 86_400_000 && stats.every((st) => !st.lastAt || Date.now() - Date.parse(st.lastAt) > 90 * 86_400_000) && (
+                  <span className="rounded border border-white/15 px-1.5 py-0.5 text-slate-400">no activity for 90+ days: consider retiring (or it is working)</span>
+                )}
                 {stats.some(noisy) && <span className="rounded border border-amber-500/35 px-1.5 py-0.5 text-amber-200">noisy: often silenced</span>}
                 {p.committedPr ? (
                   <a className="text-emerald-300 hover:underline" href={p.committedPr} target="_blank" rel="noreferrer">
@@ -269,9 +293,18 @@ export function RulesView({ repo }: { repo: string }) {
         </>
       )}
 
-      {rejected.length > 0 && (
+      {(rejected.length > 0 || (data?.autoRetired?.length ?? 0) > 0) && (
         <details className="mt-5">
           <summary className="cursor-pointer text-[12px] text-slate-400">Rejected or retired ({rejected.length})</summary>
+          {(data?.autoRetired?.length ?? 0) > 0 && (
+            <ul className="mt-2 space-y-1 text-[12px] text-amber-200">
+              {data!.autoRetired!.map((r) => (
+                <li key={`${r.rule}-${r.at}`}>
+                  Auto-retired <code>{r.rule}</code> ({r.reason}, {new Date(r.at).toLocaleDateString()})
+                </li>
+              ))}
+            </ul>
+          )}
           <ul className="mt-2 space-y-2.5">{rejected.map(card)}</ul>
         </details>
       )}

@@ -43,19 +43,41 @@ export async function learnRules({ config, repoConfig, state, logger = null, age
     EXISTING_RULES: projectRules({ repoConfig, stateFile, worktreePath: cwd }),
     PENDING: pending.join("\n") || "(none)",
     FINDINGS: findings
-      .map((f) => `- [${f.source}] seen ${f.count || 1}×${f.issues?.length ? ` (issues ${f.issues.map((n) => `#${n}`).join(", ")})` : ""}: ${String(f.rule).slice(0, 400)}`)
+      .map((f, i) => `${i + 1}. [${f.source}] seen ${f.count || 1}×${f.issues?.length ? ` (issues ${f.issues.map((n) => `#${n}`).join(", ")})` : ""}: ${String(f.rule).slice(0, 400)}`)
       .join("\n"),
   });
   const res = await agent({ config, state, logger, role: "verifier", tier: "high", prompt, worktreePath: cwd, baseRepoPath: cwd, readOnly: true });
   if (!res.ok) return { skipped: true, reason: res.rateLimited ? "all CLIs are rate-limited" : "the distiller run failed", findings: findings.length };
-  const drafts = (extractFinalJson(res.stdout)?.rules || []).filter((d) => d?.title && d?.rule).slice(0, 8);
+  const parsed = extractFinalJson(res.stdout) || {};
+  const drafts = (parsed.rules || []).filter((d) => d?.title && d?.rule).slice(0, 8);
+  // Findings an existing rule should have prevented: measures whether rules work.
+  for (const m of Array.isArray(parsed.matches) ? parsed.matches : []) {
+    const f = findings[Number(m?.finding) - 1];
+    if (f && m?.rule) ruleStore.recordRecurrence(repoFull, String(m.rule).slice(0, 140), f.lastSeenAt || f.createdAt);
+  }
+  // Proposed edits, merges and retirements of existing rules (starting files included), for approval.
+  const updates = (Array.isArray(parsed.updates) ? parsed.updates : [])
+    .filter((u) => u?.target && ["edit", "merge", "retire"].includes(u.kind))
+    .slice(0, 5)
+    .map((u) => ({
+      title: `${u.kind === "retire" ? "Retire" : u.kind === "merge" ? "Merge" : "Edit"}: ${String(u.target).slice(0, 100)}`,
+      rule: String(u.new_rule || u.why || ""),
+      why: String(u.why || ""),
+      kind: u.kind,
+      target: String(u.target),
+      mergeWith: String(u.merge_with || ""),
+      severity: "minor",
+      sources: [],
+    }));
   for (const d of drafts) {
     if (String(d.semgrep || "").trim()) d.semgrepCheck = await validateSemgrepRule({ config, cwd, yaml: d.semgrep, bad: d.bad, good: d.good, runner: semgrepRunner });
   }
-  const added = ruleStore.addProposals(repoFull, drafts);
+  const added = ruleStore.addProposals(repoFull, [...drafts, ...updates]);
+  const autoRetired = ruleStore.autoRetire(repoFull);
+  if (autoRetired.length) logger?.warn?.("rules_auto_retired", { repo: repoFull, retired: autoRetired });
   ruleStore.setCursor(repoFull, findings.at(-1).lastSeenAt || findings.at(-1).createdAt);
   logger?.info?.("rule_learning_done", { repo: repoFull, findings: findings.length, proposed: added.length, driver: res.driver });
-  return { proposed: added.length, findings: findings.length, driver: res.driver };
+  return { proposed: added.length, findings: findings.length, driver: res.driver, autoRetired: autoRetired.length };
 }
 
 /**

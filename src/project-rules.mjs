@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { FACTORY_ROOT } from "./config.mjs";
 import { LessonsAndEvalsStore } from "./lessons.mjs";
-import { approvedRulesMarkdown, ruleStoreFor } from "./rule-store.mjs";
+import { applyRuleOverrides, approvedRulesMarkdown, ruleStoreFor } from "./rule-store.mjs";
 
 const clean = (text) =>
   String(text || "")
@@ -21,7 +21,15 @@ const clean = (text) =>
 export function projectRules({ repoConfig, stateFile = null, worktreePath = null, maxChars = 12_000 } = {}) {
   const parts = [];
   const curated = repoConfig?.name ? path.join(FACTORY_ROOT, "rules", "review", `${repoConfig.name}.md`) : null;
-  if (curated && fs.existsSync(curated)) parts.push(fs.readFileSync(curated, "utf8").trim());
+  if (curated && fs.existsSync(curated)) {
+    let text = fs.readFileSync(curated, "utf8").trim();
+    try {
+      if (stateFile && repoConfig?.owner) text = applyRuleOverrides(text, ruleStoreFor(stateFile).overridesFor(`${repoConfig.owner}/${repoConfig.name}`));
+    } catch {
+      // no overrides
+    }
+    parts.push(text);
+  }
   const inRepo = worktreePath ? path.join(worktreePath, ".factory", "review-rules.md") : null;
   const repoText = inRepo && fs.existsSync(inRepo) ? fs.readFileSync(inRepo, "utf8").trim() : "";
   if (repoText) parts.push(repoText);

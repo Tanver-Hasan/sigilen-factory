@@ -1,5 +1,5 @@
 import { projectRules, semgrepRuleCount } from "./project-rules.mjs";
-import { recordRuleActivity, semgrepRuleIdsFromOutput, suppressedRuleIds } from "./rule-store.mjs";
+import { recordRuleActivity, retiredSemgrepIds, semgrepRuleIdsFromOutput, suppressedRuleIds } from "./rule-store.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { FACTORY_ROOT, renderPrompt } from "./config.mjs";
@@ -298,7 +298,7 @@ export async function runGateA({
   const checks = (repoConfig.gateACommands ?? [])
     .filter((check) => (!onlyChecks || onlyChecks.includes(check.name)) && !(skipChecks || []).includes(check.name))
     .map((check) => (check.name === "affected-test" ? { ...check, cmd: renderAffectedTestCommand() } : check));
-  const semgrep = semgrepCheck(repoConfig);
+  const semgrep = semgrepCheck(repoConfig, { excludeRules: retiredSemgrepIds(config?.runtime?.stateFile, repoFull) });
   if (semgrep && (!onlyChecks || onlyChecks.includes(semgrep.name)) && !(skipChecks || []).includes(semgrep.name)) checks.push(semgrep);
   const manifestChanged = (changedFiles ?? []).some((f) =>
     /(?:^|\/)(?:package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|go\.mod|go\.sum)$/.test(f)
@@ -929,7 +929,7 @@ export function reviewChecklist(config, repoConfig, { limit = 12 } = {}) {
  * the check, so they go back to the fixer like any failing test. Skipped when Semgrep is not installed,
  * or with FACTORY_SEMGREP=false / repo "semgrep": false.
  */
-export function semgrepCheck(repoConfig) {
+export function semgrepCheck(repoConfig, { excludeRules = [] } = {}) {
   if (process.env.FACTORY_SEMGREP === "false" || repoConfig?.semgrep === false) return null;
   // Baseline rules for every repo, plus this repo's rules kept in the factory (rules/semgrep/repos/<name>/).
   const ruleFiles = (dir) =>
@@ -952,7 +952,7 @@ export function semgrepCheck(repoConfig) {
     `if [ -d .factory/semgrep ]; then CONFIGS="$CONFIGS --config .factory/semgrep"; fi`,
     `OUT=$(mktemp -t vf-semgrep-out-XXXXXX.json)`,
     // Only ERROR/WARNING rules block; offline (no metrics or version check).
-    `semgrep scan $CONFIGS --metrics=off --disable-version-check --quiet --severity ERROR --severity WARNING --json $FILES > "$OUT"`,
+    `semgrep scan $CONFIGS ${excludeRules.map((id) => `--exclude-rule '${id}'`).join(" ")} --metrics=off --disable-version-check --quiet --severity ERROR --severity WARNING --json $FILES > "$OUT"`,
     `RC=$?`,
     `if [ "$RC" -gt 1 ]; then echo "WARNING: semgrep could not run (exit $RC); rule checks skipped:"; head -c 2000 "$OUT"; exit 0; fi`,
     // Only findings on lines this change added or modified block; old ones in touched files do not.

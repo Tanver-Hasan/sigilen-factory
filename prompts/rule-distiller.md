@@ -26,6 +26,13 @@ Turn them into a few **general, reusable rules** that would have prevented these
 ## New findings
 {{FINDINGS}}
 
+## Also: keep the existing rules healthy
+- `matches`: which new findings (by number) an existing rule should have prevented, with that rule's title. This
+  measures whether rules work.
+- `updates`: changes to existing rules, including the starting ones above: `edit` (sharper wording), `merge` (two
+  rules that say the same thing; give `merge_with`), or `retire` (wrong, obsolete, or causing false alarms). Use a
+  Semgrep rule id as `target` to retire a Semgrep rule. At most 5; only when clearly better.
+
 ## Required Final Output
 End with one fenced JSON block:
 
@@ -43,6 +50,8 @@ End with one fenced JSON block:
       "sources": ["#1077", "ci_failure on #1258"],
       "semgrep": ""
     }
-  ]
+  ],
+  "matches": [{ "finding": 3, "rule": "Settings saves send only changed fields" }],
+  "updates": [{ "kind": "edit", "target": "existing rule title or bullet text", "new_rule": "sharper wording", "merge_with": "", "why": "reason" }]
 }
 ```

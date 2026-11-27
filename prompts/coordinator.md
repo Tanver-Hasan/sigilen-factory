@@ -12,6 +12,8 @@ For each issue decide:
   acceptance criteria). Keep it to what is truly missing.
 - `needs_decision`: a question only the owner can answer (a product or contract decision that blocks building);
   empty when the issue is clear enough.
+- `duplicate_of`: the open or closed issue number this one duplicates (same work, e.g. a copy on another epic);
+  omit it otherwise. Duplicates are closed, not built.
 - `notes`: one short sentence explaining the decision.
 
 ## Queued issues to check

@@ -156,7 +156,7 @@ interface LiveWorker {
 interface StatusPayload {
   executionMode: string;
   rulesPending?: number;
-  coordinator?: { running?: boolean; checked?: number; waiting?: number; needDecision?: number; lastRun?: { at: string; checked: number; declared: number; created: number; decisions: number; error?: string } | null } | null;
+  coordinator?: { running?: boolean; checked?: number; waiting?: number; needDecision?: number; lastRun?: { at: string; checked: number; declared: number; created: number; decisions: number; duplicates?: number; error?: string } | null } | null;
   rules?: { projectRules: number; semgrepRules: number; pending: number; approved: number } | null;
   wip?: { limit: number; repo?: string; open: Array<{ issue: number; pr: number | null; stage: string; title: string }> };
   mergePolicy: string;
@@ -1636,7 +1636,7 @@ export function App() {
                     {status.coordinator.running
                       ? "checking queued issues against main…"
                       : status.coordinator.lastRun
-                        ? `last run ${new Date(status.coordinator.lastRun.at).toLocaleTimeString()}: ${status.coordinator.lastRun.checked} checked, ${status.coordinator.lastRun.declared} dependencies declared, ${status.coordinator.lastRun.created} prerequisites opened, ${status.coordinator.lastRun.decisions} questions for you${status.coordinator.lastRun.error ? ` (${status.coordinator.lastRun.error})` : ""}`
+                        ? `last run ${new Date(status.coordinator.lastRun.at).toLocaleTimeString()}: ${status.coordinator.lastRun.checked} checked, ${status.coordinator.lastRun.duplicates ?? 0} duplicates closed, ${status.coordinator.lastRun.declared} dependencies declared, ${status.coordinator.lastRun.created} prerequisites opened, ${status.coordinator.lastRun.decisions} questions for you${status.coordinator.lastRun.error ? ` (${status.coordinator.lastRun.error})` : ""}`
                         : "not run yet"}
                   </span>
                   <span className="text-slate-500">· {status.coordinator.waiting ?? 0} waiting on prerequisites · {status.coordinator.needDecision ?? 0} need a decision</span>
@@ -1835,12 +1835,40 @@ export function App() {
                             <div className="flex items-start justify-between gap-2">
                               <div className="min-w-0 flex-1">
                                 <div className="flex items-center gap-2">
-                                  <span
-                                    className="truncate text-sm font-semibold text-white"
-                                    title={p.issueNumber > 0 ? `#${p.issueNumber} ${p.title}` : p.title}
-                                  >
-                                    {p.issueNumber > 0 ? `#${p.issueNumber} ${p.title}` : p.title}
-                                  </span>
+                                  {p.issueNumber > 0 ? (
+                                    <a
+                                      href={`https://github.com/${p.repo}/issues/${p.issueNumber}`}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      onClick={(e) => e.stopPropagation()}
+                                      className="truncate text-sm font-semibold text-white hover:underline"
+                                      title={`Open issue #${p.issueNumber} on GitHub: ${p.title}`}
+                                    >
+                                      #{p.issueNumber} {p.title}
+                                    </a>
+                                  ) : (
+                                    <span className="truncate text-sm font-semibold text-white" title={p.title}>
+                                      {p.title}
+                                    </span>
+                                  )}
+                                  {(() => {
+                                    // Once the PR exists, link it too.
+                                    const tracked = (status?.items || []).find((it) => it.repo === p.repo && it.issueNumber === p.issueNumber);
+                                    const prNum = tracked?.prNumber;
+                                    if (!prNum) return null;
+                                    return (
+                                      <a
+                                        href={tracked?.prUrl || `https://github.com/${p.repo}/pull/${prNum}`}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                        onClick={(e) => e.stopPropagation()}
+                                        className="shrink-0 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-emerald-200 hover:underline"
+                                        title={`Open PR #${prNum} on GitHub`}
+                                      >
+                                        PR #{prNum} ↗
+                                      </a>
+                                    );
+                                  })()}
                                   {isSelected && (
                                     <span className="shrink-0 rounded-full bg-emerald-500/20 px-2 py-0.5 text-[11px] font-bold uppercase tracking-wide text-emerald-300">
                                       Inspecting

@@ -3,7 +3,7 @@ import path from "node:path";
 import { renderPrompt } from "./config.mjs";
 import { invokeAgent } from "./drivers/index.mjs";
 import { extractFinalJson } from "./gates.mjs";
-import { commentOnIssue, createIssue, editIssueBody, editIssueLabels, fetchIssueForUpdate, fetchIssueStates, fetchOpenIssuesByLabel } from "./github.mjs";
+import { closeIssue, commentOnIssue, createIssue, editIssueBody, editIssueLabels, fetchIssueComments, fetchIssueForUpdate, fetchIssueStates, fetchOpenIssuesByLabel } from "./github.mjs";
 import { ensureMainWorktree } from "./main-worktree.mjs";
 import { withDependencies } from "./orchestrator.mjs";
 import { parseDependencies } from "./scheduler.mjs";
@@ -46,7 +46,7 @@ export function coordinatorStatus(stateFile, repoFull) {
  */
 /** @param {{ config: any, repoConfig: any, state: any, logger?: any, limit?: number, agent?: Function, gh?: any, mainWorktree?: Function }} params */
 export async function coordinateQueue({ config, repoConfig, state, logger = null, limit = Number(process.env.FACTORY_COORDINATOR_BATCH) || 5, agent = invokeAgent, gh = null, mainWorktree = ensureMainWorktree }) {
-  const api = gh || { commentOnIssue, createIssue, editIssueBody, editIssueLabels, fetchIssueForUpdate, fetchIssueStates, fetchOpenIssuesByLabel };
+  const api = gh || { closeIssue, commentOnIssue, createIssue, editIssueBody, editIssueLabels, fetchIssueComments, fetchIssueForUpdate, fetchIssueStates, fetchOpenIssuesByLabel };
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const store = storeFor(config.runtime.stateFile);
   const labels = config.labels;
@@ -65,7 +65,22 @@ export async function coordinateQueue({ config, repoConfig, state, logger = null
       return prev.ready === false && prev.mainSha !== main.sha && !(prev.dependsOn?.length > 0);
     })
     .slice(0, limit);
-  const run = { repo: repoFull, at: new Date().toISOString(), mainSha: main.sha, checked: candidates.length, declared: 0, created: 0, decisions: 0 };
+  const run = { repo: repoFull, at: new Date().toISOString(), mainSha: main.sha, checked: candidates.length, declared: 0, created: 0, decisions: 0, duplicates: 0 };
+  // Duplicates first: an issue marked "do not implement" that names its original is closed, not built.
+  const closeAsDuplicate = async (issue, original, why) => {
+    await api.closeIssue(repoConfig.owner, repoConfig.name, issue.number, `Duplicate of #${original}: ${why} Closing so the factory and its epic do not treat it as separate work. Reopen if that is wrong.`).catch(() => {});
+    store.data.issues[`${repoFull}#${issue.number}`] = { repo: repoFull, number: issue.number, ready: false, duplicateOf: original, analyzedAt: new Date().toISOString(), mainSha: main.sha };
+    run.duplicates++;
+  };
+  for (const issue of [...candidates]) {
+    const texts = [issue.body || "", ...((await api.fetchIssueComments?.(repoConfig.owner, repoConfig.name, issue.number).catch(() => [])) || []).map((x) => x.body || "")];
+    const marked = texts.find((t) => /do not implement/i.test(t) && /(?:copy|duplicate) of #\d+/i.test(t));
+    const original = marked ? Number(/(?:copy|duplicate) of #(\d+)/i.exec(marked)[1]) : null;
+    if (original && original !== issue.number) {
+      await closeAsDuplicate(issue, original, `its "Do not implement" note names #${original} as the original.`);
+      candidates.splice(candidates.indexOf(issue), 1);
+    }
+  }
   if (candidates.length === 0) {
     store.data.runs = [...store.data.runs.slice(-20), run];
     store.save();
@@ -85,6 +100,14 @@ export async function coordinateQueue({ config, repoConfig, state, logger = null
   for (const issue of candidates) {
     const v = verdicts.get(issue.number);
     if (!v) continue;
+    const dup = Number(v.duplicate_of);
+    if (Number.isInteger(dup) && dup > 0 && dup !== issue.number) {
+      const known = await api.fetchIssueStates(repoConfig.owner, repoConfig.name, [dup]).catch(() => new Map());
+      if (known.get?.(dup)) {
+        await closeAsDuplicate(issue, dup, String(v.notes || "the coordinator found it covers the same work.").slice(0, 400));
+        continue;
+      }
+    }
     const names = (issue.labels || []).map((l) => (typeof l === "string" ? l : l.name)).filter((l) => !String(l).startsWith("factory:") && l !== labels.needsApproval);
     const already = new Set(parseDependencies(issue.body || "", issue.number));
     let deps = (Array.isArray(v.depends_on) ? v.depends_on : []).map(Number).filter((n) => Number.isInteger(n) && n > 0 && n !== issue.number);
