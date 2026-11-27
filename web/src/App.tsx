@@ -85,6 +85,12 @@ interface LivePipeline {
   currentStep: string;
   activeDriver?: string | null;
   activeModel?: string | null;
+  rulesLoaded?: number;
+  semgrepRules?: number;
+  semgrepFindings?: number;
+  semgrepFired?: string[];
+  rulesChecked?: boolean;
+  rulesCited?: string[];
   activeRole?: string | null;
   securityElevated?: boolean;
   prFixTriggered?: boolean;
@@ -148,6 +154,7 @@ interface LiveWorker {
 interface StatusPayload {
   executionMode: string;
   rulesPending?: number;
+  rules?: { projectRules: number; semgrepRules: number; pending: number; approved: number } | null;
   wip?: { limit: number; repo?: string; open: Array<{ issue: number; pr: number | null; stage: string; title: string }> };
   mergePolicy: string;
   focus?: { repo: string; epic: number | null; focusIssues: number[] };
@@ -1480,6 +1487,8 @@ export function App() {
           {/* VIEW 0: SDLC & SECURITY ARCHITECTURE OVERVIEW */}
           {view === "overview" && (
             <SdlcLiveDiagram
+              rules={status?.rules ?? null}
+              onOpenRules={() => changeView("rules")}
               metrics={{
                 planMessages: plannerMessages.length,
                 planBusy: plannerBusy,
@@ -1860,6 +1869,32 @@ export function App() {
                                 );
                               })}
                             </ol>
+                            {(p.rulesLoaded !== undefined || p.semgrepFindings !== undefined || p.rulesChecked) && (
+                              <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]" aria-label="Rules applied to this issue">
+                                <span className="font-semibold text-slate-400">Rules</span>
+                                {p.rulesLoaded !== undefined && (
+                                  <span className="rounded-md border border-white/10 bg-white/[0.03] px-1.5 py-0.5 text-slate-300" title="Project rules the implementer and fixers follow">
+                                    Implement: {p.rulesLoaded} project rules
+                                  </span>
+                                )}
+                                {p.semgrepFindings !== undefined && (
+                                  <span
+                                    className={`rounded-md border px-1.5 py-0.5 ${p.semgrepFindings > 0 ? "border-amber-500/35 bg-amber-500/10 text-amber-200" : "border-emerald-500/30 bg-emerald-500/10 text-emerald-200"}`}
+                                    title={p.semgrepFired?.join(", ") || "No new Semgrep findings"}
+                                  >
+                                    Gate A Semgrep: {p.semgrepFindings > 0 ? `${p.semgrepFindings} new finding${p.semgrepFindings === 1 ? "" : "s"}` : "clean"}
+                                  </span>
+                                )}
+                                {p.rulesChecked && (
+                                  <span
+                                    className={`rounded-md border px-1.5 py-0.5 ${p.rulesCited?.length ? "border-rose-500/35 bg-rose-500/10 text-rose-200" : "border-emerald-500/30 bg-emerald-500/10 text-emerald-200"}`}
+                                    title={p.rulesCited?.join("; ") || "Gate B found no broken project rule"}
+                                  >
+                                    Gate B: {p.rulesCited?.length ? `broke "${p.rulesCited[0]}"${p.rulesCited.length > 1 ? ` +${p.rulesCited.length - 1}` : ""}` : "no rule broken"}
+                                  </span>
+                                )}
+                              </div>
+                            )}
 
                             {(p.reworkNote || (p.gateBDefects && p.gateBDefects.length > 0)) && (
                               <div className="mt-3 rounded-xl border border-amber-500/35 bg-amber-500/[0.08] p-3 text-xs">

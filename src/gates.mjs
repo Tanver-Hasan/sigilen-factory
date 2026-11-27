@@ -22,6 +22,18 @@ import {
  * Extract the last JSON block from model output (prefers fenced ```json ... ``` blocks).
  * Fails closed (returns null) if no valid JSON object is found.
  */
+/**
+ * The example JSON from a prompt (echoed by a CLI, or copied by a model) is not an answer:
+ * enum placeholders like "completed | already_completed | blocked" or the template's own wording.
+ */
+export function looksLikeSchemaTemplate(obj) {
+  return Object.values(obj || {}).some(
+    (v) =>
+      typeof v === "string" &&
+      (/^\s*[A-Za-z_]+(?:\s*\|\s*[A-Za-z_]+){1,}\s*$/.test(v) || /^One concise paragraph describing/.test(v.trim()))
+  );
+}
+
 export function extractFinalJson(text) {
   if (!text || typeof text !== "string") return null;
 
@@ -30,7 +42,7 @@ export function extractFinalJson(text) {
     const candidate = fencedMatches[i][1].trim();
     try {
       const parsed = JSON.parse(candidate);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && !looksLikeSchemaTemplate(parsed)) {
         return parsed;
       }
     } catch {
@@ -43,7 +55,7 @@ export function extractFinalJson(text) {
   if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
     try {
       const parsed = JSON.parse(trimmed);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && !looksLikeSchemaTemplate(parsed)) {
         return parsed;
       }
     } catch {
@@ -432,8 +444,10 @@ export async function runGateA({
           });
         }
       }
-      if (name === "semgrep-rules" && !passed) {
-        recordRuleActivity(config?.runtime?.stateFile, repoFull, "semgrep", semgrepRuleIdsFromOutput(out));
+      if (name === "semgrep-rules") {
+        const fired = passed ? [] : semgrepRuleIdsFromOutput(out);
+        recordRuleActivity(config?.runtime?.stateFile, repoFull, "semgrep", fired);
+        updateIssuePipeline(repoFull, issue.number, { semgrepFindings: fired.length, semgrepFired: [...new Set(fired)].slice(0, 6) });
       }
       if (name !== "install" || !passed) {
         results.push({
@@ -803,12 +817,9 @@ export async function runGateB({
   }
 
   const verdict = validateVerifierVerdict(parsed);
-  recordRuleActivity(
-    config?.runtime?.stateFile,
-    repoFull,
-    "gate_b",
-    (verdict.defects || []).map((d) => String(d?.rule || "").trim()).filter(Boolean)
-  );
+  const citedRules = (verdict.defects || []).map((d) => String(d?.rule || "").trim()).filter(Boolean);
+  recordRuleActivity(config?.runtime?.stateFile, repoFull, "gate_b", citedRules);
+  updateIssuePipeline(repoFull, issue.number, { rulesChecked: true, rulesCited: [...new Set(citedRules)].slice(0, 4) });
   recordRuleActivity(config?.runtime?.stateFile, repoFull, "suppressed", suppressedRuleIds(diffSummary?.diff), { dedupeKey: `${repoFull}#${issue.number}` });
   if (secReview.elevated) {
     auditLog.record({

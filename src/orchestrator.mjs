@@ -1,4 +1,4 @@
-import { projectRules } from "./project-rules.mjs";
+import { countRules, projectRules, semgrepRuleCount } from "./project-rules.mjs";
 import { runInSandbox } from "./drivers/sandbox.mjs";
 import fs from "node:fs";
 import crypto from "node:crypto";
@@ -502,6 +502,10 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
       updateAttempt(state, repoFull, issue.number, (a) => {
         a.lessonsInjected = (String(lessonsBlock).match(/^\s*[-*] /gm) || []).length;
       });
+      updateIssuePipeline(repoFull, issue.number, {
+        rulesLoaded: countRules(projectRules({ repoConfig, stateFile: config.runtime.stateFile, worktreePath: wt.worktreePath })),
+        semgrepRules: semgrepRuleCount(repoConfig),
+      });
       const implPrompt = renderPrompt("implementer", {
         PROJECT_RULES: projectRules({ repoConfig, stateFile: config.runtime.stateFile, worktreePath: wt.worktreePath }),
         REPO_LESSONS: lessonsBlock,
@@ -618,10 +622,15 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
       }
 
       if (!implRes.ok || implJson?.status === "blocked") {
+        const failure = implRes.ok
+          ? ""
+          : `Every implementer CLI failed (last: ${implRes.driver || "unknown"}, exit ${implRes.code}${implRes.timedOut ? ", timed out" : ""}). ${
+              (implRes.stderr || "").trim().slice(-800) || (implRes.stdout || "").trim().slice(-800)
+            }`.trim();
         const detail =
+          (implJson?.status === "blocked" && implJson?.summary) ||
+          failure ||
           implJson?.summary ||
-          implRes.stderr?.trim() ||
-          implRes.stdout?.trim().slice(-1200) ||
           `Worker "${implRes.driver || "unknown"}" exited with code ${implRes.code}${implRes.timedOut ? " (timed out)" : ""}.`;
         await markBlocked(config, repoConfig, issue.number, state, detail);
         return { status: "blocked", issue: issue.number };

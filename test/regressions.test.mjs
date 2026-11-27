@@ -68,3 +68,13 @@ test("runResearchAndPlan returns a clean aborted result when the owner stops the
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("the prompt's example JSON is never taken as the agent's answer", async () => {
+  const { extractFinalJson } = await import("../src/gates.mjs");
+  const template = '```json\n{"status": "completed | already_completed | needs_owner_approval | blocked", "summary": "One concise paragraph describing what was implemented, why it is already completed on main, or why approval/intervention is needed."}\n```';
+  assert.equal(extractFinalJson(`Error: usage limit reached\n${template}`), null, "an echoed template alone is no answer");
+  const real = '```json\n{"status": "completed", "summary": "Added the endpoint"}\n```';
+  assert.deepEqual(extractFinalJson(`${template}\n...work...\n${real}`), { status: "completed", summary: "Added the endpoint" });
+  assert.deepEqual(extractFinalJson(`${real}\n${template}`), { status: "completed", summary: "Added the endpoint" }, "a later echo does not hide the real answer");
+  assert.equal(extractFinalJson('```json\n{"verdict": "PASS | FAIL", "summary": "x"}\n```'), null, "verifier template too");
+});

@@ -49,6 +49,7 @@ import {
 import { getLiveAgentsSnapshot, syncPipelinesWithTrackedItems } from "./drivers/stream-tracker.mjs";
 import { closeIssue, commentOnIssue, editIssueLabels, fetchOpenEpics } from "./github.mjs";
 import { LessonsAndEvalsStore } from "./lessons.mjs";
+import { rulesSummary } from "./project-rules.mjs";
 import { learnRules, openRulesPr } from "./rule-learning.mjs";
 import { ruleStoreFor } from "./rule-store.mjs";
 import { clearRecentLogs, createLogger, getIssueLogs, getRecentLogs } from "./logger.mjs";
@@ -649,6 +650,13 @@ app.get("/api/status", async (c) => {
     executionMode: config.runtime.executionMode,
     mergePolicy: config.mergePolicy.mode,
     directorModel: process.env.FLUE_DIRECTOR_MODEL || "factory-cli/auto",
+    rules: (() => {
+      try {
+        return rulesSummary({ repoConfig: getRepoConfig(config, focus.repo || "VerifyX"), stateFile: config.runtime.stateFile });
+      } catch {
+        return null;
+      }
+    })(),
     rulesPending: (() => {
       try {
         const repoCfg = getRepoConfig(config, focus.repo || "VerifyX");

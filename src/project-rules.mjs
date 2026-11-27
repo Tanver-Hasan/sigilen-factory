@@ -17,6 +17,7 @@ const clean = (text) =>
  * curated rules learned from the repo's review history (rules/review/<repo>.md), the repo's own
  * .factory/review-rules.md, and findings that keep recurring (learned automatically from lessons).
  */
+/** @param {{ repoConfig?: any, stateFile?: string | null, worktreePath?: string | null, maxChars?: number }} [params] */
 export function projectRules({ repoConfig, stateFile = null, worktreePath = null, maxChars = 12_000 } = {}) {
   const parts = [];
   const curated = repoConfig?.name ? path.join(FACTORY_ROOT, "rules", "review", `${repoConfig.name}.md`) : null;
@@ -59,4 +60,35 @@ export function learnedRules(repoConfig, stateFile, { minCount = 2, limit = 15 }
   } catch {
     return "";
   }
+}
+
+/** Rule-like lines in a rules document: bullets and rule headings. */
+export function countRules(text) {
+  return String(text || "").split("\n").filter((l) => /^\s*(?:- |### )/.test(l)).length;
+}
+
+/** Semgrep rules Gate A applies to this repo (factory baseline + this repo's factory rules). */
+export function semgrepRuleCount(repoConfig) {
+  const root = path.join(FACTORY_ROOT, "rules", "semgrep");
+  const count = (dir) =>
+    fs.existsSync(dir)
+      ? fs.readdirSync(dir).filter((f) => /\.ya?ml$/.test(f)).reduce((n, f) => n + (fs.readFileSync(path.join(dir, f), "utf8").match(/^\s*- id:/gm) || []).length, 0)
+      : 0;
+  return count(root) + (repoConfig?.name ? count(path.join(root, "repos", repoConfig.name)) : 0);
+}
+
+/** Totals for the SDLC diagram's rules strip. */
+/** @param {{ repoConfig: any, stateFile?: string | null }} params */
+export function rulesSummary({ repoConfig, stateFile = null }) {
+  let pending = 0;
+  let approved = 0;
+  try {
+    const store = ruleStoreFor(stateFile);
+    const list = store.list(`${repoConfig.owner}/${repoConfig.name}`);
+    pending = list.filter((p) => p.status === "pending").length;
+    approved = list.filter((p) => p.status === "approved").length;
+  } catch {
+    // no learned rules yet
+  }
+  return { projectRules: countRules(projectRules({ repoConfig, stateFile })), semgrepRules: semgrepRuleCount(repoConfig), pending, approved };
 }

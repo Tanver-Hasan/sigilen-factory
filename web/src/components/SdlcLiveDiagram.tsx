@@ -28,9 +28,18 @@ export interface SdlcDiagramStageMetrics {
   maintainDrift: boolean;
 }
 
+export interface SdlcRulesSummary {
+  projectRules: number;
+  semgrepRules: number;
+  pending: number;
+  approved: number;
+}
+
 interface SdlcLiveDiagramProps {
   metrics: SdlcDiagramStageMetrics;
   onOpenWorkspace: (step: number) => void;
+  rules?: SdlcRulesSummary | null;
+  onOpenRules?: () => void;
 }
 
 interface StageNode {
@@ -55,7 +64,7 @@ interface StageNode {
   subSteps?: Array<{ label: string; active: boolean; count: number; color: string }>;
 }
 
-export function SdlcLiveDiagram({ metrics, onOpenWorkspace }: SdlcLiveDiagramProps) {
+export function SdlcLiveDiagram({ metrics, onOpenWorkspace, rules = null, onOpenRules }: SdlcLiveDiagramProps) {
   const [selectedStep, setSelectedStep] = useState<number>(3);
   const [hoveredStep, setHoveredStep] = useState<number | null>(null);
 
@@ -131,6 +140,9 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace }: SdlcLiveDiagramPro
         "Gate A (Deterministic CI): Runs in a single batched container (smart install skip, migration-numbers, threat-model-check, affected typecheck, changed-files-only vp lint & vp fmt, affected tests) with up to 3 targeted fixer retries.",
         "Fixer (:rw): When a Gate A check fails, the Fixer repairs the root cause (up to 3 retries; the failed check re-runs first). When Gate B rejects, the Fixer reworks every defect and the change goes back through Gate A. Claude fixers resume the implementer's session, so they start with full context.",
         "Gate B (Independent :ro Verifier): Launches a separate read-only (:ro) container on an independent high-tier LLM family (antigravity → claude/cursor/devin) to verify every acceptance criterion and diff; fail-closed JSON defects loop back to Implementer + Gate A (up to 2 rework cycles).",
+        "Rules — Implement & Fix: the implementer and every fixer get the Project Rules (curated rules learned from past reviews, the repo's .factory/review-rules.md, approved learned rules, and findings that keep recurring).",
+        "Rules — Gate A: the semgrep-rules check runs the factory baseline, this repo's rules and .factory/semgrep/ on changed files; a finding on a line the change added or modified fails Gate A and goes to the fixer.",
+        "Rules — Gate B: the verifier checks the diff against the Project Rules and recent reviewer findings, and names the rule a defect breaks, so it is fixed before the PR opens.",
       ],
       toolsAndModels: [
         "Implementer (:rw): Claude Opus / Grok 4.7 High / Gemini 4 Neon High",
@@ -142,6 +154,7 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace }: SdlcLiveDiagramPro
         "Strict Anthropic Generator/Evaluator separation: :ro Verifier cannot edit files or grade its own code",
         "Docker --cap-drop=ALL, no-new-privileges, pids-limit=256, non-root user + managed-settings.json denylist",
         "Fail-closed Gate B JSON verdict: any blocker/major defect or failed criterion forces rework + Gate A re-verification",
+        "Project rules and Semgrep rules are enforced here, before any PR exists (only findings the change introduces block)",
       ],
       storedAt: "Isolated git branch (factory/issue-<N>-*) + /state/state.db (gate_a_passed / gate_b_passed)",
       workspaceLabel: "Open Build & Live Pipelines",
@@ -207,6 +220,7 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace }: SdlcLiveDiagramPro
         "Every PR Pilot code fix must pass Gate A + Gate B (Independent :ro Verifier) before pushing",
         "Never auto-merges PRs labeled needs-owner-approval or with unresolved review threads / comments",
         "Recognizes passing Devin Review GitHub status checks with 0 comments and fails closed on any unresolved thread",
+        "PR Pilot fixers get the same Project Rules; every review finding, CI failure, revert and blocked PR is recorded and feeds the nightly rule learning",
       ],
       storedAt: "GitHub Pull Request, CI Check Runs & Review Threads",
       workspaceLabel: "Open Build & Open PRs",
@@ -639,6 +653,36 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace }: SdlcLiveDiagramPro
           </div>
         </div>
       </section>
+
+      {rules && (
+        <section aria-label="Rules in the pipeline" className="mt-3 rounded-2xl border border-white/[0.07] bg-surface-1 p-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-[11px] font-bold uppercase tracking-wider text-slate-300">Rules in the pipeline</h3>
+            {onOpenRules && (
+              <button type="button" className="btn" onClick={onOpenRules}>
+                Open Rules{rules.pending > 0 ? ` (${rules.pending} waiting)` : ""}
+              </button>
+            )}
+          </div>
+          <ol className="mt-2 grid gap-2 text-[12px] sm:grid-cols-2 xl:grid-cols-5">
+            {[
+              { step: "Implement & Fix", text: `Agents follow ${rules.projectRules} project rules${rules.approved ? ` (incl. ${rules.approved} learned)` : ""}` },
+              { step: "Gate A", text: `Semgrep enforces ${rules.semgrepRules} rules on the lines a change adds` },
+              { step: "Gate B", text: "Verifier rejects changes that break a project rule, naming it" },
+              { step: "PR Review · CI · Deploy", text: "Findings, CI failures, reverts and blocks are recorded as lessons" },
+              { step: "Learn (nightly)", text: `Lessons become proposed rules; you approve them${rules.pending ? ` · ${rules.pending} waiting` : ""}` },
+            ].map((item, idx) => (
+              <li key={item.step} className="rounded-lg border border-white/[0.06] bg-white/[0.02] px-2.5 py-2">
+                <div className="text-[11px] font-semibold text-blue-200">
+                  {idx + 1}. {item.step}
+                </div>
+                <div className="mt-0.5 text-slate-300">{item.text}</div>
+              </li>
+            ))}
+          </ol>
+          <p className="mt-2 text-[11px] text-slate-500">Approved rules flow back into Implement, Gate A and Gate B, closing the loop.</p>
+        </section>
+      )}
     </div>
   );
 }
