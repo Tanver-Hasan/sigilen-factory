@@ -183,9 +183,31 @@ export function planBacklog({
     });
   }
 
+  // Work that unblocks waiting issues goes first, at the priority (and phase) of the most urgent
+  // issue waiting on it, so a prerequisite is built before the issues that need it.
+  const inherited = new Map();
+  for (const w of skipped) {
+    if (w.reason !== "waiting_on_dependencies") continue;
+    const pr = getPriorityRank(w.issue.labels ?? []);
+    const ph = getPhaseRank(w.issue.labels ?? []);
+    for (const dep of w.openDeps || []) {
+      const cur = inherited.get(dep) || { priorityRank: Infinity, phaseRank: Infinity, count: 0 };
+      inherited.set(dep, { priorityRank: Math.min(cur.priorityRank, pr), phaseRank: Math.min(cur.phaseRank, ph), count: cur.count + 1 });
+    }
+  }
+  for (const e of eligible) {
+    const inh = inherited.get(e.issue.number);
+    e.unblocks = inh?.count || 0;
+    if (inh) {
+      e.priorityRank = Math.min(e.priorityRank, inh.priorityRank);
+      e.phaseRank = Math.min(e.phaseRank, inh.phaseRank);
+    }
+  }
+
   eligible.sort((a, b) => {
     if (a.phaseRank !== b.phaseRank) return a.phaseRank - b.phaseRank;
     if (a.priorityRank !== b.priorityRank) return a.priorityRank - b.priorityRank;
+    if (a.unblocks !== b.unblocks) return b.unblocks - a.unblocks;
     return a.issue.number - b.issue.number;
   });
 

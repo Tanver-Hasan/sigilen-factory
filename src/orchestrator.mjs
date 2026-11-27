@@ -48,6 +48,8 @@ import {
 import {
   createIssue,
   closeIssue,
+  editIssueBody,
+  fetchIssueForUpdate,
   closePullRequest,
   commentOnIssue,
   createPullRequest,
@@ -621,6 +623,24 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
         return { status: "already_completed", issue: issue.number };
       }
 
+      // Missing prerequisites: wait in the queue for them (built first) instead of blocking for a human.
+      const prerequisiteIssues = (Array.isArray(implJson?.blocked_by) ? implJson.blocked_by : [])
+        .map(Number)
+        .filter((n) => Number.isInteger(n) && n > 0 && n !== issue.number);
+      const missingPrerequisites = (Array.isArray(implJson?.prerequisites) ? implJson.prerequisites : []).filter((p) => p?.title);
+      if (implRes.ok && implJson?.status === "blocked" && (prerequisiteIssues.length > 0 || missingPrerequisites.length > 0)) {
+        const waitingOn = await deferForPrerequisites({
+          config,
+          repoConfig,
+          issue,
+          state,
+          reason: implJson.summary || implJson.decision_needed || "",
+          existing: prerequisiteIssues,
+          missing: missingPrerequisites,
+          log,
+        });
+        if (waitingOn.length > 0) return { status: "waiting_dependency", issue: issue.number, waitingOn };
+      }
       if (!implRes.ok || implJson?.status === "blocked") {
         const failure = implRes.ok
           ? ""
@@ -1526,6 +1546,9 @@ export async function runFactoryPass({
     "devin_review_comments",
   ]);
   void blockingActions;
+  await healBlockedIssues({ config, repoConfig, state, logger }).catch((err) =>
+    logger.warn("blocked_issue_heal_failed", { error: err instanceof Error ? err.message : String(err) })
+  );
   const deployedIssues = shepherdOutcomes.filter((outcome) => outcome.action === "deployed");
   // Work-in-progress limit: issues whose PR is open, in review, or merged but not yet deployed
   // take up room. New issues start only while there is room, so open PRs get merged and deployed
@@ -1803,4 +1826,114 @@ export async function warmDependencyStore({ config, repoConfig, logger = null, r
   warmedLockfiles.set(key, res.code === 0 ? hash : "");
   logger?.info?.("deps_prewarm", { repo: key, ok: res.code === 0 });
   return res.code === 0;
+}
+
+/** Add (or extend) the factory's "Depends on #N" block in an issue body; the scheduler reads it. */
+export function withDependencies(body, deps) {
+  const re = /<!-- factory:deps -->([\s\S]*?)<!-- \/factory:deps -->/;
+  const existing = [...String(re.exec(String(body || ""))?.[1] || "").matchAll(/#(\d+)/g)].map((m) => Number(m[1]));
+  const all = [...new Set([...existing, ...deps])].sort((a, b) => a - b);
+  const block = `<!-- factory:deps -->\n${all.map((n) => `Depends on #${n}`).join("\n")}\n<!-- /factory:deps -->`;
+  return re.test(String(body || "")) ? String(body).replace(re, block) : `${String(body || "").trimEnd()}\n\n${block}`;
+}
+
+/**
+ * An issue that needs other work first waits in the queue instead of being blocked: missing work gets
+ * its own issue, the dependency is declared in the issue body (so the scheduler holds it back and builds
+ * the prerequisites first), and it is picked up again automatically once they are closed.
+ */
+export async function deferForPrerequisites({ config, repoConfig, issue, state, reason = "", existing = [], missing = [], log = null }) {
+  const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+  const { owner, name } = repoConfig;
+  const keepLabels = (issue.labels || []).filter((l) => !String(l).startsWith("factory:") && l !== config.labels.needsApproval);
+  const created = [];
+  for (const p of missing.slice(0, 3)) {
+    const made = await createIssue(owner, name, {
+      title: String(p.title).slice(0, 200),
+      body: `${String(p.body || "").trim()}\n\nNeeded by #${issue.number}: the factory found this must land first.`,
+      labels: [...new Set([...keepLabels, config.labels.queued])],
+    }).catch(() => null);
+    if (made?.number) created.push(made.number);
+  }
+  const waitingOn = [...new Set([...existing, ...created])];
+  if (waitingOn.length === 0) return [];
+  const current = await fetchIssueForUpdate(owner, name, issue.number).catch(() => null);
+  if (current) await editIssueBody(owner, name, issue.number, withDependencies(current.body, waitingOn)).catch(() => {});
+  const item = state.getItem(repoFull, issue.number);
+  if (item?.draftPr && item?.prNumber) {
+    await closePullRequest(owner, name, item.prNumber, "Closing this factory draft: the issue is waiting for prerequisites.").catch(() => {});
+  }
+  await editIssueLabels(owner, name, issue.number, { add: [config.labels.queued], remove: [config.labels.inProgress, config.labels.blocked] }).catch(() => {});
+  const list = waitingOn.map((n) => `#${n}`).join(", ");
+  const why = String(reason || "").replace(/\s+/g, " ").trim().slice(0, 600);
+  await commentOnIssue(
+    owner,
+    name,
+    issue.number,
+    `### Waiting for prerequisites\n\nThis issue needs ${list} first${why ? `: ${why}` : "."}\n\n${
+      created.length ? `Opened ${created.map((n) => `#${n}`).join(", ")} for the missing work. ` : ""
+    }The factory builds the prerequisites first and picks this issue up again automatically once they are closed.`
+  ).catch(() => {});
+  if (config?.runtime?.stateFile) {
+    new LessonsAndEvalsStore(path.join(path.dirname(config.runtime.stateFile), "lessons.json")).addLesson(repoFull, {
+      source: "dependency",
+      rule: `Issue #${issue.number} needed ${list} first but did not declare it; plans must list dependencies (Depends on #N).`,
+      issueNumber: issue.number,
+    });
+  }
+  state.resetItem(repoFull, issue.number);
+  state.upsertItem(repoFull, issue.number, {
+    repo: repoFull,
+    issueNumber: issue.number,
+    title: issue.title || "",
+    stage: "waiting_dependency",
+    waitingOn,
+    reason: `Waiting for ${list}${why ? `: ${why}` : ""}`.slice(0, 2000),
+  });
+  log?.info?.("issue_waiting_on_prerequisites", { issue: issue.number, waitingOn, created });
+  return waitingOn;
+}
+
+const DEPENDENCY_PHRASE = /\b(requires?|depends? on|blocked (?:on|by)|prerequisite|needs? #|not (?:yet )?(?:implemented|merged|on (?:origin\/)?main|in (?:origin\/)?main)|cannot be implemented|does not exist (?:yet|on main))\b/i;
+
+/**
+ * Self-heal blocked issues: ones blocked only because other open issues have not landed become
+ * waiting-on-dependency issues, and ones blocked with the prompt's placeholder text (a factory bug,
+ * not a real reason) go back in the queue. At most `limit` per pass; each item is inspected once.
+ */
+export async function healBlockedIssues({ config, repoConfig, state, logger = null, limit = 10, issueStates = fetchIssueStates }) {
+  const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+  const candidates = (state.listItems?.() || [])
+    .filter((it) => it.repo === repoFull && it.stage === "blocked" && !it.prNumber && !it.healInspected)
+    .slice(0, limit);
+  const healed = [];
+  for (const it of candidates) {
+    state.upsertItem(repoFull, it.issueNumber, { healInspected: true });
+    const reason = String(it.reason || "");
+    if (/^\s*One concise paragraph describing/.test(reason)) {
+      await editIssueLabels(repoConfig.owner, repoConfig.name, it.issueNumber, { add: [config.labels.queued], remove: [config.labels.blocked] }).catch(() => {});
+      await commentOnIssue(repoConfig.owner, repoConfig.name, it.issueNumber, "### Back in the queue\n\nThis issue was blocked with placeholder text instead of a real reason (a factory bug, now fixed). Retrying it.").catch(() => {});
+      state.resetItem(repoFull, it.issueNumber);
+      healed.push({ issue: it.issueNumber, action: "requeued" });
+      continue;
+    }
+    if (!DEPENDENCY_PHRASE.test(reason)) continue;
+    const refs = [...new Set([...reason.matchAll(/#(\d+)\b/g)].map((m) => Number(m[1])).filter((n) => n !== it.issueNumber))].slice(0, 6);
+    if (refs.length === 0) continue;
+    const states = await issueStates(repoConfig.owner, repoConfig.name, refs).catch(() => new Map());
+    const open = refs.filter((n) => (states.get ? states.get(n) : states[n]) === "OPEN");
+    if (open.length === 0) continue;
+    await deferForPrerequisites({
+      config,
+      repoConfig,
+      issue: { number: it.issueNumber, title: it.title || "", labels: it.labels || [] },
+      state,
+      reason: reason.replace(/^### Factory Blocked\s*/i, ""),
+      existing: open,
+      log: logger,
+    });
+    healed.push({ issue: it.issueNumber, action: "waiting_dependency", waitingOn: open });
+  }
+  if (healed.length) logger?.info?.("blocked_issues_healed", { repo: repoFull, healed });
+  return healed;
 }

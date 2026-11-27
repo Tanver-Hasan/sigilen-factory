@@ -50,9 +50,15 @@ End your response with a single fenced JSON block matching this exact schema:
   "tests_added": ["relative/path/to/file.test.ts"],
   "decision_needed": "Only when status is needs_owner_approval or blocked; otherwise empty string",
   "follow_ups": ["Optional out-of-scope or manual/live-production items noticed"],
-  "split_off": [{ "title": "Follow-up work you deliberately left out to keep this PR small", "body": "What remains, with files and acceptance criteria" }]
+  "split_off": [{ "title": "Follow-up work you deliberately left out to keep this PR small", "body": "What remains, with files and acceptance criteria" }],
+  "blocked_by": [1090],
+  "prerequisites": [{ "title": "Missing work that must land first, when no issue covers it", "body": "What it is, files and acceptance criteria" }]
 }
 ```
+**Missing prerequisites.** If this issue cannot be built because other work must land first (a feature, table,
+flag or API that is not on `origin/main` yet), do not implement that other work here. Set `status: "blocked"`,
+list the open issues that provide it in `blocked_by`, and describe any missing work that has no issue in
+`prerequisites`. The factory builds those first and picks this issue up again automatically once they land.
 **Keep the PR small.** Aim for under ~800 changed lines and ~20 files: small PRs are verified, reviewed and merged far
 faster and rarely conflict. If the issue genuinely needs more, implement the first coherent, shippable part (with its
 tests) and list the rest in `split_off`; the factory opens each entry as a new issue linked to this one.

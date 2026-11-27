@@ -184,6 +184,19 @@ Set a **read-only** Cloudflare token (`CLOUDFLARE_READONLY_API_TOKEN` + `CLOUDFL
   worker containers. Interrupted work resumes on boot from checkpoints.
 - **Lead time:** `GET /api/metrics/lead-time` (and the Evals view) shows p50/p90 per stage, start to deploy.
 
+## Dependencies and prerequisites
+
+- **Declared dependencies** (`## Dependencies`, `Depends on #N`, `Blocked by #N` in an issue body, or GitHub's
+  blocked-by links) hold an issue back until those issues are closed.
+- **Prerequisites first:** an issue that others are waiting on is scheduled ahead of other work, at the priority
+  of the most urgent issue waiting on it.
+- **Discovered mid-build:** when the implementer finds that other work must land first, it reports it
+  (`blocked_by`, or `prerequisites` for work with no issue yet). The factory opens issues for the missing work,
+  adds `Depends on #N` to the issue, keeps it queued and resumes it automatically once the prerequisites close,
+  instead of blocking it for a human.
+- **Self-heal:** issues already blocked only because an open issue has not landed are converted to waiting the same
+  way, once each.
+
 ## Rule checks (Semgrep)
 
 Gate A runs [Semgrep Community Edition](https://semgrep.dev) (LGPL-2.1, pinned in the worker image) on the
