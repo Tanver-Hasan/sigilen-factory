@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { removeWorktreeSandbox } from "./drivers/sbx.mjs";
 import { runCmd, runCmdOrThrow } from "./exec.mjs";
 
 const worktreeRefCounts = new Map();
@@ -118,12 +119,14 @@ export async function ensureBaseRepo(reposDir, repoConfig) {
   return basePath;
 }
 
-export async function createIssueWorktree({ reposDir, worktreesDir, repoConfig, issueNumber, title }) {
+export async function createIssueWorktree({ reposDir, worktreesDir, repoConfig, issueNumber, title, variant = "" }) {
   const basePath = await ensureBaseRepo(reposDir, repoConfig);
   fs.mkdirSync(worktreesDir, { recursive: true });
 
-  const branch = buildBranchName(issueNumber, title);
-  const worktreePath = path.join(worktreesDir, `${repoConfig.name}-issue-${issueNumber}`);
+  // `variant` gives a parallel attempt (implementer race) its own branch and checkout.
+  const suffix = variant ? `-${variant}` : "";
+  const branch = `${buildBranchName(issueNumber, title)}${suffix}`;
+  const worktreePath = path.join(worktreesDir, `${repoConfig.name}-issue-${issueNumber}${suffix}`);
   const baseRef = `origin/${repoConfig.defaultBranch}`;
 
   const refKey = path.resolve(worktreePath);
@@ -132,8 +135,15 @@ export async function createIssueWorktree({ reposDir, worktreesDir, repoConfig, 
   if (fs.existsSync(worktreePath)) {
     await ensureWorkerOwnership(worktreePath);
     acquireRef();
-    // Resume existing worktree cleanly if present
-    return { basePath, worktreePath, branch, resumed: true };
+    // Resume existing worktree cleanly if present (keeping its branch even if the issue title changed)
+    const head = await runCmd("git", ["-C", worktreePath, "rev-parse", "--abbrev-ref", "HEAD"]);
+    const currentBranch = head.code === 0 ? head.stdout.trim() : "";
+    return {
+      basePath,
+      worktreePath,
+      branch: currentBranch && currentBranch !== "HEAD" ? currentBranch : branch,
+      resumed: true,
+    };
   }
 
   // Check if branch already exists on origin (e.g. PR shepherd resuming)
@@ -158,6 +168,14 @@ export async function createIssueWorktree({ reposDir, worktreesDir, repoConfig, 
   return { basePath, worktreePath, branch, resumed: false };
 }
 
+/** Drop this worker's hold on a worktree but keep it on disk (paused work resumes from it later). */
+export function releaseIssueWorktree(worktreePath) {
+  const refKey = path.resolve(String(worktreePath || ""));
+  const remaining = (worktreeRefCounts.get(refKey) || 0) - 1;
+  if (remaining > 0) worktreeRefCounts.set(refKey, remaining);
+  else worktreeRefCounts.delete(refKey);
+}
+
 export async function removeIssueWorktree(basePath, worktreePath, { force = false, logger = null } = {}) {
   if (!worktreePath) return { removed: false, reason: "missing_path" };
   const refKey = path.resolve(worktreePath);
@@ -172,6 +190,12 @@ export async function removeIssueWorktree(basePath, worktreePath, { force = fals
   } else {
     worktreeRefCounts.delete(refKey);
   }
+  if (process.env.FACTORY_EXECUTION_MODE === "sbx") {
+    // The worktree's sandbox goes with it (sandboxes otherwise persist after the agent exits).
+    await removeWorktreeSandbox(worktreePath).catch((err) =>
+      logger?.warn("sbx_sandbox_remove_failed", { worktreePath, error: err instanceof Error ? err.message : String(err) })
+    );
+  }
   if (!fs.existsSync(worktreePath)) return { removed: false, reason: "not_found" };
   await runCmd("git", ["-C", basePath, "worktree", "remove", "--force", worktreePath], {
     timeoutMs: 60_000,
@@ -180,10 +204,24 @@ export async function removeIssueWorktree(basePath, worktreePath, { force = fals
   return { removed: true };
 }
 
+/**
+ * Resolve the commit a worktree's changes should be measured against: its merge-base with
+ * `baseRef`. Diffing against the moving `origin/<default>` tip would report every upstream commit
+ * that landed after the branch was cut as a change made by this branch (wrong merge-policy inputs,
+ * false gate-integrity blocks, unstable checkpoint hashes). While a merge of the base branch is in
+ * progress, MERGE_HEAD joins the computation so freshly merged upstream changes stay out too.
+ */
+export async function resolveDiffBase(worktreePath, baseRef) {
+  const mergeHead = await runCmd("git", ["-C", worktreePath, "rev-parse", "-q", "--verify", "MERGE_HEAD"]);
+  const heads = mergeHead.code === 0 ? ["HEAD", "MERGE_HEAD"] : ["HEAD"];
+  const res = await runCmd("git", ["-C", worktreePath, "merge-base", baseRef, ...heads]);
+  return (res.code === 0 && res.stdout.trim().split("\n")[0]) || baseRef;
+}
+
 export async function getDiffSummary(worktreePath, defaultBranch = "main") {
-  const base = `origin/${defaultBranch}`;
   // Stage untracked files with intent-to-add so diff includes newly created files
   await runCmd("git", ["-C", worktreePath, "add", "-N", "."]);
+  const base = await resolveDiffBase(worktreePath, `origin/${defaultBranch}`);
 
   const filesRes = await runCmdOrThrow("git", ["-C", worktreePath, "diff", "--name-only", base]);
   const changedFiles = filesRes.stdout
@@ -203,6 +241,7 @@ export async function getDiffSummary(worktreePath, defaultBranch = "main") {
 
   const diffRes = await runCmdOrThrow("git", ["-C", worktreePath, "diff", base], {
     timeoutMs: 60_000,
+    maxCaptureBytes: 32 * 1024 * 1024,
   });
   const maxDiffChars = 80_000;
   const diff =
@@ -210,7 +249,8 @@ export async function getDiffSummary(worktreePath, defaultBranch = "main") {
       ? `${diffRes.stdout.slice(0, maxDiffChars)}\n... [diff truncated at ${maxDiffChars} chars]`
       : diffRes.stdout;
 
-  return { changedFiles, linesChanged, diff };
+  // `diff` is the prompt-sized excerpt; `scanDiff` is the full diff for the deterministic secret scan.
+  return { changedFiles, linesChanged, diff, scanDiff: diffRes.stdout };
 }
 
 export async function commitAndPush(worktreePath, branch, commitMessage) {

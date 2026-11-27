@@ -5,7 +5,7 @@ import { createLogger } from "../logger.mjs";
 import { loadBacklogPlan, runFactoryPass } from "../orchestrator.mjs";
 import { selectModelTier } from "../scheduler.mjs";
 import { shepherdOpenPrs } from "../shepherd.mjs";
-import { StateStore } from "../state.mjs";
+import { openStateStore } from "../state.mjs";
 
 export const planEpicTool = defineTool({
   name: "plan_epic",
@@ -71,7 +71,7 @@ export const shepherdPrsTool = defineTool({
   async run({ data, step, log }) {
     const config = loadConfig();
     const repoConfig = getRepoConfig(config, data.repo);
-    const state = new StateStore(config.runtime.stateFile);
+    const state = openStateStore(config.runtime.stateFile);
     const logger = createLogger({ service: "verifyx-factory-flue", tool: "shepherd_prs" });
 
     log.info(`Shepherding open factory PRs in ${repoConfig.owner}/${repoConfig.name}`);
@@ -102,7 +102,7 @@ export const runFactoryPassTool = defineTool({
   async run({ data, step, log }) {
     const config = loadConfig();
     const repoConfig = getRepoConfig(config, data.repo);
-    const state = new StateStore(config.runtime.stateFile);
+    const state = openStateStore(config.runtime.stateFile);
     const logger = createLogger({ service: "verifyx-factory-flue", tool: "run_factory_pass" });
 
     log.info(
@@ -140,7 +140,7 @@ export const factoryStatusTool = defineTool({
   input: v.object({}),
   async run() {
     const config = loadConfig();
-    const state = new StateStore(config.runtime.stateFile);
+    const state = openStateStore(config.runtime.stateFile);
     return {
       output: {
         executionMode: config.runtime.executionMode,

@@ -59,28 +59,27 @@ test("a stored Devin review only clears the commit it reviewed", () => {
   assert.equal(next.status, "pending");
 });
 
-test("a passing Devin Review GitHub status context with no comments clears the PR", () => {
+test("a passing Devin Review check run with no comments clears the PR; a bare commit status does not", () => {
+  const withContexts = (nodes) => ({
+    headRefOid: head,
+    reviewThreads: { nodes: [] },
+    reviews: { nodes: [] },
+    commits: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes } } } }] },
+  });
   const clear = assessDevinReview({
-    pr: {
-      headRefOid: head,
-      reviewThreads: { nodes: [] },
-      reviews: { nodes: [] },
-      commits: {
-        nodes: [
-          {
-            commit: {
-              statusCheckRollup: {
-                contexts: {
-                  nodes: [{ context: "Devin Review", state: "SUCCESS" }],
-                },
-              },
-            },
-          },
-        ],
-      },
-    },
+    pr: withContexts([
+      { name: "Devin Review", status: "COMPLETED", conclusion: "SUCCESS", app: "devin-ai-integration" },
+    ]),
   });
   assert.equal(clear.status, "clear");
+
+  const spoofedStatus = assessDevinReview({ pr: withContexts([{ context: "Devin Review", state: "SUCCESS" }]) });
+  assert.equal(spoofedStatus.status, "pending", "any token with status write access could post this");
+
+  const otherApp = assessDevinReview({
+    pr: withContexts([{ name: "Devin Review", status: "COMPLETED", conclusion: "SUCCESS", app: "random-ci" }]),
+  });
+  assert.equal(otherApp.status, "pending");
 
   const pending = assessDevinReview({
     pr: {

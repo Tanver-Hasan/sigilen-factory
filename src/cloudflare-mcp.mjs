@@ -352,6 +352,7 @@ function rememberSession(session) {
   }
 }
 
+/** @param {{ redirectUri?: string, fetchImpl?: typeof fetch }} [options] */
 export async function startCloudflareMcpOAuth({ redirectUri, fetchImpl = fetch } = {}) {
   if (!redirectUri || !/^https?:\/\//.test(redirectUri)) {
     return { ok: false, error: "Cloudflare sign-in needs an http(s) callback URL." };
@@ -388,6 +389,7 @@ export async function startCloudflareMcpOAuth({ redirectUri, fetchImpl = fetch }
   return { ok: true, url: url.toString() };
 }
 
+/** @param {{ code?: string, state?: string, fetchImpl?: typeof fetch }} [options] */
 export async function completeCloudflareMcpOAuth({ code, state, fetchImpl = fetch } = {}) {
   const session = oauthSessions.get(String(state || ""));
   if (!session || !code) {

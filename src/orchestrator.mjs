@@ -3,6 +3,7 @@ import path from "node:path";
 import { sendFactoryAlert } from "./alerts.mjs";
 import { renderPrompt } from "./config.mjs";
 import { buildContextPack } from "./context-pack.mjs";
+import { runCmd } from "./exec.mjs";
 import { invokeAgent, selectDistributedDrivers } from "./drivers/index.mjs";
 import {
   finishIssuePipeline,
@@ -43,24 +44,31 @@ import {
 } from "./gates.mjs";
 import {
   closeIssue,
+  closePullRequest,
   commentOnIssue,
   createPullRequest,
   editIssueLabels,
+  editPullRequestBody,
   fetchEpicWithSubIssues,
   fetchIssueComments,
   fetchIssueStates,
   fetchOpenEpics,
   fetchOpenIssuesByLabel,
   fetchSingleIssue,
+  markPullRequestReady,
 } from "./github.mjs";
 import { extractLessonMetadata, LessonsAndEvalsStore } from "./lessons.mjs";
 import { checkIssueReadiness, clarifyUnclearIssue } from "./planner.mjs";
 import { parseDependencies, planBacklog, selectModelTier } from "./scheduler.mjs";
+import { raceAttempts } from "./race.mjs";
+import { scanDiffSecurity } from "./security-gate.mjs";
 import { shepherdOpenPrs } from "./shepherd.mjs";
+import { isTrustedAuthor, sanitizeUntrustedText } from "./untrusted-text.mjs";
 import {
   commitAndPush,
   createIssueWorktree,
   getDiffSummary,
+  releaseIssueWorktree,
   removeIssueWorktree,
 } from "./worktree.mjs";
 
@@ -227,7 +235,12 @@ export function deployFreesCapacity(outcomes = []) {
 }
 
 export async function processSingleIssue({ config, repoConfig, epic, issue, state, logger }) {
+  // Strip text GitHub hides from humans but agents read in full (prompt-injection carrier).
+  issue = { ...issue, body: sanitizeUntrustedText(issue.body) };
+  if (epic) epic = { ...epic, body: sanitizeUntrustedText(epic.body) };
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+  const commitMsg = `${issue.title.slice(0, 72)}\n\nCloses #${issue.number}`;
+  const prTitle = `${issue.title} (#${issue.number})`;
   const log = logger.child({ repo: repoFull, issue: issue.number });
   const priorState = state.getItem(repoFull, issue.number);
   const lessonsStore = new LessonsAndEvalsStore(
@@ -238,6 +251,19 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
   let gateBCyclesUsed = 0;
   let gateBDefectsCaught = 0;
   let keepPipelineUntilDeploy = false;
+  let keepWorktree = false;
+
+  // Rate-limit pauses keep the worktree so the resumed run continues from the partial
+  // changes (see resolveResumeStage) instead of discarding them.
+  const pauseForRateLimit = async () => {
+    keepWorktree = true;
+    log.warn("issue_paused_rate_limit");
+    await editIssueLabels(repoConfig.owner, repoConfig.name, issue.number, {
+      remove: [config.labels.inProgress],
+    });
+    state.upsertItem(repoFull, issue.number, { stage: "paused_rate_limit" });
+    return { status: "rate_limited", issue: issue.number };
+  };
 
   const readiness = checkIssueReadiness(issue);
   if (!readiness.ready) {
@@ -245,12 +271,42 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
   }
 
   log.info("issue_claim", { title: issue.title, labels: issue.labels });
+  state.markStage(repoFull, issue.number, "claimedAt");
+  let draftPrNumber = priorState?.draftPr && priorState?.prNumber ? priorState.prNumber : null;
+  // Push Gate-A-verified work as a draft PR so GitHub CI runs while Gate B reviews it. The
+  // deterministic secret/supply-chain scan runs first, so nothing unscanned leaves the sandbox.
+  const publishEarlyDraft = async (summary) => {
+    if (process.env.FACTORY_EARLY_DRAFT_PR === "false" || !summary) return;
+    const scan = scanDiffSecurity({
+      diff: summary.scanDiff ?? summary.diff,
+      changedFiles: summary.changedFiles,
+      issueLabels: issue.labels,
+    });
+    if (!scan.passed) return;
+    try {
+      await commitAndPush(wt.worktreePath, wt.branch, commitMsg);
+      if (!draftPrNumber) {
+        const draft = await createPullRequest(repoConfig.owner, repoConfig.name, {
+          base: repoConfig.defaultBranch,
+          head: wt.branch,
+          title: prTitle,
+          body: `Closes #${issue.number}\n\n_Draft: Gate A passed. Independent verification (Gate B) is running while CI checks this branch._`,
+          draft: true,
+        });
+        draftPrNumber = draft.number;
+        state.upsertItem(repoFull, issue.number, { prNumber: draft.number, prUrl: draft.url, draftPr: true });
+        log.info("early_draft_pr_opened", { pr: draft.number });
+      }
+    } catch (err) {
+      log.warn("early_draft_pr_failed", { error: err instanceof Error ? err.message : String(err) });
+    }
+  };
   await editIssueLabels(repoConfig.owner, repoConfig.name, issue.number, {
     add: [config.labels.inProgress],
     remove: [config.labels.queued],
   });
 
-  const wt = await createIssueWorktree({
+  let wt = await createIssueWorktree({
     reposDir: config.runtime.reposDir,
     worktreesDir: config.runtime.worktreesDir,
     repoConfig,
@@ -326,6 +382,7 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
 
   try {
     let implJson = priorState?.implSummary ? { status: "completed", summary: priorState.implSummary } : null;
+    let racedGateA = null;
 
     if (resumeStage === "implementing") {
       // Phase 1-2 Auto-Clarify: if the issue failed readiness checks, ask the Frontier Research & Plan Agent to clarify & update instructions first
@@ -404,7 +461,9 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
         const comments = await fetchIssueComments(repoConfig.owner, repoConfig.name, issue.number, 10);
         if (comments.length > 0) {
           const formatted = comments
-            .map((c) => `**@${c.author}** (${c.createdAt.slice(0, 19)}):\n${c.body.slice(0, 1500)}`)
+            // Only owners, members, collaborators (and allowlisted bots) may steer the implementer.
+            .filter((c) => isTrustedAuthor({ login: c.author, association: c.authorAssociation }, config.reviewBots || []))
+            .map((c) => `**@${c.author}** (${c.createdAt.slice(0, 19)}):\n${sanitizeUntrustedText(c.body).slice(0, 1500)}`)
             .join("\n\n---\n\n");
           commentsBlock = `\n\n## Recent Issue Comments & Owner Decisions\n${formatted}`;
         }
@@ -436,25 +495,46 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
         ISSUE_BODY: `${issue.body || "(no description)"}${commentsBlock}`,
       });
 
-      const implRes = await invokeAgent({
-        config,
-        state,
-        logger: log,
-        role: "implementer",
-        tier,
-        prompt: implPrompt,
-        worktreePath: wt.worktreePath,
-        baseRepoPath: wt.basePath,
-        readOnly: false,
-        onDriverStart: ({ driver, model, role }) =>
-          updateIssuePipeline(repoFull, issue.number, {
-            phase: "implementing",
-            activeDriver: driver,
-            activeModel: model || "default",
-            activeRole: role,
-            currentStep: `Implementer (${driver}${model ? `/${model}` : ""}) writing code`,
-          }),
-      });
+      const raceDrivers = selectRaceDrivers({ config, state, tier });
+      let implRes;
+      if (raceDrivers) {
+        updateIssuePipeline(repoFull, issue.number, {
+          phase: "implementing",
+          activeDriver: raceDrivers.join(" vs "),
+          currentStep: `Implementer race (${raceDrivers.join(" vs ")}): first to pass Gate A wins`,
+        });
+        const raced = await raceImplementers({ config, repoConfig, issue, wt, tier, prompt: implPrompt, state, log, drivers: raceDrivers });
+        implRes = raced.implRes;
+        racedGateA = raced.gateA;
+        if (raced.wt !== wt) {
+          wt = raced.wt;
+          state.upsertItem(repoFull, issue.number, { branch: wt.branch, worktreePath: wt.worktreePath });
+        }
+      } else {
+        implRes = await invokeAgent({
+          config,
+          state,
+          logger: log,
+          role: "implementer",
+          tier,
+          prompt: implPrompt,
+          worktreePath: wt.worktreePath,
+          baseRepoPath: wt.basePath,
+          readOnly: false,
+          onDriverStart: ({ driver, model, role }) =>
+            updateIssuePipeline(repoFull, issue.number, {
+              phase: "implementing",
+              activeDriver: driver,
+              activeModel: model || "default",
+              activeRole: role,
+              currentStep: `Implementer (${driver}${model ? `/${model}` : ""}) writing code`,
+            }),
+        });
+      }
+      if (implRes.driver === "claude" && implRes.sessionId) {
+        // Fixers resume this session (`claude --resume`) instead of re-reading the repo cold.
+        state.upsertItem(repoFull, issue.number, { claudeSessionId: implRes.sessionId });
+      }
 
       if (implRes.driver) {
         state.upsertItem(repoFull, issue.number, {
@@ -463,14 +543,7 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
         });
       }
 
-      if (implRes.rateLimited) {
-        log.warn("issue_paused_rate_limit");
-        await editIssueLabels(repoConfig.owner, repoConfig.name, issue.number, {
-          remove: [config.labels.inProgress],
-        });
-        state.upsertItem(repoFull, issue.number, { stage: "paused_rate_limit" });
-        return { status: "rate_limited", issue: issue.number };
-      }
+      if (implRes.rateLimited) return await pauseForRateLimit();
 
       implJson = extractFinalJson(implRes.stdout);
       if (implJson?.status === "needs_owner_approval") {
@@ -539,6 +612,7 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
         implCompleted: true,
         implSummary: implJson?.summary || "",
       });
+      state.markStage(repoFull, issue.number, "implementedAt");
     }
 
     // Closed-loop Gate A -> Gate B verification cycles
@@ -558,10 +632,11 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
         resumeStage === "gate_b_rework" &&
         Boolean(priorState?.gateBVerdict && typeof priorState.gateBVerdict === "object");
       let gateAPassed = reuseCachedGateA;
+      let retryCheck = null;
 
       for (let fixAttempt = 0; !reuseCachedGateA && fixAttempt <= config.budgets.maxFixRetries; fixAttempt++) {
         diffSummary = await getDiffSummary(wt.worktreePath, repoConfig.defaultBranch);
-        gateA = await runGateA({
+        const gateAArgs = {
           config,
           repoConfig,
           issue,
@@ -570,7 +645,22 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
           changedFiles: diffSummary.changedFiles,
           logger: log,
           cycle: verifyCycle,
-        });
+        };
+        if (racedGateA) {
+          // The winning race attempt already passed Gate A on this exact tree.
+          gateA = racedGateA;
+          racedGateA = null;
+        } else if (fixAttempt > 0 && retryCheck) {
+          // Re-run the check the fixer worked on first (fail fast); only when it passes,
+          // run the remaining checks once on the same tree.
+          gateA = await runGateA({ ...gateAArgs, onlyChecks: [retryCheck] });
+          if (gateA.passed) {
+            const rest = await runGateA({ ...gateAArgs, skipChecks: [retryCheck] });
+            gateA = { passed: rest.passed, results: [...gateA.results, ...rest.results] };
+          }
+        } else {
+          gateA = await runGateA(gateAArgs);
+        }
 
         if (gateA.passed) {
           gateAPassed = true;
@@ -580,6 +670,7 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
         if (fixAttempt === config.budgets.maxFixRetries) break;
 
         const failedStep = gateA.results.find((r) => !r.passed);
+        retryCheck = (repoConfig.gateACommands ?? []).some((c) => c.name === failedStep?.name) ? failedStep.name : null;
         gateARetriesUsed += 1;
         if (failedStep?.name) {
           lessonsStore.addLesson(repoFull, {
@@ -618,6 +709,7 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
           role: "fixer",
           tier: "fast",
           prompt: fixPrompt,
+          resumeSessionId: state.getItem(repoFull, issue.number)?.claudeSessionId || null,
           worktreePath: wt.worktreePath,
           baseRepoPath: wt.basePath,
           readOnly: false,
@@ -631,13 +723,7 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
             }),
         });
 
-        if (fixRes.rateLimited) {
-          await editIssueLabels(repoConfig.owner, repoConfig.name, issue.number, {
-            remove: [config.labels.inProgress],
-          });
-          state.upsertItem(repoFull, issue.number, { stage: "paused_rate_limit" });
-          return { status: "rate_limited", issue: issue.number };
-        }
+        if (fixRes.rateLimited) return await pauseForRateLimit();
 
         const parsedFix = extractFinalJson(fixRes.stdout || "");
         const fixSummary = String(
@@ -695,6 +781,9 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
           },
         });
 
+        state.markStage(repoFull, issue.number, "gateAPassedAt");
+        await publishEarlyDraft(diffSummary);
+
         // Gate B: Independent read-only Verifier
         updateIssuePipeline(repoFull, issue.number, {
           phase: "gate_b",
@@ -714,15 +803,10 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
           implementerDriver: state.getItem(repoFull, issue.number)?.lastDriver || config.runtime.implementerDriver,
         });
 
-        if (gateB.rateLimited) {
-          await editIssueLabels(repoConfig.owner, repoConfig.name, issue.number, {
-            remove: [config.labels.inProgress],
-          });
-          state.upsertItem(repoFull, issue.number, { stage: "paused_rate_limit" });
-          return { status: "rate_limited", issue: issue.number };
-        }
+        if (gateB.rateLimited) return await pauseForRateLimit();
 
         if (gateB.passed) {
+          state.markStage(repoFull, issue.number, "gateBPassedAt");
           state.upsertItem(repoFull, issue.number, {
             gateBVerdict: null,
             gateBDiffHash: null,
@@ -819,6 +903,7 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
         role: "fixer",
         tier,
         prompt: reworkPrompt,
+        resumeSessionId: state.getItem(repoFull, issue.number)?.claudeSessionId || null,
         worktreePath: wt.worktreePath,
         baseRepoPath: wt.basePath,
         readOnly: false,
@@ -832,13 +917,7 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
           }),
       });
 
-      if (reworkRes.rateLimited) {
-        await editIssueLabels(repoConfig.owner, repoConfig.name, issue.number, {
-          remove: [config.labels.inProgress],
-        });
-        state.upsertItem(repoFull, issue.number, { stage: "paused_rate_limit" });
-        return { status: "rate_limited", issue: issue.number };
-      }
+      if (reworkRes.rateLimited) return await pauseForRateLimit();
 
       const parsedRework = extractFinalJson(reworkRes.stdout || "");
       const reworkSummary = String(
@@ -859,7 +938,6 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
       phase: "creating_pr",
       currentStep: "Committing branch, pushing & opening PR",
     });
-    const commitMsg = `${issue.title.slice(0, 72)}\n\nCloses #${issue.number}`;
     await commitAndPush(wt.worktreePath, wt.branch, commitMsg);
 
     const prBody = [
@@ -877,15 +955,25 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
       .filter((l) => l !== null && l !== undefined)
       .join("\n");
 
-    const pr = await createPullRequest(repoConfig.owner, repoConfig.name, {
-      base: repoConfig.defaultBranch,
-      head: wt.branch,
-      title: `${issue.title} (#${issue.number})`,
-      body: prBody,
-    });
+    let pr;
+    if (draftPrNumber) {
+      // The draft has been running CI during Gate B: publish the final body and mark it ready.
+      await editPullRequestBody(repoConfig.owner, repoConfig.name, draftPrNumber, prBody);
+      await markPullRequestReady(repoConfig.owner, repoConfig.name, draftPrNumber);
+      pr = { number: draftPrNumber, url: state.getItem(repoFull, issue.number)?.prUrl || "" };
+    } else {
+      pr = await createPullRequest(repoConfig.owner, repoConfig.name, {
+        base: repoConfig.defaultBranch,
+        head: wt.branch,
+        title: prTitle,
+        body: prBody,
+      });
+    }
 
+    state.markStage(repoFull, issue.number, "prReadyAt");
     state.upsertItem(repoFull, issue.number, {
       stage: "pr_open",
+      draftPr: false,
       prNumber: pr.number,
       prUrl: pr.url,
       verifierPassed: true,
@@ -919,8 +1007,101 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
     return { status: "pr_open", issue: issue.number, prNumber: pr.number, prUrl: pr.url };
   } finally {
     if (!keepPipelineUntilDeploy) finishIssuePipeline(repoFull, issue.number);
-    await removeIssueWorktree(wt.basePath, wt.worktreePath);
+    if (keepWorktree) releaseIssueWorktree(wt.worktreePath);
+    else await removeIssueWorktree(wt.basePath, wt.worktreePath);
   }
+}
+
+/**
+ * Drivers for a best-of-2 implementer race, or null when racing does not apply. Races run for
+ * the tiers in FACTORY_RACE_TIERS (default: high, i.e. P0/P1/security) when two distinct healthy
+ * providers are available.
+ */
+export function selectRaceDrivers({ config, state, tier }) {
+  const tiers = String(process.env.FACTORY_RACE_TIERS ?? "high")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!tiers.includes(tier)) return null;
+  const { healthyPool } = selectDistributedDrivers({ config, state, count: 1, role: "implementer" });
+  const primary = config.runtime.implementerDriver;
+  const alt = healthyPool.find((d) => d !== primary);
+  return alt && healthyPool.includes(primary) ? [primary, alt] : null;
+}
+
+/**
+ * Two implementers on different providers work the same issue in separate worktrees; the first
+ * whose work passes Gate A wins and the other is aborted. Wall-clock time is the faster attempt.
+ */
+async function raceImplementers({ config, repoConfig, issue, wt, tier, prompt, state, log, drivers }) {
+  const altWt = await createIssueWorktree({
+    reposDir: config.runtime.reposDir,
+    worktreesDir: config.runtime.worktreesDir,
+    repoConfig,
+    issueNumber: issue.number,
+    title: issue.title,
+    variant: "alt",
+  });
+  const worktrees = [wt, altWt];
+  const attempt = (attemptWt, driver) => async (signal) => {
+    const attemptConfig = { ...config, runtime: { ...config.runtime, implementerDriver: driver, implementerFailover: "" } };
+    const implRes = await invokeAgent({
+      config: attemptConfig,
+      state,
+      logger: log,
+      role: "implementer",
+      tier,
+      prompt,
+      worktreePath: attemptWt.worktreePath,
+      baseRepoPath: attemptWt.basePath,
+      readOnly: false,
+      signal,
+    });
+    let gateA = null;
+    const json = extractFinalJson(implRes.stdout);
+    if (implRes.ok && !signal.aborted && (!json?.status || json.status === "completed")) {
+      const diff = await getDiffSummary(attemptWt.worktreePath, repoConfig.defaultBranch);
+      if (diff.changedFiles.length > 0 && !signal.aborted) {
+        gateA = await runGateA({
+          config,
+          repoConfig,
+          issue,
+          worktreePath: attemptWt.worktreePath,
+          baseRepoPath: attemptWt.basePath,
+          changedFiles: diff.changedFiles,
+          logger: log,
+        });
+      }
+    }
+    // A loser that was still running when the winner finished cleans up after itself.
+    if (signal.aborted) await removeIssueWorktree(attemptWt.basePath, attemptWt.worktreePath, { force: true });
+    return { wt: attemptWt, implRes, gateA };
+  };
+  log.info("implementer_race_start", { drivers });
+  const { winner, results } = await raceAttempts(
+    worktrees.map((attemptWt, idx) => attempt(attemptWt, drivers[idx])),
+    (r) => Boolean(r?.gateA?.passed)
+  );
+  const chosen = winner || results.find((r) => r?.wt === wt && r.implRes) || results.find((r) => r?.implRes);
+  const chosenWt = chosen?.wt || wt;
+  results.forEach((r, idx) => {
+    // Finished losers are removed here; still-running ones removed themselves above.
+    if (r && worktrees[idx] !== chosenWt) {
+      void removeIssueWorktree(worktrees[idx].basePath, worktrees[idx].worktreePath, { force: true });
+    }
+  });
+  log.info("implementer_race_done", { winner: chosen?.implRes?.driver || null, gateAPassed: Boolean(winner) });
+  return { implRes: chosen?.implRes || { ok: false, rateLimited: false, stdout: "", stderr: "Implementer race produced no result" }, wt: chosenWt, gateA: winner ? chosen.gateA : null };
+}
+
+/** Current `origin/<default>` commit of the warm base checkout ("" when unavailable). */
+async function readBaseBranchSha(config, repoConfig) {
+  if (!config.runtime?.reposDir) return "";
+  const res = await runCmd("git", ["rev-parse", `origin/${repoConfig.defaultBranch || "main"}`], {
+    cwd: path.join(config.runtime.reposDir, repoConfig.name),
+    timeoutMs: 10_000,
+  });
+  return res.code === 0 ? res.stdout.trim() : "";
 }
 
 /**
@@ -961,6 +1142,19 @@ export function selectAutoUnblockCandidates({
 async function markBlocked(config, repoConfig, issueNumber, state, detail, baseSha = "") {
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const item = state.getItem(repoFull, issueNumber);
+  // Record the main commit this failure was observed on so the self-heal sweep
+  // (selectAutoUnblockCandidates) can retry once after main advances.
+  const observedBaseSha = baseSha || (await readBaseBranchSha(config, repoConfig));
+  if (item?.draftPr && item?.prNumber) {
+    // A blocked issue must not leave an early draft PR open; the branch stays for resumption.
+    await closePullRequest(
+      repoConfig.owner,
+      repoConfig.name,
+      item.prNumber,
+      "Closing this factory draft: the issue is blocked. The branch is kept so work can resume."
+    ).catch(() => {});
+    state.upsertItem(repoFull, issueNumber, { prNumber: null, prUrl: null, draftPr: false });
+  }
   await editIssueLabels(repoConfig.owner, repoConfig.name, issueNumber, {
     add: [config.labels.blocked],
     remove: [config.labels.inProgress],
@@ -974,7 +1168,7 @@ async function markBlocked(config, repoConfig, issueNumber, state, detail, baseS
   state.upsertItem(repoFull, issueNumber, {
     stage: "blocked",
     reason: String(detail || "").slice(0, 4000),
-    blockedBaseSha: baseSha || item?.blockedBaseSha || "",
+    blockedBaseSha: observedBaseSha || item?.blockedBaseSha || "",
     autoUnblockCount: item?.autoUnblockCount || 0,
   });
   try {
@@ -1007,6 +1201,7 @@ export async function runRollingWorkerPool({
   claimNext,
   runTask,
   onError = null,
+  reserveDeploySlots = false,
 }) {
   const limit = Math.max(1, Number(maxParallel) || 1);
   const cap = Math.max(1, Number(maxItems) || 1);
@@ -1020,9 +1215,9 @@ export async function runRollingWorkerPool({
 
   while (true) {
     while (!hitRateLimit && launched < cap && inFlight.size < limit) {
-    const reservedForDeploy = (getLiveAgentsSnapshot().pipelines || []).filter(
-      (p) => p.phase === "awaiting_deploy"
-    ).length;
+    const reservedForDeploy = reserveDeploySlots
+      ? (getLiveAgentsSnapshot().pipelines || []).filter((p) => p.phase === "awaiting_deploy").length
+      : 0;
     if (inFlight.size + reservedForDeploy >= limit) break;
       const activeIssues = [...inFlight.values()].map((entry) => entry.issue);
       const activeDriverCounts = {};
@@ -1085,6 +1280,13 @@ export async function runRollingWorkerPool({
  *   1. Shepherd existing open factory PRs (CI, Devin/Cursor reviews, merge/park)
  *   2. Run a continuous rolling worker pool up to `concurrency` parallel slots,
  *      with automatic cross-epic backfilling so idle slots never wait on a wave barrier.
+ *
+ * @param {{
+ *   config: any, repoConfig: any, epicNumber?: number | null, requireQueuedLabel?: boolean,
+ *   maxSubtasks?: number, concurrency?: number, autoAdvanceEpic?: boolean, bypassDeployWait?: boolean,
+ *   targetIssueNumber?: number | null, onEpicAdvance?: ((epicNumber: number, title: string) => void) | null,
+ *   state: any, logger: any
+ * }} params
  */
 export async function runFactoryPass({
   config,
@@ -1165,17 +1367,7 @@ export async function runFactoryPass({
   if (process.env.FACTORY_SELF_HEAL_BLOCKED !== "false") {
     try {
       const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
-      const baseRepoDir = path.join(config.runtime.reposDir, repoConfig.name);
-      let currentMainSha = "";
-      if (config.runtime.reposDir) {
-        const { runCmd } = await import("./exec.mjs");
-        const shaRes = await runCmd(
-          "git",
-          ["rev-parse", `origin/${repoConfig.defaultBranch || "main"}`],
-          { cwd: baseRepoDir, timeoutMs: 10_000 }
-        ).catch(() => null);
-        if (shaRes?.code === 0) currentMainSha = String(shaRes.stdout || "").trim();
-      }
+      const currentMainSha = await readBaseBranchSha(config, repoConfig);
       const unblockList = selectAutoUnblockCandidates({ repoFull, state, currentMainSha });
       for (const { item, trigger } of unblockList) {
         await editIssueLabels(repoConfig.owner, repoConfig.name, item.issueNumber, {
@@ -1244,9 +1436,12 @@ export async function runFactoryPass({
     }
   }
 
-  const waitForPrDeploy = !bypassDeployWait && process.env.FACTORY_WAIT_FOR_PR_DEPLOY !== "false";
+  // Pipelining is the default: new independent work starts while earlier PRs are in CI, review,
+  // or deploy. FACTORY_WAIT_FOR_PR_DEPLOY=true restores one-PR-at-a-time.
+  const waitForPrDeploy = !bypassDeployWait && process.env.FACTORY_WAIT_FOR_PR_DEPLOY === "true";
   const blockingActions = new Set([
     "ci_pending",
+    "auto_merge_enabled",
     "updated_pr",
     "updated_branch_for_ci",
     "auto_merged",
@@ -1293,13 +1488,18 @@ export async function runFactoryPass({
     return assignments[0] || null;
   };
 
+  // Issues whose PRs are still in flight count as active, so area-overlap rules keep
+  // pipelined work from colliding with them.
+  const inFlightPrIssues = (state.listItems?.() || [])
+    .filter((it) => it.repo === repoFull && ["pr_open", "ready_for_review", "merged", "monitoring_deploy"].includes(it.stage))
+    .map((it) => ({ number: it.issueNumber, labels: it.labels || [] }));
   const tryClaimFromEpic = async (targetEpicNum, activeIssues) => {
     const loaded = await loadBacklogPlan({
       config,
       repoConfig,
       epicNumber: targetEpicNum,
       requireQueuedLabel,
-      activeIssues,
+      activeIssues: [...activeIssues, ...inFlightPrIssues],
     });
     const deferredIssueNumbers = new Set(
       (state.listItems?.() || [])
@@ -1340,6 +1540,7 @@ export async function runFactoryPass({
   const { results, hitRateLimit } = await runRollingWorkerPool({
     maxParallel,
     maxItems: maxSubtasks,
+    reserveDeploySlots: waitForPrDeploy,
     claimNext: async ({ activeIssues, activeDriverCounts }) => {
       // 1. Try primary active Epic first
       const primary = await tryClaimFromEpic(activeEpicNumber, activeIssues);

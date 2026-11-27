@@ -1,7 +1,8 @@
 import path from "node:path";
 import { sendFactoryAlert } from "./alerts.mjs";
 import { renderPrompt } from "./config.mjs";
-import { assessDevinReview, normalizeDevinReviewComments } from "./devin-review.mjs";
+import { assessDevinReview, devinReviewerLogins, normalizeDevinReviewComments } from "./devin-review.mjs";
+import { isTrustedAuthor, sanitizeUntrustedText } from "./untrusted-text.mjs";
 import { invokeAgent } from "./drivers/index.mjs";
 import { syncPipelinesWithTrackedItems, updateIssuePipeline } from "./drivers/stream-tracker.mjs";
 import { runCmd } from "./exec.mjs";
@@ -10,7 +11,10 @@ import { LessonsAndEvalsStore } from "./lessons.mjs";
 import {
   commentOnIssue,
   createIssue,
+  disablePrAutoMerge,
+  dispatchWorkflow,
   editIssueLabels,
+  enablePrAutoMerge,
   fetchFailedRunLogs,
   fetchPrDetails,
   fetchRecentDeployRuns,
@@ -43,6 +47,20 @@ function parseIssueNumberFromPr(branch, title = "") {
   return titleMatch ? Number.parseInt(titleMatch[1], 10) : null;
 }
 
+/**
+ * Current files and size of a PR from `fetchPrDetails`, falling back to the stored snapshot
+ * when GitHub returned no file list. `fileListTruncated` flags PRs with more files than listed.
+ */
+export function livePrChangeSet(pr, saved = null) {
+  const liveFiles = (pr?.files?.nodes ?? []).map((f) => f?.path).filter(Boolean);
+  const hasLiveSize = Number.isInteger(pr?.additions) && Number.isInteger(pr?.deletions);
+  return {
+    changedFiles: liveFiles.length > 0 ? liveFiles : (saved?.changedFiles ?? []),
+    linesChanged: hasLiveSize ? pr.additions + pr.deletions : (saved?.linesChanged ?? 0),
+    fileListTruncated: liveFiles.length > 0 && Number.isInteger(pr?.changedFiles) && pr.changedFiles > liveFiles.length,
+  };
+}
+
 export function summarizeCiRollup(pr, requiredChecks = []) {
   const lastCommit = pr?.commits?.nodes?.[0]?.commit;
   const rollup = lastCommit?.statusCheckRollup;
@@ -73,7 +91,9 @@ export function summarizeCiRollup(pr, requiredChecks = []) {
   }
 
   for (const req of requiredChecks) {
-    const present = contexts.some((c) => c.name === req || c.context === req);
+    // Only a check run (attributed to the GitHub App that created it) satisfies a required check;
+    // any token with commit-status write access could post a fake status under the same name.
+    const present = contexts.some((c) => "conclusion" in c && c.name === req);
     if (!present) anyPending = true;
   }
 
@@ -235,23 +255,37 @@ const IGNORED_PR_COMMENT_MARKERS = [
  *  - Inline review threads (`pr.reviewThreads`) that are unresolved and not outdated
  *  - Non-inline `CHANGES_REQUESTED` review bodies (`pr.reviews`) not yet addressed
  *  - Substantive top-level PR comments (`pr.comments`) not yet addressed
+ * Only trusted authors (owners, members, collaborators, allowlisted review bots) can steer the
+ * fixer, and hidden text is stripped. An absent `authorAssociation` (a caller that did not request
+ * the field) counts as trusted.
  */
-export function collectActionablePrFeedback(pr, addressedFeedbackIds = []) {
+export function collectActionablePrFeedback(pr, addressedFeedbackIds = [], { allowedBots = [] } = {}) {
   const addressed = new Set(Array.isArray(addressedFeedbackIds) ? addressedFeedbackIds : []);
+  const trusted = (node) =>
+    node?.authorAssociation === undefined ||
+    isTrustedAuthor({ login: node?.author?.login, association: node.authorAssociation }, allowedBots);
 
-  const unresolvedThreads = (pr?.reviewThreads?.nodes ?? []).filter(
-    (t) => !t.isResolved && !t.isOutdated
-  );
+  const unresolvedThreads = (pr?.reviewThreads?.nodes ?? [])
+    .filter((t) => !t.isResolved && !t.isOutdated && trusted(t.comments?.nodes?.[0]))
+    .map((t) => ({
+      ...t,
+      comments: {
+        nodes: (t.comments?.nodes ?? [])
+          .filter(trusted)
+          .map((c) => ({ ...c, body: sanitizeUntrustedText(c.body) })),
+      },
+    }));
 
   const actionableComments = [];
 
   for (const rev of pr?.reviews?.nodes ?? []) {
     const id = rev?.id;
-    const body = String(rev?.body || "").trim();
-    if (!id || addressed.has(id)) continue;
+    const raw = String(rev?.body || "").trim();
+    const body = sanitizeUntrustedText(raw).trim();
+    if (!id || addressed.has(id) || !trusted(rev)) continue;
     if (String(rev?.state || "").toUpperCase() !== "CHANGES_REQUESTED") continue;
     if (body.length < 15) continue;
-    if (IGNORED_PR_COMMENT_MARKERS.some((re) => re.test(body))) continue;
+    if (IGNORED_PR_COMMENT_MARKERS.some((re) => re.test(raw))) continue;
     actionableComments.push({
       id,
       kind: "review_body",
@@ -263,12 +297,13 @@ export function collectActionablePrFeedback(pr, addressedFeedbackIds = []) {
 
   for (const c of pr?.comments?.nodes ?? []) {
     const id = c?.id;
-    const body = String(c?.body || "").trim();
+    const raw = String(c?.body || "").trim();
+    const body = sanitizeUntrustedText(raw).trim();
     const author = String(c?.author?.login || "").trim();
-    if (!id || addressed.has(id)) continue;
+    if (!id || addressed.has(id) || !trusted(c)) continue;
     if (IGNORED_PR_COMMENT_AUTHORS.has(author.toLowerCase())) continue;
     if (body.length < 20) continue;
-    if (IGNORED_PR_COMMENT_MARKERS.some((re) => re.test(body))) continue;
+    if (IGNORED_PR_COMMENT_MARKERS.some((re) => re.test(raw))) continue;
     actionableComments.push({
       id,
       kind: "pr_comment",
@@ -309,6 +344,11 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
     try {
     const pr = await fetchPrDetails(repoConfig.owner, repoConfig.name, prSummary.number);
     if (!pr || pr.state !== "OPEN") continue;
+    if (pr.isDraft) {
+      // Factory drafts are still in Gate B on the orchestrator; human drafts are not ready yet.
+      outcomes.push({ pr: pr.number, action: "draft_in_progress" });
+      continue;
+    }
 
     let issueNumber = parseIssueNumberFromPr(pr.headRefName, prSummary.title);
     let saved = issueNumber ? state.getItem(repoFull, issueNumber) : null;
@@ -325,10 +365,16 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
         issueNumber = matched.issueNumber;
       }
     }
+    // Verification is bound to this exact PR: another PR (or a non-factory branch whose
+    // title merely mentions the issue number) must never inherit a tracked item's Gate B pass.
+    const prBound =
+      Boolean(saved) &&
+      (saved.prNumber === pr.number || (Boolean(pr.headRefName) && saved.branch === pr.headRefName));
     const ci = summarizeCiRollup(pr, repoConfig.requiredCiChecks);
     const { unresolvedThreads, actionableComments } = collectActionablePrFeedback(
       pr,
-      saved?.addressedFeedbackIds || []
+      saved?.addressedFeedbackIds || [],
+      { allowedBots: [...(config.reviewBots || []), ...devinReviewerLogins()] }
     );
     const totalUnresolvedFeedback = unresolvedThreads.length + actionableComments.length;
 
@@ -398,14 +444,14 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
       }
     }
 
-    if (ci.state === "PENDING") {
-      outcomes.push({ pr: pr.number, issue: issueNumber, action: "ci_pending" });
-      continue;
-    }
-
     // 1. Handle CI failures, unresolved review threads / PR comments (Devin Review / Cursor / Copilot / human), or merge conflicts
+    //    immediately, even while CI is still running, instead of waiting for pending checks.
     if (ci.state === "FAILURE" || totalUnresolvedFeedback > 0 || pr.mergeable === "CONFLICTING") {
       if (!issueNumber) continue;
+      if (pr.autoMergeRequest) {
+        // Fix commits need a fresh review before merging; GitHub must not merge them on CI alone.
+        await disablePrAutoMerge(repoConfig.owner, repoConfig.name, pr.number).catch(() => {});
+      }
 
       const retries = (saved?.shepherdRetries ?? 0) + 1;
       if (retries > config.budgets.maxFixRetries) {
@@ -932,6 +978,8 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
 
     // 2. CI is green and review threads are clear. Devin must have reviewed this
     // commit and left no comments before merge or deploy.
+    if (ci.state === "SUCCESS" && prBound) state.markStage(repoFull, issueNumber, "ciGreenAt");
+    // The Devin review below runs while CI is still pending, so both proceed in parallel.
     const devinAssessment = assessDevinReview({ pr, saved });
     if (
       devinAssessment.status === "clear" &&
@@ -1012,20 +1060,51 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
       if (saved) saved.devinReview = cleared;
     }
 
+    if (prBound) state.markStage(repoFull, issueNumber, "reviewClearAt");
     const verifierPassed =
-      Boolean(saved?.verifierPassed) ||
-      (Boolean(saved?.gateAResults?.passed) && pr.headRefName?.startsWith("factory/issue-"));
-    const decision = evaluateMergePolicy({
+      prBound &&
+      (Boolean(saved?.verifierPassed) ||
+        (Boolean(saved?.gateAResults?.passed) && pr.headRefName?.startsWith("factory/issue-")));
+    // Judge the PR as it is on GitHub now; the stored file list predates later fix commits.
+    const { changedFiles, linesChanged, fileListTruncated } = livePrChangeSet(pr, saved);
+    let decision = evaluateMergePolicy({
       mergePolicy: config.mergePolicy,
       repoConfig,
       issueLabels: saved?.labels ?? [],
-      changedFiles: saved?.changedFiles ?? [],
-      linesChanged: saved?.linesChanged ?? 0,
+      changedFiles,
+      linesChanged,
       ciGreen: true,
       verifierPassed,
       unresolvedThreads: 0,
       devinReviewClear: true,
     });
+    if (decision.action === "auto_merge" && fileListTruncated) {
+      decision = { action: "park_for_human", autoMerge: false, reasons: ["pr_file_list_truncated"] };
+    }
+
+    if (ci.state === "PENDING") {
+      // Review is already done. When branch protection is holding the PR (BLOCKED, so required
+      // checks are enforced by GitHub) and policy allows merging, let GitHub merge it the moment
+      // checks pass instead of waiting for the next shepherd pass.
+      let action = "ci_pending";
+      if (decision.action === "auto_merge" && pr.mergeStateStatus === "BLOCKED" && !pr.autoMergeRequest) {
+        try {
+          await enablePrAutoMerge(repoConfig.owner, repoConfig.name, pr.number, {
+            method: config.mergePolicy.mergeMethod,
+          });
+          action = "auto_merge_enabled";
+          logger.info("shepherd_pr_auto_merge_enabled", { repo: repoFull, pr: pr.number, issue: issueNumber });
+        } catch (err) {
+          logger.warn("shepherd_pr_auto_merge_unavailable", {
+            repo: repoFull,
+            pr: pr.number,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+      outcomes.push({ pr: pr.number, issue: issueNumber, action });
+      continue;
+    }
 
     if (decision.action === "wait") {
       logger.info("shepherd_pr_waiting", {
@@ -1082,6 +1161,7 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
           prNumber: pr.number,
           mergedAt: new Date().toISOString(),
         });
+        state.markStage(repoFull, issueNumber, "mergedAt");
       }
       logger.info("shepherd_pr_auto_merged", { repo: repoFull, pr: pr.number, issue: issueNumber });
       outcomes.push({ pr: pr.number, issue: issueNumber, action: "auto_merged" });
@@ -1123,12 +1203,13 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
     ) {
       const pr = await fetchPrDetails(repoConfig.owner, repoConfig.name, item.prNumber).catch(() => null);
       if (pr?.state === "MERGED") {
-        state.upsertItem(repoFull, item.issueNumber, {
-          stage: "merged",
-          mergedAt: new Date().toISOString(),
-        });
+        // Use GitHub's merge time: deploy runs started at merge must not be filtered out just
+        // because this pass noticed the merge later.
+        const mergedAt = pr.mergedAt || new Date().toISOString();
+        state.upsertItem(repoFull, item.issueNumber, { stage: "merged", mergedAt });
+        state.markStage(repoFull, item.issueNumber, "mergedAt", mergedAt);
         item.stage = "merged";
-        item.mergedAt = new Date().toISOString();
+        item.mergedAt = mergedAt;
       }
     }
   }
@@ -1276,6 +1357,7 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
           currentStep: `PR #${item.prNumber} deployed — monitoring live canary probes`,
         });
         let canarySummary = "";
+        let rollbackDispatched = false;
         if (process.env.FACTORY_POST_DEPLOY_CANARY !== "false") {
           const canary = await runMaintainCheck({
             repoConfig,
@@ -1287,7 +1369,39 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
               (r) => `- \`${r.service}\`: **${r.verdict}** (${r.durationMs}ms)`
             );
             canarySummary = `\n\n### Live Post-Deploy Canary Probes\n${lines.join("\n")}`;
+            // Deploys and rollbacks always run in GitHub Actions: on a canary breach the factory
+            // only dispatches the repo's rollback workflow (opt-in via `rollbackWorkflow`).
+            if (canary.ok === false && repoConfig.rollbackWorkflow) {
+              rollbackDispatched = await dispatchWorkflow(repoConfig.owner, repoConfig.name, repoConfig.rollbackWorkflow, {
+                ref: repoConfig.defaultBranch || "main",
+                inputs: { action: "rollback", reason: `Factory canary breach after PR #${item.prNumber}` },
+              }).then(
+                () => true,
+                (err) => {
+                  logger.warn("deploy_rollback_dispatch_failed", {
+                    repo: repoFull,
+                    pr: item.prNumber,
+                    error: err instanceof Error ? err.message : String(err),
+                  });
+                  return false;
+                }
+              );
+            }
           }
+        }
+        if (rollbackDispatched) {
+          await commentOnIssue(
+            repoConfig.owner,
+            repoConfig.name,
+            item.issueNumber,
+            `### Post-Deploy Canary Breach — Rollback Workflow Dispatched (PR #${item.prNumber})${canarySummary}\n\n_\`${repoConfig.rollbackWorkflow}\` is rolling production back to the previous version._`
+          ).catch(() => {});
+          state.upsertItem(repoFull, item.issueNumber, {
+            stage: "deploy_failed",
+            reason: `Canary breach after deploy; dispatched ${repoConfig.rollbackWorkflow}`,
+          });
+          outcomes.push({ pr: item.prNumber, issue: item.issueNumber, action: "deploy_rolled_back" });
+          continue;
         }
         await commentOnIssue(
           repoConfig.owner,
@@ -1296,6 +1410,7 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
           `### Post-Merge Deployment Verified (PR #${item.prNumber})\n\n${links || "No deploy workflow triggered for this change."}${canarySummary}\n\n_Deployment healthy; factory continuing to the next backlog item._`
         ).catch(() => {});
         state.upsertItem(repoFull, item.issueNumber, { stage: "deployed" });
+        state.markStage(repoFull, item.issueNumber, "deployedAt");
         updateIssuePipeline(repoFull, item.issueNumber, {
           phase: "deployed",
           currentStep: `PR #${item.prNumber} deployed and verified`,

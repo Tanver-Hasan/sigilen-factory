@@ -8,6 +8,8 @@ export interface SdlcDiagramStageMetrics {
   implementingIssues: number[];
   gateAIssues: number[];
   gateBIssues: number[];
+  /** Issues whose fixer is running in the build loop (Gate A fix retries or Gate B rework). */
+  buildFixingIssues?: number[];
   securityElevatedCount: number;
   secBlocks: number;
   secPassed: number;
@@ -15,6 +17,8 @@ export interface SdlcDiagramStageMetrics {
   creatingPrCount?: number;
   prReviewCount?: number;
   prGateBCount?: number;
+  /** PRs where PR Pilot is fixing review comments / CI / conflicts, or re-verifying its fix. */
+  prFixingCount?: number;
   deployingCount: number;
   monitoringCount?: number;
   deployedCount: number;
@@ -66,7 +70,7 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace }: SdlcLiveDiagramPro
     startX + widths.slice(0, idx).reduce((sum, w) => sum + w + gap, 0);
 
   const buildLiveIssues = Array.from(
-    new Set([...metrics.implementingIssues, ...metrics.gateAIssues, ...metrics.gateBIssues])
+    new Set([...metrics.implementingIssues, ...metrics.gateAIssues, ...(metrics.buildFixingIssues ?? []), ...metrics.gateBIssues])
   );
 
   const stages: StageNode[] = [
@@ -119,17 +123,19 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace }: SdlcLiveDiagramPro
     {
       step: 3,
       title: "3. Build",
-      subtitle: "Impl → Gate A → Gate B",
+      subtitle: "Impl → Gate A → Fix → Gate B",
       artifact: "Generator / :ro Verifier",
-      summary: "Anthropic Evaluator-Optimizer build loop: isolated :rw Implementer, batched deterministic Gate A CI, and independent :ro Gate B Verifier.",
+      summary: "Anthropic Evaluator-Optimizer build loop: isolated :rw Implementer, batched deterministic Gate A CI, a :rw Fixer that repairs every Gate A failure and Gate B defect, and an independent :ro Gate B Verifier.",
       whatHappens: [
         "Generator (Implementer): Runs up to 4 parallel non-overlapping issues inside hardened :rw Docker worktrees across Claude Opus, Cursor (Grok 4.7 High), Antigravity (Gemini 4 Neon High), and Devin with auto-distilled Repo Lessons injected.",
         "Gate A (Deterministic CI): Runs in a single batched container (smart install skip, migration-numbers, threat-model-check, affected typecheck, changed-files-only vp lint & vp fmt, affected tests) with up to 3 targeted fixer retries.",
+        "Fixer (:rw): When a Gate A check fails, the Fixer repairs the root cause (up to 3 retries; the failed check re-runs first). When Gate B rejects, the Fixer reworks every defect and the change goes back through Gate A. Claude fixers resume the implementer's session, so they start with full context.",
         "Gate B (Independent :ro Verifier): Launches a separate read-only (:ro) container on an independent high-tier LLM family (antigravity → claude/cursor/devin) to verify every acceptance criterion and diff; fail-closed JSON defects loop back to Implementer + Gate A (up to 2 rework cycles).",
       ],
       toolsAndModels: [
         "Implementer (:rw): Claude Opus / Grok 4.7 High / Gemini 4 Neon High",
         "Gate A (CI): Single-Container Batched Vite+ (vp) & pnpm 12",
+        "Fixer (:rw): Fast-tier CLI driver, failover across Claude / Cursor / Antigravity / Devin",
         "Gate B (:ro Verifier): Cross-LLM High-Tier Read-Only Verifier",
       ],
       guardrails: [
@@ -137,7 +143,7 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace }: SdlcLiveDiagramPro
         "Docker --cap-drop=ALL, no-new-privileges, pids-limit=256, non-root user + managed-settings.json denylist",
         "Fail-closed Gate B JSON verdict: any blocker/major defect or failed criterion forces rework + Gate A re-verification",
       ],
-      storedAt: "Isolated git branch (factory/issue-<N>-*) + /state/state.json (gate_a_passed / gate_b_passed)",
+      storedAt: "Isolated git branch (factory/issue-<N>-*) + /state/state.db (gate_a_passed / gate_b_passed)",
       workspaceLabel: "Open Build & Live Pipelines",
       x: posX(2),
       y: nodeY,
@@ -150,6 +156,7 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace }: SdlcLiveDiagramPro
       subSteps: [
         { label: "Impl", active: metrics.implementingIssues.length > 0, count: metrics.implementingIssues.length, color: "#60a5fa" },
         { label: "Gate A", active: metrics.gateAIssues.length > 0, count: metrics.gateAIssues.length, color: "#22d3ee" },
+        { label: "Fix", active: (metrics.buildFixingIssues?.length ?? 0) > 0, count: metrics.buildFixingIssues?.length ?? 0, color: "#f59e0b" },
         { label: "Gate B", active: metrics.gateBIssues.length > 0, count: metrics.gateBIssues.length, color: "#14b8a6" },
       ],
     },
@@ -187,7 +194,7 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace }: SdlcLiveDiagramPro
     {
       step: 5,
       title: "5. PR Review",
-      subtitle: "Open → Review → Merge",
+      subtitle: "Open → Review → Fix → Merge",
       artifact: "Cursor · Devin · CI",
       summary: "Opens PR, runs CI + Cursor Bugbot / Devin Review, automatically resolves comments & merge conflicts, and auto-merges when clean.",
       whatHappens: [
@@ -214,7 +221,7 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace }: SdlcLiveDiagramPro
       subSteps: [
         { label: "Open", active: (metrics.creatingPrCount ?? 0) > 0, count: metrics.creatingPrCount ?? 0, color: "#f472b6" },
         { label: "Review", active: (metrics.prReviewCount ?? metrics.openPrIssues.length) > 0, count: metrics.prReviewCount ?? metrics.openPrIssues.length, color: "#ec4899" },
-        { label: "Gate B", active: (metrics.prGateBCount ?? 0) > 0, count: metrics.prGateBCount ?? 0, color: "#a78bfa" },
+        { label: "Fix", active: (metrics.prFixingCount ?? 0) > 0, count: metrics.prFixingCount ?? 0, color: "#f59e0b" },
         { label: "Merge", active: metrics.deployingCount > 0, count: 0, color: "#34d399" },
       ],
     },
@@ -239,7 +246,7 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace }: SdlcLiveDiagramPro
         "Code / wrangler / migration error → auto-files P0 remediation issue with runner logs so Build opens a verified fix PR",
         "Subscription / billing quota / Cloudflare auth error → pauses cleanly with 0 agent tokens burned",
       ],
-      storedAt: "GitHub Issue Deploy Comment + /state/state.json (monitoring_deploy → deployed)",
+      storedAt: "GitHub Issue Deploy Comment + /state/state.db (monitoring_deploy → deployed)",
       workspaceLabel: "Open Deployment Watcher",
       x: posX(5),
       y: nodeY,

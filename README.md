@@ -28,7 +28,7 @@ Browser (http://127.0.0.1:3000)   GitHub Webhooks (HMAC-SHA256)   Built-in Cron 
 
 ### Why This Hybrid Wins
 - **All Flue 2.3 harness benefits locally:** SQLite WAL durable conversations, `step.do(...)` crash recovery, verified GitHub webhook ingress, `croner` scheduling, and a live local Web Control UI.
-- **Near-\$0 marginal token spend:** Only the thin `FactoryDirector` coordinator uses a lightweight API model (`claude-haiku-4-5`, or any Pi-supported/Ollama model). All multi-turn coding, test fixing, and independent code review run inside Docker via your flat-rate **Claude Code** + **Cursor CLI** subscriptions (with automatic rate-limit failover).
+- **No API keys, near-\$0 marginal token spend:** Every model call, including the thin `FactoryDirector` coordinator (`factory-cli/auto`), runs through your flat-rate CLI subscriptions (**Claude Code**, **Cursor**, **Antigravity**, **Devin**) with their OAuth logins, inside Docker or Docker Sandboxes, with automatic rate-limit failover.
 - **\$0 compute & CI:** Local Docker / Kubernetes + your existing **VMware Workstation Pro self-hosted runner** (`Verify / Checks`) + **Devin Review / Cursor** PR reviews.
 - **Dual execution modes:** Run the full **Flue 2.3 Server + Web UI** (`npm run build && npm start` / Docker Compose / K8s Deployment), OR run the **zero-API-key CLI** (`node src/cli.mjs run --repo VerifyX --epic 541`) anytime.
 
@@ -57,7 +57,7 @@ No Docker install inside WSL (and no host Node/`gh` install) is needed. All repo
 git clone https://github.com/Tanver-Hasan/verifyx-factory.git C:\dev\verifyx-factory
 cd C:\dev\verifyx-factory
 Copy-Item .env.example .env
-# Edit .env: set GH_TOKEN, ANTHROPIC_API_KEY (for lightweight Haiku Director),
+# Edit .env: set GH_TOKEN (no model API keys: every model call uses the CLIs' OAuth logins),
 # FACTORY_REPO=VerifyX, and FACTORY_EPIC=541
 ```
 
@@ -114,7 +114,6 @@ kubectl apply -k k8s/
 # 3. Create the scoped secrets
 kubectl -n verifyx-factory create secret generic verifyx-factory-secrets `
   --from-literal=GH_TOKEN="ghp_your_scoped_token" `
-  --from-literal=ANTHROPIC_API_KEY="sk-ant-your-key" `
   --from-literal=GITHUB_WEBHOOK_SECRET="your-random-secret"
 
 # 4. One-time Claude + Cursor CLI login into the persistent auth PVC
@@ -166,11 +165,84 @@ Set a **read-only** Cloudflare token (`CLOUDFLARE_READONLY_API_TOKEN` + `CLOUDFL
 
 ---
 
+## Speed & Resilience
+
+- **Event-driven PR handling:** GitHub webhooks (PR merged/updated, check runs, workflow runs, deployment
+  status, reviews) trigger the PR shepherd directly, with no LLM round-trip. Bursts are coalesced, each delivery is
+  handled once, and open PRs are re-checked every `FACTORY_INFLIGHT_POLL_SEC` seconds as a safety net.
+- **Pipelining:** new independent issues start while earlier PRs are in CI, review, or deploy.
+- **Overlapped verification:** after Gate A (and the deterministic secret scan) the branch is pushed as a draft PR,
+  so CI runs while Gate B reviews; the Devin review runs while CI is pending, and GitHub auto-merge lands eligible
+  PRs the moment required checks pass (only when branch protection enforces them).
+- **Faster fix loops:** the failed Gate A check is re-run first, Claude fixers resume the implementer's session,
+  lint is auto-fixed, and high-tier issues race two providers.
+- **Deploys stay in GitHub Actions:** `templates/verifyx/.github/workflows/deploy-gradual.yml` does canary → soak →
+  promote or roll back. Set `"rollbackWorkflow": "deploy-gradual.yml"` on a repo in `config/repos.json` and the
+  factory dispatches a rollback when its post-deploy canary breaches.
+- **Resilience:** idempotent GitHub reads retry with backoff (rate limits wait ≥ 1 minute), state writes are
+  fsynced and a corrupt state file is preserved, and SIGTERM drains cleanly (`/readyz` turns 503) and reaps
+  worker containers. Interrupted work resumes on boot from checkpoints.
+- **Lead time:** `GET /api/metrics/lead-time` (and the Evals view) shows p50/p90 per stage, start to deploy.
+
+## No API keys: Flue on the CLIs' OAuth logins
+
+The Flue director agent's model is `factory-cli/auto` (`src/flue/cli-provider.ts`), a Flue/Pi provider registered
+with `setProvider()` that sends each model call through your agent CLIs (Claude Code, Cursor, Antigravity, Devin)
+using their existing OAuth logins. It reuses the factory's driver failover, rate-limit cooldowns, health tracking
+and execution mode (local, Docker or sbx). To prefer one CLI, set `FLUE_DIRECTOR_MODEL=factory-cli/claude` (or `cursor`,
+`antigravity`, `devin`); it is tried first and the others remain as failover. Flue still provides the durable conversations (`db.ts`), tools with `step.do()`, MCP
+connections and skills; `observe()` logs any agent work that fails or is aborted.
+
+## Docker Sandboxes (sbx) mode
+
+Agents can run in [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/) microVMs instead of plain containers:
+each worktree gets its own sandbox (own kernel and Docker daemon) with sbx's network policy, and credentials
+can stay on the host. The factory runs every CLI itself inside a generic `shell` sandbox, so Claude, Cursor,
+**Antigravity** and **Devin** all work, and read-only runs (the verifier) are enforced by reverting any change.
+
+Windows 11 (Intel/AMD) setup, in an elevated PowerShell:
+
+```powershell
+Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -All   # then reboot
+winget install -h Docker.sbx
+sbx login
+sbx policy init balanced
+```
+
+1. **Template with your CLIs and logins:** create a sandbox from the worker image, sign in to each CLI once
+   (`claude` /login, `cursor-agent login`, Antigravity, `devin`), then save it as a template
+   (see [Saving a sandbox as a template](https://docs.docker.com/ai/sandboxes/usage/)). Set
+   `FACTORY_SBX_TEMPLATE` to it.
+2. **Host bridge** (sbx needs the host hypervisor, so the containerized factory calls it):
+   ```powershell
+   $env:FACTORY_SBX_BRIDGE_TOKEN = "<same value as in .env>"; $env:FACTORY_SBX_HOST_ROOTS = "C:\factory-data"
+   node scripts/sbx-bridge.mjs
+   ```
+3. **Start the factory** with the override (repos/worktrees move to `FACTORY_SBX_HOST_DATA`):
+   ```powershell
+   docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.sbx.yml up -d flue-factory
+   ```
+
+Running the factory directly on the host instead (`FACTORY_EXECUTION_MODE=sbx`, no bridge) also works.
+
+## State
+
+Factory state lives in SQLite (`state.db` next to `FACTORY_STATE_FILE`, WAL mode, built into Node 26, no extra
+dependency). An existing `state.json` is imported once and kept as `state.json.migrated`. Writes are per issue and
+transactional, so the server and the CLI can run at the same time; webhook delivery IDs are stored there too.
+
 ## Development & Verification
 
 ```bash
-npm run typecheck   # tsc --noEmit
+npm run typecheck   # TypeScript 7 (tsc --noEmit) for the server and web/ (Control UI)
 npm test            # node --test test/*.test.mjs
-npm run build       # vite build (produces dist/server.mjs)
+npm run build       # vite build (produces dist/server.mjs + dist/web)
 npm run dev         # local Vite + Flue dev server (http://localhost:5173)
 ```
+
+### Control API access
+- Cross-site browser writes to `/api/*` and `/agents/*` are always rejected (CSRF guard), so other
+  sites open in your browser cannot drive the factory.
+- Set `FACTORY_API_TOKEN` whenever the server is reachable beyond loopback. The Control UI asks for
+  the token on the first `401` and keeps it in the browser's local storage; CLI clients send
+  `Authorization: Bearer <token>`.

@@ -48,7 +48,9 @@ export function evaluateMergePolicy({
     };
   }
 
-  if (mergePolicy.mode !== "auto-low-risk") {
+  // auto-verified: like auto-low-risk, minus the low-risk label requirement. High-risk paths and
+  // labels still park for a human; pair it with gradual deploys + automatic rollback.
+  if (mergePolicy.mode !== "auto-low-risk" && mergePolicy.mode !== "auto-verified") {
     return {
       action: "park_for_human",
       autoMerge: false,
@@ -72,7 +74,7 @@ export function evaluateMergePolicy({
 
   const hasLowRiskLabel = (mergePolicy.lowRiskLabels ?? []).some((l) => labelSet.has(l));
   const hasLowRiskPriority = (mergePolicy.lowRiskPriorities ?? []).some((l) => labelSet.has(l));
-  if (!hasLowRiskLabel && !hasLowRiskPriority) {
+  if (mergePolicy.mode === "auto-low-risk" && !hasLowRiskLabel && !hasLowRiskPriority) {
     reasons.push("not_marked_low_risk_label_or_P3");
   }
 

@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Autonomous containerized software factory orchestrator for VerifyX repositories",
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=26.0.0"
   },
   "bin": {
     "verifyx-factory": "./src/cli.mjs"
@@ -15,7 +15,7 @@
     "build": "vite build && vite build -c vite.ui.config.ts",
     "build:ui": "vite build -c vite.ui.config.ts",
     "start": "node dist/server.mjs",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p web/tsconfig.json",
     "test": "node --test test/*.test.mjs",
     "plan": "node src/cli.mjs plan",
     "run": "node src/cli.mjs run",
@@ -24,6 +24,7 @@
     "labels:sync": "node src/cli.mjs labels"
   },
   "dependencies": {
+    "@earendil-works/pi-ai": "1.6.1",
     "@flue/cli": "^2.3.1",
     "@flue/runtime": "^2.3.1",
     "@flue/vite": "^2.3.1",
@@ -43,5 +44,11 @@
     "@vitejs/plugin-react": "^6.3.0",
     "tailwindcss": "^4.3.5",
     "typescript": "^7.0.2"
+  },
+  "overrides": {
+    "@modelcontextprotocol/client": "2.4.0",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "@modelcontextprotocol/server": "2.4.0",
+    "@earendil-works/pi-ai": "1.6.1"
   }
 }

@@ -13,11 +13,21 @@ const SUBAGENT_TOOL_NAMES = new Set([
   "run_subagent",
 ]);
 
+/**
+ * @typedef {{ ts: string, kind: string, text: string, detail: string }} WorkerActivity
+ * @typedef {Record<string, any> & { id: string, driver: string, model: string, role: string, readOnly: boolean, issueNumber: number | null, startedAt: string, currentAction: string, activity: WorkerActivity[] }} LiveWorker
+ * @typedef {Record<string, any> & { key: string, repo: string, issueNumber: number }} LivePipeline
+ */
+
+/** @type {Map<string, LiveWorker>} */
 const activeWorkers = new Map();
+/** @type {Map<string, LivePipeline>} */
 const activePipelines = new Map();
+/** @type {Array<Record<string, any>>} */
 const recentSubagents = [];
 const MAX_RECENT_SUBAGENTS = 40;
 
+/** @returns {{ workers: LiveWorker[], pipelines: LivePipeline[], recentSubagents: Array<Record<string, any>> }} */
 export function getLiveAgentsSnapshot() {
   return {
     workers: [...activeWorkers.values()],
@@ -271,6 +281,7 @@ export function createWorkerStreamTracker({
   let agyStepTextBuf = "";
   let agyStepThinkBuf = "";
   let finalResultText = null;
+  let sessionId = null;
   const textFragments = [];
 
   function checkDoomLoop(toolName, target) {
@@ -305,6 +316,7 @@ export function createWorkerStreamTracker({
       return;
     }
     if (!evt || typeof evt !== "object") return;
+    if (typeof evt.session_id === "string" && evt.session_id) sessionId = evt.session_id;
 
     // 1. Final result event (Claude: {type:"result", result:"..."} | Antigravity: {event:"result", result:{response:"..."}})
     if (evt.type === "result" && typeof evt.result === "string") {
@@ -562,6 +574,6 @@ export function createWorkerStreamTracker({
     return rawStdout;
   }
 
-  return { handleLine, finish, extractFinalText };
+  return { handleLine, finish, extractFinalText, getSessionId: () => sessionId };
 }
 

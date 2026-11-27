@@ -86,6 +86,7 @@ export function getAreaSet(labels = []) {
  * @property {string[]} labels
  * @property {string} body
  * @property {boolean} [hasOpenPr]
+ * @property {string} [url]
  * @property {number[]} [blockedBy]
  */
 

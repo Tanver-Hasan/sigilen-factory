@@ -7,7 +7,7 @@ import { sendFactoryAlert } from "../src/alerts.mjs";
 import { buildContextPack, extractReferencedTargets } from "../src/context-pack.mjs";
 import { buildAntigravityInvocation } from "../src/drivers/antigravity.mjs";
 import { buildCursorInvocation } from "../src/drivers/cursor.mjs";
-import { acquireSandboxSlot, buildWorkerAuthEnvArgs } from "../src/drivers/sandbox.mjs";
+import { acquireSandboxSlot, buildWorkerAuthEnv } from "../src/drivers/sandbox.mjs";
 import { createDoomLoopDetector } from "../src/drivers/stream-tracker.mjs";
 import { LessonsAndEvalsStore } from "../src/lessons.mjs";
 import { deployFreesCapacity, findInterruptedResumableIssues, runRollingWorkerPool, selectBootResumeItems } from "../src/orchestrator.mjs";
@@ -167,14 +167,17 @@ test("formatGithubSnapshotForPlanner renders epics, orphan issues, and parenting
   assert.match(md, /#1130.*\(parent: #1128\)/);
 });
 
-test("buildWorkerAuthEnvArgs forwards GH_TOKEN only when allowGithubCli is true", () => {
-  const env = { GH_TOKEN: "ghp_test_token_123" };
-  const defaultArgs = buildWorkerAuthEnvArgs(env);
-  assert.equal(defaultArgs.some((a) => a.includes("GH_TOKEN")), false);
+test("buildWorkerAuthEnv forwards GH_TOKEN only when allowGithubCli is true, never as an argv value", () => {
+  const env = { GH_TOKEN: "ghp_test_token_123", WORKER_ANTHROPIC_API_KEY: "sk-worker", ANTHROPIC_API_KEY: "sk-director" };
+  const defaults = buildWorkerAuthEnv(env);
+  assert.equal(defaults.args.some((a) => a.includes("GH_TOKEN")), false);
+  assert.equal(defaults.env.ANTHROPIC_API_KEY, "sk-worker");
 
-  const chatArgs = buildWorkerAuthEnvArgs(env, { allowGithubCli: true });
-  assert.ok(chatArgs.includes("GH_TOKEN=ghp_test_token_123"));
-  assert.ok(chatArgs.includes("GITHUB_TOKEN=ghp_test_token_123"));
+  const chat = buildWorkerAuthEnv(env, { allowGithubCli: true });
+  assert.ok(chat.args.includes("GH_TOKEN"));
+  assert.ok(chat.args.includes("GITHUB_TOKEN"));
+  assert.equal(chat.env.GITHUB_TOKEN, "ghp_test_token_123");
+  assert.equal(chat.args.some((a) => /ghp_|sk-/.test(a)), false, "secret values stay out of docker argv");
 
   // Cursor & Antigravity allow non-interactive gh CLI execution when allowGithubCli=true even with readOnly=true
   assert.equal(buildCursorInvocation({ prompt: "hi", readOnly: true, allowGithubCli: false }).args.includes("--force"), false);

@@ -68,9 +68,12 @@ export function scanDiffSecurity({ diff = "", changedFiles = [], issueLabels = [
     const added = line.slice(1);
     const isTestFile = /(?:^|\/)(?:test|tests|__tests__|fixtures)\/|\.test\.|\.spec\./i.test(currentFile);
 
-    if (!isTestFile && !PLACEHOLDER_ALLOWLIST.test(added)) {
+    if (!isTestFile) {
       for (const pat of SECRET_PATTERNS) {
-        if (pat.re.test(added)) {
+        // Judge the matched value itself: placeholder words elsewhere on the line
+        // (e.g. a trailing "// example" comment) must not hide a real credential.
+        const match = added.match(pat.re);
+        if (match && !PLACEHOLDER_ALLOWLIST.test(match[0])) {
           secretFindings.push({
             rule: pat.name,
             file: currentFile || "(unknown)",
@@ -96,7 +99,8 @@ export function scanDiffSecurity({ diff = "", changedFiles = [], issueLabels = [
   // 2. Guard VoidZero / pnpm 12 supply-chain & agent instruction files
   if (!allowTooling) {
     for (const file of changedFiles) {
-      if (SUPPLY_CHAIN_PROTECTED_FILES.includes(file)) {
+      // Match by basename: nested AGENTS.md / CLAUDE.md / .mcp.json are agent instruction files too.
+      if (SUPPLY_CHAIN_PROTECTED_FILES.includes(path.posix.basename(file))) {
         supplyChainFindings.push({
           rule: "protected_supply_chain_or_agent_config",
           file,
@@ -373,9 +377,43 @@ export function combineSecurityVerdicts(reviews = []) {
 }
 
 /**
+ * Read the PASS/FAIL verdict from a Markdown security report. Tolerates emphasis, backticks and
+ * heading styles (`**Verdict:** \`FAIL\``, `## Verdict\nPASS`). Any FAIL (including an ambiguous
+ * line naming both) wins; a report without an explicit verdict returns null so callers fail closed.
+ */
+export function parseReportVerdict(report) {
+  const lines = String(report || "").split(/\r?\n/);
+  let sawPass = false;
+  for (let i = 0; i < lines.length; i++) {
+    const labelAt = lines[i].search(/\bverdict\b/i);
+    if (labelAt < 0) continue;
+    let segment = lines[i].slice(labelAt + "verdict".length);
+    if (!/[a-z]/i.test(segment)) {
+      segment = lines.slice(i + 1).find((line) => line.trim()) || "";
+    }
+    const tokens = [
+      ...segment
+        .slice(0, 160)
+        .replace(/\b(?:fail[- ](?:closed|open|safe)|pass[- ]through)\b/gi, "")
+        .matchAll(/\b(PASS|FAIL)(?:ED)?\b/gi),
+    ].map((m) => m[1].toUpperCase());
+    if (tokens.includes("FAIL")) return "FAIL";
+    if (tokens.includes("PASS")) sawPass = true;
+  }
+  return sawPass ? "PASS" : null;
+}
+
+/**
  * Manually trigger a read-only 5-layer security review against a specific PR number
  * OR a target path/scope on the repo's default branch.
  * Supports combining multiple independent LLMs in parallel (fail-closed) for Cloudflare & VerifyX security audits.
+ *
+ * @param {{
+ *   config: any, repoConfig: any, prNumber?: number | null, scope?: string, customInstructions?: string,
+ *   methodology?: string, driver?: string, drivers?: string[] | null,
+ *   onProgress?: ((progress: { phase?: string, step?: string }) => void) | null,
+ *   state?: any, logger?: any, sandboxRunner?: any, agentInvoker?: (args: any) => Promise<any>
+ * }} params
  */
 export async function runManualSecurityReview({
   config,
@@ -503,7 +541,7 @@ export async function runManualSecurityReview({
       };
     }
     const report = String(res.stdout || "").trim();
-    const reviewerPassed = !/\bVerdict:\s*`?FAIL`?\b/i.test(report);
+    const reviewerPassed = parseReportVerdict(report) === "PASS";
     return {
       driver: res.driver || drv,
       model: res.model || "default",
@@ -519,24 +557,30 @@ export async function runManualSecurityReview({
     // True cloudflare/security-audit-skill 2-stage pipeline: Hunter != Independent Falsifier
     onProgress?.({ phase: "hunting", step: `Phase 1-2: ${targetDrivers[0]} mapping coverage ledger & hunting candidates` });
     const hunter = await runSingleReviewer(targetDrivers[0], prompt, "hunting");
-    onProgress?.({ phase: "validating", step: `Phase 3-5: ${targetDrivers[1]} independently falsifying candidate findings` });
-    const falsifierPrompt = [
-      `# Role: Independent Security Falsifier / Verifier (Phase 3–5) — ${repoFull}`,
-      `Target: **${targetDesc}**`,
-      "",
-      `An independent Hunter agent (\`${hunter.driver}/${hunter.model}\`) produced the candidate security audit below.`,
-      "**Your job (Cloudflare `security-audit-skill` Phase 3):** Independently inspect the referenced `file:line` locations in this read-only repo and **attempt to disprove/falsify each candidate**.",
-      "- Classify every candidate as **`CONFIRMED`**, **`NEEDS_VALIDATION`**, or **`REJECTED`** (false positive, citing the exact guard/test that disproves it).",
-      "- End with **Verdict:** `PASS` if zero `CONFIRMED` blocker/major vulnerabilities remain, otherwise **Verdict:** `FAIL`.",
-      "",
-      "## Hunter Candidate Report",
-      hunter.report.slice(0, 24_000),
-    ].join("\n");
-    const verifier = await runSingleReviewer(targetDrivers[1], falsifierPrompt, "validating");
-    reviewers = [
-      { ...hunter, role: "hunter" },
-      { ...verifier, role: "falsifier" },
-    ];
+    if (hunter.error) {
+      // A failed hunt leaves nothing to falsify: fail closed instead of letting the
+      // falsifier "pass" an empty candidate list.
+      reviewers = [{ ...hunter, role: "hunter" }];
+    } else {
+      onProgress?.({ phase: "validating", step: `Phase 3-5: ${targetDrivers[1]} independently falsifying candidate findings` });
+      const falsifierPrompt = [
+        `# Role: Independent Security Falsifier / Verifier (Phase 3–5) — ${repoFull}`,
+        `Target: **${targetDesc}**`,
+        "",
+        `An independent Hunter agent (\`${hunter.driver}/${hunter.model}\`) produced the candidate security audit below.`,
+        "**Your job (Cloudflare `security-audit-skill` Phase 3):** Independently inspect the referenced `file:line` locations in this read-only repo and **attempt to disprove/falsify each candidate**.",
+        "- Classify every candidate as **`CONFIRMED`**, **`NEEDS_VALIDATION`**, or **`REJECTED`** (false positive, citing the exact guard/test that disproves it).",
+        "- End with **Verdict:** `PASS` if zero `CONFIRMED` blocker/major vulnerabilities remain, otherwise **Verdict:** `FAIL`.",
+        "",
+        "## Hunter Candidate Report",
+        hunter.report.slice(0, 24_000),
+      ].join("\n");
+      const verifier = await runSingleReviewer(targetDrivers[1], falsifierPrompt, "validating");
+      reviewers = [
+        { ...hunter, role: "hunter" },
+        { ...verifier, role: "falsifier" },
+      ];
+    }
   } else {
     onProgress?.({ phase: "hunting", step: `Running ${targetDrivers.join(" + ")} in parallel (6-phase Cloudflare skill)` });
     reviewers = await Promise.all(targetDrivers.map((drv) => runSingleReviewer(drv, prompt, "hunting")));

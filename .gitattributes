@@ -1,0 +1,16 @@
+# Keep Linux-consumed files LF even when cloned with Git for Windows (core.autocrlf=true),
+# so Docker images and compose env files never see CRLF.
+* text=auto
+*.sh text eol=lf
+Dockerfile* text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.mjs text eol=lf
+*.ts text eol=lf
+*.tsx text eol=lf
+*.md text eol=lf
+.env.example text eol=lf
+.npmrc text eol=lf
+.nvmrc text eol=lf
+*.ps1 text eol=crlf

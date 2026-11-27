@@ -18,15 +18,15 @@ export function buildDevinInvocation({ prompt, model, readOnly = false }) {
     "false",
     "--permission-mode",
     readOnly ? "auto" : "dangerous",
-    "--prompt-file",
-    "/tmp/devin-prompt.txt",
   ];
 
   if (model && model !== "default") {
     args.push("--model", model);
   }
 
-  const script = `cat >/tmp/devin-prompt.txt && exec ${[devinBin, ...args].map(shellQuote).join(" ")}`;
+  // One prompt file per run: local-mode workers share /tmp, so a fixed path would let
+  // concurrent workers overwrite (and run) each other's prompts.
+  const script = `prompt_file="$(mktemp "\${TMPDIR:-/tmp}/devin-prompt.XXXXXX")" && cat >"$prompt_file" && exec ${[devinBin, ...args].map(shellQuote).join(" ")} --prompt-file "$prompt_file"`;
   return {
     command: "bash",
     args: ["-c", script],

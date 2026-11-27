@@ -1,0 +1,19 @@
+# Docker Sandboxes (sbx) mode. The factory stays in Docker; every agent CLI and Gate A script runs
+# in a microVM sandbox on the host, driven through scripts/sbx-bridge.mjs (sbx needs the host
+# hypervisor). Repos/worktrees move to a host folder so sbx can mount them.
+#
+#   docker compose --env-file .env -f docker/docker-compose.yml -f docker/docker-compose.sbx.yml up -d flue-factory
+services:
+  flue-factory:
+    environment:
+      FACTORY_EXECUTION_MODE: sbx
+      FACTORY_SBX_BRIDGE_URL: ${FACTORY_SBX_BRIDGE_URL:-http://host.docker.internal:7777}
+      FACTORY_SBX_BRIDGE_TOKEN: ${FACTORY_SBX_BRIDGE_TOKEN:?set FACTORY_SBX_BRIDGE_TOKEN}
+      FACTORY_SBX_PATH_MAP: /data=${FACTORY_SBX_HOST_DATA:?set FACTORY_SBX_HOST_DATA}
+      FACTORY_SBX_TEMPLATE: ${FACTORY_SBX_TEMPLATE:-}
+      FACTORY_SBX_MEMORY: ${FACTORY_SBX_MEMORY:-8g}
+      FACTORY_SBX_FORWARD_SECRETS: ${FACTORY_SBX_FORWARD_SECRETS:-false}
+    volumes:
+      - ${FACTORY_SBX_HOST_DATA}:/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

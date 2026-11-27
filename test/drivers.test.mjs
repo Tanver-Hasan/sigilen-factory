@@ -7,13 +7,13 @@ import { loadConfig } from "../src/config.mjs";
 import { buildAntigravityInvocation } from "../src/drivers/antigravity.mjs";
 import { buildClaudeInvocation } from "../src/drivers/claude.mjs";
 import { buildDriverInvocation, invokeAgent, isDriverMissingError, isRateLimitError, selectDistributedDrivers } from "../src/drivers/index.mjs";
-import { buildWorkerAuthEnvArgs } from "../src/drivers/sandbox.mjs";
+import { buildWorkerAuthEnv } from "../src/drivers/sandbox.mjs";
 import { createWorkerStreamTracker, finishIssuePipeline, getLiveAgentsSnapshot, startIssuePipeline, syncPipelinesWithTrackedItems } from "../src/drivers/stream-tracker.mjs";
 import { extractOAuthUrl } from "../src/drivers/oauth-login.mjs";
 import { StateStore } from "../src/state.mjs";
 
-test("buildWorkerAuthEnvArgs forwards subscription/cursor/read-only-CF tokens without leaking write or director keys", () => {
-  const args = buildWorkerAuthEnvArgs({
+test("buildWorkerAuthEnv forwards subscription/cursor/read-only-CF tokens without leaking write or director keys", () => {
+  const auth = buildWorkerAuthEnv({
     ANTHROPIC_API_KEY: "sk-ant-director-only",
     CLOUDFLARE_API_TOKEN: "cf-write-never-forward",
     CLAUDE_CODE_OAUTH_TOKEN: "oauth-sub-token",
@@ -21,23 +21,31 @@ test("buildWorkerAuthEnvArgs forwards subscription/cursor/read-only-CF tokens wi
     CLOUDFLARE_READONLY_API_TOKEN: "cf-ro-123",
     CLOUDFLARE_ACCOUNT_ID: "acct-999",
   });
-  assert.deepEqual(args, [
+  assert.deepEqual(auth.args, [
     "-e",
-    "CLAUDE_CODE_OAUTH_TOKEN=oauth-sub-token",
+    "CLAUDE_CODE_OAUTH_TOKEN",
     "-e",
-    "CURSOR_API_KEY=cursor-key-123",
+    "CURSOR_API_KEY",
     "-e",
-    "CLOUDFLARE_READONLY_API_TOKEN=cf-ro-123",
+    "CLOUDFLARE_READONLY_API_TOKEN",
     "-e",
-    "CLOUDFLARE_API_TOKEN=cf-ro-123",
+    "CLOUDFLARE_API_TOKEN",
     "-e",
-    "CLOUDFLARE_ACCOUNT_ID=acct-999",
+    "CLOUDFLARE_ACCOUNT_ID",
   ]);
+  assert.deepEqual(auth.env, {
+    CLAUDE_CODE_OAUTH_TOKEN: "oauth-sub-token",
+    CURSOR_API_KEY: "cursor-key-123",
+    CLOUDFLARE_READONLY_API_TOKEN: "cf-ro-123",
+    CLOUDFLARE_API_TOKEN: "cf-ro-123",
+    CLOUDFLARE_ACCOUNT_ID: "acct-999",
+  });
 
-  const optInApi = buildWorkerAuthEnvArgs({
+  const optInApi = buildWorkerAuthEnv({
     WORKER_ANTHROPIC_API_KEY: "sk-ant-worker-opt-in",
   });
-  assert.deepEqual(optInApi, ["-e", "ANTHROPIC_API_KEY=sk-ant-worker-opt-in"]);
+  assert.deepEqual(optInApi.args, ["-e", "ANTHROPIC_API_KEY"]);
+  assert.deepEqual(optInApi.env, { ANTHROPIC_API_KEY: "sk-ant-worker-opt-in" });
 });
 
 test("isRateLimitError detects subscription usage caps and HTTP 429", () => {

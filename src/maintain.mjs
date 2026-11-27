@@ -102,6 +102,12 @@ export function detectStalledPrs({
   return stalled;
 }
 
+/**
+ * @param {{
+ *   repoConfig: any, bands?: ReturnType<typeof loadControlBands>, autoCreateIssues?: boolean, state?: any,
+ *   activePipelineIssues?: number[], logger?: any, validator?: (args: any) => Promise<any>
+ * }} params
+ */
 export async function runMaintainCheck({
   repoConfig,
   bands = loadControlBands(),

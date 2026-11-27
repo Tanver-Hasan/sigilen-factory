@@ -22,15 +22,20 @@ export function verifyGitHubWebhookSignature(
 
 export interface WebhookDirective {
   shouldDispatch: boolean;
+  /** "shepherd": re-inspect PRs/deploys now; "factory_pass": claim newly queued work. */
+  action: "shepherd" | "factory_pass";
   conversationId: string;
   signalType: string;
   body: string;
   repoName: string;
+  prNumber?: number;
 }
 
+const isFactoryBranch = (ref: unknown) => typeof ref === "string" && ref.startsWith("factory/issue-");
+
 /**
- * Translate an authenticated GitHub webhook event into a Flue dispatch signal
- * (or ignore irrelevant events to save tokens).
+ * Translate an authenticated GitHub webhook event into a deterministic factory action (no LLM in
+ * the loop), or ignore events that cannot move a factory PR or deploy forward.
  */
 export function routeGitHubWebhook(
   eventName: string,
@@ -39,52 +44,93 @@ export function routeGitHubWebhook(
 ): WebhookDirective | null {
   const repoObj = payload.repository as { name?: string } | undefined;
   const repoName = repoObj?.name || "VerifyX";
+  const conversationId = `factory-${repoName.toLowerCase()}`;
+  const directive = (
+    action: WebhookDirective["action"],
+    signalType: string,
+    body: string,
+    prNumber?: number
+  ): WebhookDirective => ({ shouldDispatch: true, action, conversationId, signalType, body, repoName, prNumber });
 
   if (eventName === "issues" && payload.action === "labeled") {
     const label = (payload.label as { name?: string } | undefined)?.name;
     const issue = payload.issue as { number?: number; title?: string } | undefined;
     if (label === queuedLabel && issue?.number) {
-      return {
-        shouldDispatch: true,
-        conversationId: `factory-${repoName.toLowerCase()}`,
-        signalType: "github.issue.queued",
-        repoName,
-        body: `Issue #${issue.number} ("${issue.title ?? ""}") in ${repoName} was labeled ${queuedLabel}. Plan the queue and process eligible subtasks.`,
-      };
+      return directive(
+        "factory_pass",
+        "github.issue.queued",
+        `Issue #${issue.number} ("${issue.title ?? ""}") in ${repoName} was labeled ${queuedLabel}. Plan the queue and process eligible subtasks.`
+      );
     }
   }
 
+  const pr = payload.pull_request as { number?: number; merged?: boolean; head?: { ref?: string } } | undefined;
   if (
     (eventName === "pull_request_review" && payload.action === "submitted") ||
     (eventName === "pull_request_review_comment" && payload.action === "created")
   ) {
-    const pr = payload.pull_request as
-      | { number?: number; head?: { ref?: string } }
-      | undefined;
-    if (pr?.number && pr.head?.ref?.startsWith("factory/issue-")) {
-      return {
-        shouldDispatch: true,
-        conversationId: `factory-${repoName.toLowerCase()}`,
-        signalType: "github.pr.review",
-        repoName,
-        body: `New review feedback arrived on factory PR #${pr.number} in ${repoName}. Run shepherd_prs for ${repoName} to address unresolved threads and check merge readiness.`,
-      };
+    if (pr?.number && isFactoryBranch(pr.head?.ref)) {
+      return directive(
+        "shepherd",
+        "github.pr.review",
+        `New review feedback arrived on factory PR #${pr.number} in ${repoName}.`,
+        pr.number
+      );
     }
   }
 
+  if (
+    eventName === "pull_request" &&
+    ["closed", "synchronize", "ready_for_review", "reopened"].includes(String(payload.action)) &&
+    pr?.number &&
+    isFactoryBranch(pr.head?.ref)
+  ) {
+    return directive(
+      "shepherd",
+      pr.merged ? "github.pr.merged" : `github.pr.${payload.action}`,
+      `Factory PR #${pr.number} in ${repoName} was ${pr.merged ? "merged" : payload.action}.`,
+      pr.number
+    );
+  }
+
   if (eventName === "check_suite" && payload.action === "completed") {
-    const suite = payload.check_suite as
-      | { head_branch?: string; conclusion?: string }
-      | undefined;
-    if (suite?.head_branch?.startsWith("factory/issue-")) {
-      return {
-        shouldDispatch: true,
-        conversationId: `factory-${repoName.toLowerCase()}`,
-        signalType: "github.ci.completed",
-        repoName,
-        body: `CI check suite completed (${suite.conclusion ?? "unknown"}) for branch ${suite.head_branch} in ${repoName}. Run shepherd_prs for ${repoName} to fix failures or merge/park if green.`,
-      };
+    const suite = payload.check_suite as { head_branch?: string; conclusion?: string } | undefined;
+    if (isFactoryBranch(suite?.head_branch)) {
+      return directive(
+        "shepherd",
+        "github.ci.completed",
+        `CI check suite completed (${suite?.conclusion ?? "unknown"}) for branch ${suite?.head_branch} in ${repoName}.`
+      );
     }
+  }
+
+  if (eventName === "check_run" && payload.action === "completed") {
+    const run = payload.check_run as
+      | { name?: string; conclusion?: string; check_suite?: { head_branch?: string } }
+      | undefined;
+    if (isFactoryBranch(run?.check_suite?.head_branch)) {
+      return directive(
+        "shepherd",
+        "github.check_run.completed",
+        `Check "${run?.name ?? ""}" completed (${run?.conclusion ?? "unknown"}) on ${run?.check_suite?.head_branch} in ${repoName}.`
+      );
+    }
+  }
+
+  if (eventName === "workflow_run" && payload.action === "completed") {
+    const run = payload.workflow_run as { name?: string; path?: string; head_branch?: string; conclusion?: string } | undefined;
+    if (/deploy/i.test(`${run?.name ?? ""} ${run?.path ?? ""}`) || isFactoryBranch(run?.head_branch)) {
+      return directive(
+        "shepherd",
+        "github.workflow_run.completed",
+        `Workflow "${run?.name ?? ""}" completed (${run?.conclusion ?? "unknown"}) on ${run?.head_branch ?? "?"} in ${repoName}.`
+      );
+    }
+  }
+
+  if (eventName === "deployment_status") {
+    const status = payload.deployment_status as { state?: string } | undefined;
+    return directive("shepherd", "github.deployment_status", `Deployment status ${status?.state ?? "unknown"} in ${repoName}.`);
   }
 
   return null;

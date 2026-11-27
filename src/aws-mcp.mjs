@@ -413,6 +413,7 @@ function rememberSession(session) {
   }
 }
 
+/** @param {{ redirectUri?: string, region?: string, fetchImpl?: typeof fetch }} [options] */
 export async function startAwsMcpOAuth({ redirectUri, region, fetchImpl = fetch } = {}) {
   if (!redirectUri || !/^https?:\/\//.test(redirectUri)) {
     return { ok: false, error: "AWS sign-in needs an http(s) callback URL." };
@@ -449,6 +450,7 @@ export async function startAwsMcpOAuth({ redirectUri, region, fetchImpl = fetch 
   return { ok: true, url: url.toString() };
 }
 
+/** @param {{ code?: string, state?: string, fetchImpl?: typeof fetch }} [options] */
 export async function completeAwsMcpOAuth({ code, state, fetchImpl = fetch } = {}) {
   const session = oauthSessions.get(String(state || ""));
   if (!session || !code) {

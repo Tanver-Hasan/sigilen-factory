@@ -11,6 +11,7 @@ export function buildClaudeInvocation({
   streamJson = false,
   maxTurns = Number.parseInt(process.env.FACTORY_MAX_TURNS || "60", 10) || 60,
   mcpConfigPath = process.env.FACTORY_CLAUDE_MCP_CONFIG || "/agent-home/.claude-mcp.json",
+  resumeSessionId = null,
 }) {
   const args = [
     "-p",
@@ -23,6 +24,12 @@ export function buildClaudeInvocation({
 
   if (model) {
     args.push("--model", model);
+  }
+
+  // Continue an earlier session (sessions live on the persistent /agent-home volume) so a fixer
+  // starts with the implementer's full context instead of re-reading the repository.
+  if (resumeSessionId) {
+    args.push("--resume", String(resumeSessionId));
   }
 
   if (mcpConfigPath && fs.existsSync(mcpConfigPath)) {

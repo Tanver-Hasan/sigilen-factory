@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { LeadTimePanel } from "./components/LeadTimePanel";
 import {
   Activity,
   Bot,
@@ -948,6 +949,8 @@ export function App() {
   const repoFull = plan?.repo || `Tanver-Hasan/${repo}`;
   const liveWorkers = status?.liveAgents?.workers || [];
   const livePipelines = status?.liveAgents?.pipelines || [];
+  // A fixer is running for an issue exactly while a live worker with role "fixer" exists for it.
+  const fixerIssues = new Set(liveWorkers.filter((w) => w.role === "fixer" && w.issueNumber).map((w) => Number(w.issueNumber)));
   const followedPipeline =
     livePipelines.find((p) => p.key === selectedPipelineKey) || livePipelines[0] || null;
   const followedIssue = followedPipeline ? String(followedPipeline.issueNumber) : "";
@@ -1349,24 +1352,32 @@ export function App() {
                 draftSubtasks: plannerDraft?.subtasks?.length ?? 0,
                 queuedCount: plan?.eligible?.length ?? 0,
                 implementingIssues: livePipelines.filter((p) => p.phase === "implementing" && p.issueNumber > 0).map((p) => p.issueNumber),
-                gateAIssues: livePipelines.filter((p) => p.phase === "gate_a").map((p) => p.issueNumber),
+                gateAIssues: livePipelines
+                  .filter((p) => p.phase === "gate_a" && !fixerIssues.has(p.issueNumber))
+                  .map((p) => p.issueNumber),
+                buildFixingIssues: livePipelines
+                  .filter((p) => (p.phase === "gate_a" || p.phase === "gate_b") && fixerIssues.has(p.issueNumber))
+                  .map((p) => p.issueNumber),
                 gateBIssues: livePipelines
-                  .filter((p) => p.phase === "gate_b" || p.phase === "creating_pr")
+                  .filter((p) => (p.phase === "gate_b" && !fixerIssues.has(p.issueNumber)) || p.phase === "creating_pr")
                   .map((p) => p.issueNumber),
                 securityElevatedCount: livePipelines.filter((p) => p.securityElevated).length,
                 secBlocks: (securityAudit?.secretBlocks ?? 0) + (securityAudit?.supplyChainBlocks ?? 0),
                 secPassed: securityAudit?.securityReviewsPassed ?? 0,
-                openPrIssues: (status?.trackedItems || [])
+                openPrIssues: (status?.items || [])
                   .filter((it) => it.stage === "pr_open" || it.stage === "ready_for_review")
                   .map((it) => it.prNumber || it.issueNumber),
                 creatingPrCount: livePipelines.filter((p) => p.phase === "creating_pr").length,
-                prReviewCount: (status?.trackedItems || []).filter(
+                prReviewCount: (status?.items || []).filter(
                   (it) => it.stage === "pr_open" || it.stage === "ready_for_review"
                 ).length,
                 prGateBCount: livePipelines.filter((p) => p.phase === "pr_gate_b").length,
-                deployingCount: (status?.trackedItems || []).filter((it) => it.stage === "merged").length,
-                monitoringCount: (status?.trackedItems || []).filter((it) => it.stage === "monitoring_deploy").length,
-                deployedCount: (status?.trackedItems || []).filter((it) => it.stage === "deployed").length,
+                prFixingCount: livePipelines.filter(
+                  (p) => (p.phase === "pr_review" && fixerIssues.has(p.issueNumber)) || p.phase === "pr_gate_b"
+                ).length,
+                deployingCount: (status?.items || []).filter((it) => it.stage === "merged").length,
+                monitoringCount: (status?.items || []).filter((it) => it.stage === "monitoring_deploy").length,
+                deployedCount: (status?.items || []).filter((it) => it.stage === "deployed").length,
                 evalRuns: evalsData?.evals?.totalRuns ?? 0,
                 firstPassPct: evalsData?.evals?.firstPassRatePct ?? 0,
                 lessonsCount: evalsData?.lessons?.length ?? 0,
@@ -2777,7 +2788,7 @@ export function App() {
                   </button>
                 </div>
                 {(() => {
-                  const deployTracked = (status?.trackedItems || []).filter((it) =>
+                  const deployTracked = (status?.items || []).filter((it) =>
                     ["merged", "deploy_failed", "deployed"].includes(it.stage)
                   );
                   if (deployTracked.length === 0) {
@@ -2934,6 +2945,7 @@ export function App() {
                       <div className="text-[10px] text-slate-400">Avg Time</div>
                     </div>
                   </div>
+                  <LeadTimePanel />
                   {(evalsData?.evals?.byModel?.length ?? 0) > 0 && (
                     <div className="mb-3 rounded-xl border border-white/[0.07] bg-[#0e1422] p-2.5">
                       <div className="mb-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">

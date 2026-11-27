@@ -21,6 +21,7 @@ export function loadConfig(configPath = path.join(FACTORY_ROOT, "config", "repos
     ...parsed.defaults.mergePolicy,
     ...(mergeModeEnv === "auto-all-verified" ||
     mergeModeEnv === "auto-low-risk" ||
+    mergeModeEnv === "auto-verified" ||
     mergeModeEnv === "human-only"
       ? { mode: mergeModeEnv }
       : {}),
@@ -38,7 +39,7 @@ export function loadConfig(configPath = path.join(FACTORY_ROOT, "config", "repos
   };
 
   const runtime = {
-    executionMode: process.env.FACTORY_EXECUTION_MODE === "docker" ? "docker" : "local",
+    executionMode: ["docker", "sbx"].includes(process.env.FACTORY_EXECUTION_MODE || "") ? process.env.FACTORY_EXECUTION_MODE : "local",
     workerImage: process.env.FACTORY_WORKER_IMAGE || "verifyx-factory-worker:latest",
     workerCpus: process.env.FACTORY_WORKER_CPUS || "4",
     workerMemory: process.env.FACTORY_WORKER_MEMORY || "8g",
@@ -59,7 +60,7 @@ export function loadConfig(configPath = path.join(FACTORY_ROOT, "config", "repos
       claude: {
         high: process.env.CLAUDE_MODEL_HIGH || "opus",
         standard: process.env.CLAUDE_MODEL_STANDARD || "opus",
-        fast: process.env.CLAUDE_MODEL_FAST || "opus",
+        fast: process.env.CLAUDE_MODEL_FAST || "sonnet",
       },
       cursor: {
         high: process.env.CURSOR_MODEL_HIGH || "grok-4.7-high",

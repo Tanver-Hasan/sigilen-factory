@@ -188,6 +188,15 @@ export function buildPlannerRuntimeConfig(config, driver = "auto") {
  * Runs a read-only frontier planner agent (defaults to Claude frontier model / opus or FACTORY_PLANNER_MODEL,
  * failing over to Cursor grok-4.7-xhigh if Claude is in cooldown) against the latest repo checkout,
  * synthesizes intent.md + spec.md, and optionally publishes the GitHub Epic and dependency-linked Sub-Issues.
+ *
+ * @param {{
+ *   config: any, repoConfig: any, goal: string, constraints?: string, driver?: string, publish?: boolean,
+ *   state?: any, logger?: any, sandboxRunner?: any, signal?: AbortSignal | null
+ * }} params
+ * @returns {Promise<{
+ *   aborted?: boolean, driver: string, model: string | null, reply?: string, draftPlan?: null, planUpdated?: boolean,
+ *   intent_md?: string, spec_md?: string, epic?: any, subtasks?: any[], created?: PublishedPlan
+ * }>}
  */
 export async function runResearchAndPlan({
   config,
@@ -240,7 +249,7 @@ export async function runResearchAndPlan({
       driver: res.driver || plannerDriver,
       model: res.model || plannerModel,
       reply: "",
-      draftPlan,
+      draftPlan: null,
       planUpdated: false,
     };
   }
@@ -278,7 +287,17 @@ export async function runResearchAndPlan({
 }
 
 /**
+ * @typedef {{
+ *   epic: { number: number | null, url: string } | null,
+ *   subtasks: Array<{ id: string | null, number: number | null, title: string, url: string }>
+ * }} PublishedPlan
+ */
+
+/**
  * Publish an owner-approved plan (Epic + dependency-linked Sub-Issues) to GitHub.
+ *
+ * @param {{ repoConfig: any, plan: any, driver?: string, model?: string | null, logger?: any }} params
+ * @returns {Promise<PublishedPlan>}
  */
 export async function publishPlanToGitHub({ repoConfig, plan, driver = "claude", model = null, logger }) {
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
@@ -361,6 +380,11 @@ export async function publishPlanToGitHub({ repoConfig, plan, driver = "claude",
  * Interactive multi-turn Research & Planning conversation against a read-only checkout.
  * Explains research findings, compares architectural options, answers owner questions,
  * and emits an optional fenced JSON draft plan for explicit human approval before publishing.
+ *
+ * @param {{
+ *   config: any, repoConfig: any, messages?: Array<{ role: string, text: string, ts?: string, driver?: string, model?: string }>,
+ *   draftPlan?: any, driver?: string, state?: any, logger?: any, sandboxRunner?: any, signal?: AbortSignal | null
+ * }} params
  */
 export async function runPlannerChatTurn({
   config,

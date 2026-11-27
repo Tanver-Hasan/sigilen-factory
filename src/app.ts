@@ -1,11 +1,12 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { dispatch } from "@flue/runtime";
+import { dispatch, observe, setProvider } from "@flue/runtime";
 import { createAgentRouter } from "@flue/runtime/routing";
 import { Cron } from "croner";
 import { Hono } from "hono";
 import { FactoryDirector } from "./agents/factory-director.ts";
+import { factoryCliProvider } from "./flue/cli-provider.ts";
 import {
   awsMcpPublicStatus,
   awsOAuthRedirectUri,
@@ -28,7 +29,9 @@ import {
   saveCloudflareMcpToken,
   startCloudflareMcpOAuth,
 } from "./cloudflare-mcp.mjs";
+import { createCoalescingRunner } from "./coalesce.mjs";
 import { FACTORY_ROOT, getRepoConfig, loadConfig } from "./config.mjs";
+import { computeLeadTimeStats } from "./lead-time.mjs";
 import { validateDeployedService } from "./deploy-check.mjs";
 import { invokeAgent, probeDrivers, selectDistributedDrivers } from "./drivers/index.mjs";
 import { cleanupOrphanWorkerContainers } from "./drivers/sandbox.mjs";
@@ -56,7 +59,8 @@ import { buildPlannerRuntimeConfig, confirmUnansweredInstructions, publishPlanTo
 import { selectModelTier } from "./scheduler.mjs";
 import { runManualSecurityReview, SecurityAuditLog } from "./security-gate.mjs";
 import { shepherdOpenPrs } from "./shepherd.mjs";
-import { StateStore } from "./state.mjs";
+import { openStateStore, StateStore } from "./state.mjs";
+import { isCrossSiteWrite } from "./http-guard.ts";
 import { renderControlUiHtml } from "./ui.ts";
 import { ensureBaseRepo } from "./worktree.mjs";
 import { routeGitHubWebhook, verifyGitHubWebhookSignature } from "./webhook.ts";
@@ -66,7 +70,7 @@ loadCloudflareMcpAuth();
 loadAwsMcpAuth();
 
 const quotaReopen = createQuotaReopenScheduler();
-const quotaReopenPending = new Set();
+const quotaReopenPending = new Set<string>();
 let quotaReopenRunning = false;
 
 function applyKnownQuotaResets() {
@@ -103,7 +107,7 @@ async function runQuotaReopen() {
   quotaReopenRunning = true;
   try {
     while (quotaReopenPending.size > 0) {
-      const driver = quotaReopenPending.values().next().value;
+      const [driver] = quotaReopenPending;
       quotaReopenPending.delete(driver);
       try {
         logger.info("quota_reopen_probe", { driver });
@@ -131,7 +135,25 @@ async function runQuotaReopen() {
     armQuotaReopens();
   }
 }
+// Flue's model calls run through the factory's agent CLIs and their OAuth logins (no API keys):
+// `useModel("factory-cli/auto")` uses the configured driver failover chain.
+setProvider(factoryCliProvider());
+
+// Flue runtime events: surface agent work that did not complete (failed or aborted submissions).
+observe((event) => {
+  const e = event as { type?: string; outcome?: string; agentName?: string; submissionId?: string; error?: { message?: string } };
+  if (e.type === "submission_settled" && e.outcome && e.outcome !== "completed") {
+    logger.warn("flue_submission_not_completed", {
+      agent: e.agentName,
+      submission: e.submissionId,
+      outcome: e.outcome,
+      error: e.error?.message,
+    });
+  }
+});
+
 const app = new Hono();
+let shuttingDown = false;
 
 type ShellMessage = {
   ts: string;
@@ -267,8 +289,9 @@ function buildLiveAgentsWithStartingRuns(state: StateStore) {
 }
 
 let slotRefillTimer: ReturnType<typeof setTimeout> | null = null;
-function scheduleImmediateSlotRefill(reason: string) {
-  if (process.env.FACTORY_CRON_ENABLED !== "true") return;
+function scheduleImmediateSlotRefill(reason: string, { force = false }: { force?: boolean } = {}) {
+  // `force`: an explicit owner signal (an issue labeled factory:queued) starts work even when the cron is off.
+  if (shuttingDown || (!force && process.env.FACTORY_CRON_ENABLED !== "true")) return;
   if (slotRefillTimer) return;
   slotRefillTimer = setTimeout(() => {
     slotRefillTimer = null;
@@ -277,9 +300,11 @@ function scheduleImmediateSlotRefill(reason: string) {
       const maxSlots = config.runtime.concurrency || 2;
       const state = getSharedStateStore();
       syncPipelinesWithTrackedItems(state.listItems());
-      const reservedForDeploy = (getLiveAgentsSnapshot().pipelines || []).filter(
-        (p) => p.phase === "awaiting_deploy"
-      ).length;
+      // Pipelining (default): PRs waiting on CI/review/deploy no longer hold coding slots.
+      const reservedForDeploy =
+        process.env.FACTORY_WAIT_FOR_PR_DEPLOY === "true"
+          ? (getLiveAgentsSnapshot().pipelines || []).filter((p) => p.phase === "awaiting_deploy").length
+          : 0;
       if (activeRuns.length + reservedForDeploy >= maxSlots) return;
 
       const focus = getFocusTarget();
@@ -341,7 +366,7 @@ function scheduleImmediateSlotRefill(reason: string) {
 let sharedStateStore: StateStore | null = null;
 function getSharedStateStore() {
   if (!sharedStateStore) {
-    sharedStateStore = new StateStore(loadConfig().runtime.stateFile);
+    sharedStateStore = openStateStore(loadConfig().runtime.stateFile);
   }
   return sharedStateStore;
 }
@@ -416,6 +441,23 @@ function getConfiguredMcpServers() {
   ];
 }
 
+// Reject cross-site writes (CSRF) to the control API, with or without FACTORY_API_TOKEN.
+for (const guarded of ["/agents/*", "/api/*"]) {
+  app.use(guarded, async (c, next) => {
+    const crossSite = isCrossSiteWrite(c.req.method, {
+      origin: c.req.header("origin"),
+      host: c.req.header("host"),
+      forwardedHost: c.req.header("x-forwarded-host"),
+      secFetchSite: c.req.header("sec-fetch-site"),
+    });
+    if (crossSite) {
+      logger.warn("cross_site_request_blocked", { path: c.req.path, origin: c.req.header("origin") || null });
+      return c.json({ error: "cross_site_request_blocked" }, 403);
+    }
+    return next();
+  });
+}
+
 // Optional bearer token protection when exposing the local server beyond localhost.
 const apiToken = process.env.FACTORY_API_TOKEN || "";
 if (apiToken) {
@@ -434,6 +476,18 @@ if (apiToken) {
 }
 
 app.get("/healthz", (c) => c.json({ ok: true, runtime: "flue-2.3" }));
+// Readiness: stop receiving traffic while draining for shutdown or when state can't be written.
+app.get("/readyz", (c) => {
+  if (shuttingDown) return c.json({ ready: false, reason: "shutting_down" }, 503);
+  try {
+    const stateDir = path.dirname(loadConfig().runtime.stateFile);
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.accessSync(stateDir, fs.constants.W_OK);
+  } catch {
+    return c.json({ ready: false, reason: "state_dir_not_writable" }, 503);
+  }
+  return c.json({ ready: true });
+});
 
 app.get("/api/mcp/cloudflare", (c) => c.json(cloudflareMcpPublicStatus()));
 
@@ -580,7 +634,7 @@ app.get("/api/status", async (c) => {
   return c.json({
     executionMode: config.runtime.executionMode,
     mergePolicy: config.mergePolicy.mode,
-    directorModel: process.env.FLUE_DIRECTOR_MODEL || "anthropic/claude-haiku-4-5",
+    directorModel: process.env.FLUE_DIRECTOR_MODEL || "factory-cli/auto",
     focus,
     cron: {
       enabled: process.env.FACTORY_CRON_ENABLED === "true",
@@ -952,6 +1006,61 @@ async function refillAfterDeploy(repoKey: string) {
   }
 }
 
+// Event-driven PR shepherd: webhooks and the in-flight poll request a run; bursts coalesce into
+// one run per repo and never overlap, so PR/CI/deploy changes are handled within seconds.
+const shepherdRunners = new Map<string, ReturnType<typeof createCoalescingRunner>>();
+
+function requestShepherd(repoKey: string, reason: string) {
+  if (shuttingDown) return;
+  const config = loadConfig();
+  let repoConfig: ReturnType<typeof getRepoConfig>;
+  try {
+    repoConfig = getRepoConfig(config, repoKey);
+  } catch {
+    return;
+  }
+  const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+  let runner = shepherdRunners.get(repoFull);
+  if (!runner) {
+    runner = createCoalescingRunner({
+      debounceMs: Number.parseInt(process.env.FACTORY_SHEPHERD_DEBOUNCE_MS || "2000", 10) || 2000,
+      run: (reasons) => runEventShepherd(repoConfig, reasons),
+      onError: (err) =>
+        logger.error("event_shepherd_failed", { repo: repoFull, error: err instanceof Error ? err.message : String(err) }),
+    });
+    shepherdRunners.set(repoFull, runner);
+  }
+  runner.request(reason);
+}
+
+async function runEventShepherd(repoConfig: ReturnType<typeof getRepoConfig>, reasons: string[]) {
+  const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+  if (activeRuns.some((r) => r.kind === "shepherd" && r.repo === repoFull)) {
+    // A manual or cron PR Pilot run is already active; look again once it has had time to finish.
+    setTimeout(() => requestShepherd(repoConfig.name, "retry_after_busy"), 15_000).unref();
+    return;
+  }
+  const runEntry: ActiveRun = {
+    id: `evt-shep-${Date.now().toString(36)}`,
+    kind: "shepherd",
+    repo: repoFull,
+    epic: null,
+    driver: "auto",
+    startedAt: new Date().toISOString(),
+  };
+  activeRuns.push(runEntry);
+  let deployed = false;
+  try {
+    const outcomes = await shepherdOpenPrs({ config: loadConfig(), repoConfig, state: getSharedStateStore(), logger });
+    deployed = outcomes.some((outcome) => outcome.action === "deployed");
+    logger.info("event_shepherd_complete", { repo: repoFull, reasons: reasons.slice(0, 5), count: outcomes.length, deployed });
+  } finally {
+    const idx = activeRuns.findIndex((r) => r.id === runEntry.id);
+    if (idx >= 0) activeRuns.splice(idx, 1);
+  }
+  if (deployed) await refillAfterDeploy(repoConfig.name);
+}
+
 app.post("/api/issues/:number/defer", async (c) => {
   const issueNumber = Number.parseInt(c.req.param("number"), 10);
   if (!Number.isInteger(issueNumber) || issueNumber <= 0) {
@@ -1271,7 +1380,7 @@ app.post("/api/agent/chat", async (c) => {
   try {
     const config = loadConfig();
     const repoConfig = getRepoConfig(config, repoKey);
-    const state = new StateStore(config.runtime.stateFile);
+    const state = getSharedStateStore();
 
     const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
     const liveSnap = getLiveAgentsSnapshot();
@@ -1305,7 +1414,7 @@ app.post("/api/agent/chat", async (c) => {
       .join(",");
     const targetTier = targetItem ? selectModelTier(targetItem.labels || []) : "standard";
 
-    const modelsOverride = { ...config.runtime.models };
+    const modelsOverride: Record<string, Record<string, string>> = { ...config.runtime.models };
     if (selectedDriver === "auto" && codingPrimary && codingModel && codingModel !== "default") {
       modelsOverride[codingPrimary] = {
         ...(modelsOverride[codingPrimary] || {}),
@@ -1509,7 +1618,7 @@ app.post("/api/security/review", async (c) => {
       body.prNumber !== undefined && body.prNumber !== null && String(body.prNumber).trim() !== ""
         ? Number.parseInt(String(body.prNumber).replace(/^#/, ""), 10)
         : null;
-    const validPr = Number.isInteger(parsedPr) && parsedPr > 0 ? parsedPr : null;
+    const validPr = parsedPr !== null && Number.isInteger(parsedPr) && parsedPr > 0 ? parsedPr : null;
     const scope = String(body.scope || "").trim();
     const customInstructions = String(body.customInstructions || "").trim();
     const methodology = String(body.methodology || "hunter-verifier").trim();
@@ -1630,6 +1739,10 @@ app.post("/api/drivers/:driver/oauth/cancel", (c) => {
   return c.json(cancelDriverOAuthLogin(driver));
 });
 
+app.get("/api/metrics/lead-time", (c) =>
+  c.json({ stages: computeLeadTimeStats(getSharedStateStore().listItems()) })
+);
+
 app.get("/api/evals", (c) => {
   const config = loadConfig();
   const repoKey = c.req.query("repo") || getFocusTarget().repo || "VerifyX";
@@ -1679,8 +1792,8 @@ type PlannerSession = {
     subtasks: Array<{ id?: string; title: string; labels?: string[]; depends_on?: string[]; body?: string }>;
   } | null;
   published: {
-    epic?: { number: number; url: string } | null;
-    subtasks?: Array<{ id?: string | null; number: number; title: string; url: string }>;
+    epic?: { number: number | null; url: string } | null;
+    subtasks?: Array<{ id?: string | null; number: number | null; title: string; url: string }>;
   } | null;
 };
 
@@ -2003,7 +2116,7 @@ app.post("/api/maintain/check", async (c) => {
       activePipelineIssues: (getLiveAgentsSnapshot().pipelines || []).map((p) => p.issueNumber),
       logger,
     });
-    return c.json({ ok: report.ok, ...report });
+    return c.json(report);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     logger.error("api_maintain_failed", { error: msg });
@@ -2043,6 +2156,11 @@ app.post("/webhooks/github", async (c) => {
 
   const eventName = c.req.header("x-github-event") || "";
   const deliveryId = c.req.header("x-github-delivery") || "";
+  // Redeliveries reuse the delivery ID: handle each delivery once.
+  // The ID is persisted in SQLite, so a redelivery after a restart is recognised too.
+  if (deliveryId && !getSharedStateStore().rememberWebhookDelivery(deliveryId)) {
+    return c.json({ duplicate: true, deliveryId }, 200);
+  }
   const config = loadConfig();
   const directive = routeGitHubWebhook(eventName, payload, config.labels.queued);
 
@@ -2050,28 +2168,24 @@ app.post("/webhooks/github", async (c) => {
     return c.json({ ignored: true, event: eventName }, 200);
   }
 
-  const receipt = await dispatch(FactoryDirector, {
-    id: directive.conversationId,
-    message: {
-      kind: "signal",
-      type: directive.signalType,
-      body: directive.body,
-      attributes: {
-        repo: directive.repoName,
-        event: eventName,
-        deliveryId,
-      },
-    },
-  });
-
-  logger.info("github_webhook_dispatched", {
+  // Deterministic routing with no LLM round-trip; the work runs in the background so the reply
+  // lands well within GitHub's 10-second delivery timeout.
+  if (directive.action === "factory_pass") {
+    scheduleImmediateSlotRefill(`webhook:${directive.signalType}`, { force: true });
+  } else {
+    requestShepherd(directive.repoName, `webhook:${directive.signalType}`);
+  }
+  logger.info("github_webhook_routed", {
     event: eventName,
     repo: directive.repoName,
-    conversationId: directive.conversationId,
+    action: directive.action,
+    signal: directive.signalType,
+    pr: directive.prNumber ?? null,
   });
 
-  return c.json({ accepted: true, receipt }, 202);
+  return c.json({ accepted: true, action: directive.action }, 202);
 });
+
 
 // Mount durable Flue agent routes: POST/GET /agents/factory/:id
 app.route("/agents/factory", createAgentRouter(FactoryDirector));
@@ -2245,6 +2359,45 @@ if (process.env.FACTORY_LESSONS_CONSOLIDATE_CRON !== "false") {
       }
     }
   );
+}
+
+// Process-level resilience: a stray rejection in a background task must not take the factory
+// down; an uncaught exception leaves unknown state, so log it and let the supervisor restart us
+// (boot auto-resume then continues interrupted work from its checkpoints).
+process.on("unhandledRejection", (reason) => {
+  logger.error("unhandled_rejection", { error: reason instanceof Error ? reason.stack || reason.message : String(reason) });
+});
+process.on("uncaughtException", (err) => {
+  logger.error("uncaught_exception", { error: err.stack || err.message });
+  process.exit(1);
+});
+
+// Graceful shutdown: stop claiming work, reap worker containers so none keep editing worktrees
+// unsupervised, then exit within the platform's stop grace period. State is already durable.
+function shutdown(signal: string) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  logger.warn("factory_shutdown", { signal, activeRuns: activeRuns.length });
+  const reap = loadConfig().runtime.executionMode === "docker" ? cleanupOrphanWorkerContainers(logger) : Promise.resolve(0);
+  void Promise.race([reap, new Promise((resolve) => setTimeout(resolve, 8000))]).finally(() => process.exit(0));
+}
+process.once("SIGTERM", () => shutdown("SIGTERM"));
+process.once("SIGINT", () => shutdown("SIGINT"));
+
+// While PRs are open, merging, or deploying, re-check them every minute (webhooks usually arrive
+// first; this catches anything missed) instead of waiting for the 10-minute cron.
+const inflightPollSec = Number.parseInt(process.env.FACTORY_INFLIGHT_POLL_SEC ?? "60", 10);
+if (Number.isFinite(inflightPollSec) && inflightPollSec > 0) {
+  const inFlightStages = new Set(["pr_open", "ready_for_review", "merged", "monitoring_deploy"]);
+  setInterval(() => {
+    const repos = new Set(
+      getSharedStateStore()
+        .listItems()
+        .filter((item) => inFlightStages.has(item.stage))
+        .map((item) => String(item.repo || "").split("/").pop() || "")
+    );
+    for (const repo of repos) if (repo) requestShepherd(repo, "in_flight_poll");
+  }, inflightPollSec * 1000).unref();
 }
 
 // Automatically discover which subscriptions have valid quota shortly after boot,

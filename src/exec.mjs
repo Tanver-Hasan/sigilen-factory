@@ -3,6 +3,49 @@ import { spawn } from "node:child_process";
 const MAX_CAPTURE_BYTES = 2 * 1024 * 1024;
 
 /**
+ * Bounded output capture that keeps the first and the last half of the byte budget.
+ * Agent CLIs print their final verdict/JSON at the very end, so dropping the middle
+ * (instead of the tail) keeps both headers and final answers parseable.
+ */
+function createOutputCapture(limit = MAX_CAPTURE_BYTES) {
+  const half = Math.floor(limit / 2);
+  const head = [];
+  const tail = [];
+  let headBytes = 0;
+  let tailBytes = 0;
+  let droppedBytes = 0;
+  return {
+    push(chunk) {
+      let rest = chunk;
+      if (headBytes < half) {
+        const take = Math.min(half - headBytes, rest.length);
+        head.push(rest.subarray(0, take));
+        headBytes += take;
+        rest = rest.subarray(take);
+      }
+      if (rest.length === 0) return;
+      tail.push(rest);
+      tailBytes += rest.length;
+      while (tailBytes > half) {
+        const excess = tailBytes - half;
+        if (tail[0].length <= excess) {
+          tailBytes -= tail[0].length;
+          droppedBytes += tail.shift().length;
+        } else {
+          tail[0] = tail[0].subarray(excess);
+          tailBytes -= excess;
+          droppedBytes += excess;
+        }
+      }
+    },
+    toString() {
+      if (droppedBytes === 0) return Buffer.concat([...head, ...tail]).toString("utf8");
+      return `${Buffer.concat(head).toString("utf8")}\n...[${droppedBytes} bytes truncated]...\n${Buffer.concat(tail).toString("utf8")}`;
+    },
+  };
+}
+
+/**
  * Run a child process with explicit argv (no shell unless explicitly requested),
  * hard timeout, and bounded stdout/stderr capture.
  */
@@ -15,6 +58,7 @@ export function runCmd(command, args = [], options = {}) {
     shell = false,
     onStdoutLine = null,
     signal = null,
+    maxCaptureBytes = MAX_CAPTURE_BYTES,
   } = options;
 
   return new Promise((resolve) => {
@@ -26,13 +70,20 @@ export function runCmd(command, args = [], options = {}) {
       stdio: ["pipe", "pipe", "pipe"],
     });
 
-    const stdoutChunks = [];
-    const stderrChunks = [];
-    let stdoutBytes = 0;
-    let stderrBytes = 0;
+    const stdoutCapture = createOutputCapture(maxCaptureBytes);
+    const stderrCapture = createOutputCapture();
     let stdoutLineBuf = "";
     let timedOut = false;
     let aborted = false;
+
+    const emitLine = (line) => {
+      if (!line.trim()) return;
+      try {
+        onStdoutLine(line);
+      } catch {
+        // Ignore listener errors so process capture is unaffected
+      }
+    };
 
     const killChild = () => {
       try {
@@ -70,40 +121,31 @@ export function runCmd(command, args = [], options = {}) {
         : null;
 
     child.stdout.on("data", (chunk) => {
-      if (stdoutBytes < MAX_CAPTURE_BYTES) {
-        stdoutChunks.push(chunk);
-        stdoutBytes += chunk.length;
-      }
+      stdoutCapture.push(chunk);
       if (typeof onStdoutLine === "function") {
         stdoutLineBuf += chunk.toString("utf8");
         const lines = stdoutLineBuf.split(/\r?\n/);
         stdoutLineBuf = lines.pop() ?? "";
-        for (const line of lines) {
-          if (line.trim()) {
-            try {
-              onStdoutLine(line);
-            } catch {
-              // Ignore listener errors so process capture is unaffected
-            }
-          }
-        }
+        for (const line of lines) emitLine(line);
       }
     });
 
     child.stderr.on("data", (chunk) => {
-      if (stderrBytes < MAX_CAPTURE_BYTES) {
-        stderrChunks.push(chunk);
-        stderrBytes += chunk.length;
-      }
+      stderrCapture.push(chunk);
     });
+
+    // A child that exits (or fails to spawn) before consuming stdin makes the pending write
+    // fail with EPIPE. Without a listener that error is thrown and crashes the whole server;
+    // the exit code already reports the failure, so the write error is ignored here.
+    child.stdin.on("error", () => {});
 
     child.on("error", (err) => {
       if (timer) clearTimeout(timer);
       if (signal) signal.removeEventListener("abort", onAbort);
       resolve({
         code: aborted ? 124 : -1,
-        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
-        stderr: `${Buffer.concat(stderrChunks).toString("utf8")}\n${err.message}`.trim(),
+        stdout: stdoutCapture.toString(),
+        stderr: `${stderrCapture.toString()}\n${err.message}`.trim(),
         timedOut,
         aborted,
         durationMs: Date.now() - startedAt,
@@ -114,11 +156,15 @@ export function runCmd(command, args = [], options = {}) {
     child.on("close", (code, sig) => {
       if (timer) clearTimeout(timer);
       if (signal) signal.removeEventListener("abort", onAbort);
+      if (typeof onStdoutLine === "function" && stdoutLineBuf) {
+        emitLine(stdoutLineBuf);
+        stdoutLineBuf = "";
+      }
       resolve({
         code: aborted ? 124 : (code ?? (sig ? 128 : 1)),
         signal: sig ?? null,
-        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
-        stderr: Buffer.concat(stderrChunks).toString("utf8"),
+        stdout: stdoutCapture.toString(),
+        stderr: stderrCapture.toString(),
         timedOut,
         aborted,
         durationMs: Date.now() - startedAt,

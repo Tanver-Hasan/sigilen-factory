@@ -193,21 +193,23 @@ export function selectDistributedDrivers({
  * subscription rate-limit detection and transparent failover across Claude, Cursor,
  * and Google Antigravity Pro.
  */
-export async function invokeAgent({
-  config,
-  state,
-  logger,
-  role,
-  tier = "standard",
-  prompt,
-  worktreePath,
-  baseRepoPath,
-  readOnly = false,
-  allowGithubCli = false,
-  sandboxRunner = runInSandbox,
-  onDriverStart = null,
-  signal = null,
-}) {
+export async function invokeAgent(params) {
+  const {
+    config,
+    state,
+    logger,
+    role,
+    tier = "standard",
+    prompt,
+    worktreePath,
+    baseRepoPath,
+    readOnly = false,
+    allowGithubCli = false,
+    sandboxRunner = runInSandbox,
+    onDriverStart = null,
+    signal = null,
+    resumeSessionId = null,
+  } = params;
   const isVerifier = role === "verifier";
   const primary = isVerifier ? config.runtime.verifierDriver : config.runtime.implementerDriver;
   const failover = isVerifier
@@ -239,12 +241,14 @@ export async function invokeAgent({
 
     const model = config.runtime.models[driverName]?.[tier] ?? null;
     const useStreamJson = sandboxRunner === runInSandbox;
+    const resumeForDriver = driverName === "claude" ? resumeSessionId : null;
     const inv = buildDriverInvocation(driverName, {
       prompt,
       model,
       readOnly,
       allowGithubCli,
       streamJson: useStreamJson,
+      resumeSessionId: resumeForDriver,
     });
 
     logger?.info("agent_invoke_start", {
@@ -357,7 +361,17 @@ export async function invokeAgent({
     const normalizedStdout = useStreamJson
       ? tracker.extractFinalText(result.stdout)
       : result.stdout;
-    lastResult = { ...result, stdout: normalizedStdout, driver: driverName, model };
+    lastResult = { ...result, stdout: normalizedStdout, driver: driverName, model, sessionId: tracker.getSessionId() };
+
+    if (
+      resumeForDriver &&
+      result.code !== 0 &&
+      /no conversation found|session[^\n]*not found/i.test(`${result.stderr || ""}\n${result.stdout || ""}`)
+    ) {
+      // The saved session is gone (new auth volume, pruned history): run the same task fresh.
+      logger?.warn("driver_resume_unavailable_retry_fresh", { driver: driverName, role });
+      return invokeAgent({ ...params, resumeSessionId: null });
+    }
 
     if (result.code === 0) {
       logger?.info("agent_invoke_complete", {
@@ -404,6 +418,14 @@ export async function invokeAgent({
         state.save();
       }
       logger?.warn("driver_missing_cli_failover", { driver: driverName, role, code: result.code });
+      continue;
+    }
+
+    if (result.error && result.code === -1) {
+      // The CLI never started (e.g. E2BIG for an oversized argv prompt, EMFILE). That says
+      // nothing about the code or the subscription, so try the next driver.
+      logger?.warn("driver_spawn_failed_failover", { driver: driverName, role, error: result.error });
+      rateLimitedAll = false;
       continue;
     }
 

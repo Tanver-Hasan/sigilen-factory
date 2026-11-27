@@ -12,5 +12,5 @@
     "resolveJsonModule": true,
     "types": ["node"]
   },
-  "include": ["src/**/*.ts", "src/**/*.mjs", "flue.config.ts", "vite.config.ts"]
+  "include": ["src/**/*.ts", "src/**/*.mjs", "flue.config.ts", "vite.config.ts", "vite.ui.config.ts"]
 }

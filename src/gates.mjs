@@ -3,6 +3,7 @@ import { invokeAgent } from "./drivers/index.mjs";
 import { runInSandbox } from "./drivers/sandbox.mjs";
 import { updateIssuePipeline, upsertPipelineCheck } from "./drivers/stream-tracker.mjs";
 import { checkForbiddenGateFiles } from "./policy.mjs";
+import { selectModelTier } from "./scheduler.mjs";
 import { renderAffectedTestCommand } from "./scoped-tests.mjs";
 import {
   buildSecurityReviewInstructions,
@@ -217,6 +218,8 @@ export async function runGateA({
   cycle = 1,
   sandboxRunner = runInSandbox,
   extraEnv = null,
+  onlyChecks = null,
+  skipChecks = null,
   _lowConcurrencyRetry = false,
 }) {
   const results = [];
@@ -243,9 +246,9 @@ export async function runGateA({
 
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const gateAPrefix = cycle > 1 ? "Re-verify Gate A (after Gate B fix)" : "Gate A";
-  const checks = (repoConfig.gateACommands ?? []).map((check) =>
-    check.name === "affected-test" ? { ...check, cmd: renderAffectedTestCommand() } : check
-  );
+  const checks = (repoConfig.gateACommands ?? [])
+    .filter((check) => (!onlyChecks || onlyChecks.includes(check.name)) && !(skipChecks || []).includes(check.name))
+    .map((check) => (check.name === "affected-test" ? { ...check, cmd: renderAffectedTestCommand() } : check));
   const manifestChanged = (changedFiles ?? []).some((f) =>
     /(?:^|\/)(?:package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|go\.mod|go\.sum)$/.test(f)
   );
@@ -261,6 +264,10 @@ export async function runGateA({
   const scriptLines = [
     "set +e",
     "set -uo pipefail",
+    // Portable helpers: BSD/macOS `date` has no %N (prints a literal "3N"), and macOS ships no
+    // `timeout` (Homebrew installs `gtimeout`); without them local-mode Gate A always failed on a Mac.
+    "_vf_now_ms() { local t; t=$(date +%s%3N 2>/dev/null); case \"$t\" in ''|*[!0-9]*) echo $(( $(date +%s) * 1000 ));; *) echo \"$t\";; esac; }",
+    "_vf_timeout() { if command -v timeout >/dev/null 2>&1; then timeout \"$@\"; elif command -v gtimeout >/dev/null 2>&1; then gtimeout \"$@\"; else shift 3; \"$@\"; fi; }",
     "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'",
   ];
 
@@ -272,10 +279,10 @@ export async function runGateA({
     scriptLines.push(
       `if ${installCheck}; then`,
       `  echo "@@GATE_START:install@@"`,
-      `  _t0=$(date +%s%3N 2>/dev/null || echo 0)`,
+      `  _t0=$(_vf_now_ms)`,
       `  bash -euo pipefail -c "$(printf '%s' '${b64(repoConfig.installCmd)}' | base64 -d)"`,
       `  _rc=$?`,
-      `  _t1=$(date +%s%3N 2>/dev/null || echo 0)`,
+      `  _t1=$(_vf_now_ms)`,
       `  echo "@@GATE_DONE:install:$_rc:$((_t1-_t0))@@"`,
       `  if [ "$_rc" -ne 0 ]; then exit "$_rc"; fi`,
       `fi`
@@ -285,10 +292,10 @@ export async function runGateA({
   if (repoConfig.gateAPrepareCmd) {
     scriptLines.push(
       `echo "@@GATE_START:gate-a-prepare@@"`,
-      `_t0=$(date +%s%3N 2>/dev/null || echo 0)`,
+      `_t0=$(_vf_now_ms)`,
       `bash -euo pipefail -c "$(printf '%s' '${b64(repoConfig.gateAPrepareCmd)}' | base64 -d)"`,
       `_rc=$?`,
-      `_t1=$(date +%s%3N 2>/dev/null || echo 0)`,
+      `_t1=$(_vf_now_ms)`,
       `echo "@@GATE_DONE:gate-a-prepare:$_rc:$((_t1-_t0))@@"`,
       `if [ "$_rc" -ne 0 ]; then exit "$_rc"; fi`
     );
@@ -313,11 +320,11 @@ export async function runGateA({
         const timeoutSec = Math.max(30, Number(check.timeoutSec) || 300);
         scriptLines.push(
           `echo "@@GATE_START:${check.name}@@"`,
-          `_t0=$(date +%s%3N 2>/dev/null || echo 0)`,
-          `timeout --signal=TERM --kill-after=15s ${timeoutSec}s bash -euo pipefail -c "$(printf '%s' '${b64(check.cmd)}' | base64 -d)"`,
+          `_t0=$(_vf_now_ms)`,
+          `_vf_timeout --signal=TERM --kill-after=15s ${timeoutSec}s bash -euo pipefail -c "$(printf '%s' '${b64(check.cmd)}' | base64 -d)"`,
           `_rc=$?`,
           `if [ "$_rc" -eq 124 ]; then echo "ERROR: Gate A check '${check.name}' timed out after ${timeoutSec}s (likely a hung test, unclosed timer/handle, or infinite loop)."; fi`,
-          `_t1=$(date +%s%3N 2>/dev/null || echo 0)`,
+          `_t1=$(_vf_now_ms)`,
           `echo "@@GATE_DONE:${check.name}:$_rc:$((_t1-_t0))@@"`,
           `if [ "$_rc" -ne 0 ]; then exit "$_rc"; fi`
         );
@@ -331,11 +338,11 @@ export async function runGateA({
         scriptLines.push(
           `(` +
             `echo "@@GATE_START:${check.name}@@"; ` +
-            `_t0=$(date +%s%3N 2>/dev/null || echo 0); ` +
-            `timeout --signal=TERM --kill-after=15s ${timeoutSec}s bash -euo pipefail -c "$(printf '%s' '${b64(check.cmd)}' | base64 -d)" >"${logFile}" 2>&1; ` +
+            `_t0=$(_vf_now_ms); ` +
+            `_vf_timeout --signal=TERM --kill-after=15s ${timeoutSec}s bash -euo pipefail -c "$(printf '%s' '${b64(check.cmd)}' | base64 -d)" >"${logFile}" 2>&1; ` +
             `_rc=$?; ` +
             `if [ "$_rc" -eq 124 ]; then echo "ERROR: Gate A check '${check.name}' timed out after ${timeoutSec}s (likely a hung test, unclosed timer/handle, or infinite loop)." >>"${logFile}"; fi; ` +
-            `_t1=$(date +%s%3N 2>/dev/null || echo 0); ` +
+            `_t1=$(_vf_now_ms); ` +
             `_b64=$(tail -c 24000 "${logFile}" 2>/dev/null | base64 -w 0 2>/dev/null || tail -c 24000 "${logFile}" 2>/dev/null | base64 | tr -d '\\n'); ` +
             `echo "@@GATE_LOG_B64:${check.name}:$_b64@@"; ` +
             `echo "@@GATE_DONE:${check.name}:$_rc:$((_t1-_t0))@@"; ` +
@@ -500,6 +507,8 @@ export async function runGateA({
           VITEST_MAX_WORKERS: "1",
           GOMAXPROCS: "2",
         },
+        onlyChecks,
+        skipChecks,
         _lowConcurrencyRetry: true,
       });
     }
@@ -540,7 +549,7 @@ export async function runGateB({
 
   // Layer 4: Deterministic 0-token secret & supply-chain scan before invoking Gate B LLM
   const diffScan = scanDiffSecurity({
-    diff: diffSummary.diff,
+    diff: diffSummary.scanDiff ?? diffSummary.diff,
     changedFiles: diffSummary.changedFiles,
     issueLabels: issue.labels,
   });
@@ -591,13 +600,17 @@ export async function runGateB({
   });
 
   const repoFull = `${repoConfig?.owner || ""}/${repoConfig?.name || ""}`;
+  // Security-sensitive diffs always get the top tier; otherwise the verifier matches the issue's
+  // risk tier (fast for docs). FACTORY_VERIFIER_TIER=high restores top-tier verification for all.
+  const verifierTier =
+    secReview.elevated || process.env.FACTORY_VERIFIER_TIER === "high" ? "high" : selectModelTier(issue.labels);
   const invokeVerifier = (cfg) =>
     invokeAgent({
       config: cfg,
       state,
       logger,
       role: "verifier",
-      tier: "high",
+      tier: verifierTier,
       prompt,
       worktreePath,
       baseRepoPath,
@@ -619,9 +632,45 @@ export async function runGateB({
       },
     });
 
+  // Enforce cross-model independence: if the primary verifier matches the implementer
+  // (e.g. both antigravity/gemini), rotate another healthy provider (claude, cursor, devin)
+  // to the front and keep the implementer driver only as last-resort fallback.
+  // The implementer moves to the end wherever it sits, and the same chain drives the
+  // Gate B-Sec ensemble and the malformed-output failover below.
+  const normImpl = String(implementerDriver || "").trim().toLowerCase();
+  const rawVerifierChain = [
+    ...String(config.runtime.verifierDriver || "").split(","),
+    ...String(config.runtime.verifierFailover || "").split(","),
+  ]
+    .map((s) => s.trim().toLowerCase())
+    .filter((d, idx, arr) => Boolean(d) && arr.indexOf(d) === idx);
+  const verifierChain =
+    normImpl && rawVerifierChain.slice(0, -1).includes(normImpl)
+      ? [...rawVerifierChain.filter((d) => d !== normImpl), normImpl]
+      : rawVerifierChain;
+  const configForVerifierChain = (chain) => ({
+    ...config,
+    runtime: {
+      ...config.runtime,
+      verifierDriver: chain[0] || "",
+      verifierFailover: chain.slice(1).join(","),
+    },
+  });
+  const effectiveVerifierConfig =
+    verifierChain === rawVerifierChain ? config : configForVerifierChain(verifierChain);
+  if (effectiveVerifierConfig !== config) {
+    logger?.info("gate_b_cross_model_rotated", {
+      issue: issue.number,
+      implementerDriver: normImpl,
+      verifierChain,
+    });
+  }
+
   // Elevated Gate B-Sec: combine multiple independent LLMs in parallel (e.g. antigravity + claude)
   // for Cloudflare & VerifyX security-sensitive diffs, merging verdicts fail-closed.
-  const secDrivers = secReview.elevated ? resolveSecurityReviewDrivers(config, null, state) : [];
+  const secDrivers = secReview.elevated
+    ? resolveSecurityReviewDrivers(effectiveVerifierConfig, null, state)
+    : [];
   if (secReview.elevated && secDrivers.length > 1) {
     if (repoConfig?.owner && repoConfig?.name) {
       updateIssuePipeline(repoFull, issue.number, {
@@ -701,36 +750,6 @@ export async function runGateB({
     };
   }
 
-  // Enforce cross-model independence: if the primary verifier matches the implementer
-  // (e.g. both antigravity/gemini), rotate another healthy provider (claude, cursor, devin)
-  // to the front and keep the implementer driver only as last-resort fallback.
-  const normImpl = String(implementerDriver || "").trim().toLowerCase();
-  const rawVerifierChain = [
-    ...String(config.runtime.verifierDriver || "").split(","),
-    ...String(config.runtime.verifierFailover || "").split(","),
-  ]
-    .map((s) => s.trim().toLowerCase())
-    .filter((d, idx, arr) => Boolean(d) && arr.indexOf(d) === idx);
-
-  let effectiveVerifierConfig = config;
-  if (normImpl && rawVerifierChain[0] === normImpl && rawVerifierChain.length > 1) {
-    const others = rawVerifierChain.filter((d) => d !== normImpl);
-    const rotated = [...others, normImpl];
-    effectiveVerifierConfig = {
-      ...config,
-      runtime: {
-        ...config.runtime,
-        verifierDriver: rotated[0],
-        verifierFailover: rotated.slice(1).join(","),
-      },
-    };
-    logger?.info("gate_b_cross_model_rotated", {
-      issue: issue.number,
-      implementerDriver: normImpl,
-      verifierChain: rotated,
-    });
-  }
-
   let agentRes = await invokeVerifier(effectiveVerifierConfig);
   if (agentRes.rateLimited) {
     return { rateLimited: true, passed: false, verdict: null };
@@ -742,12 +761,7 @@ export async function runGateB({
   // to the remaining verifier driver chain instead of blaming the code & re-running Gate A.
   if (!parsed && agentRes.driver) {
     const failedDriver = String(agentRes.driver).toLowerCase();
-    const remaining = [
-      ...String(config.runtime.verifierDriver || "").split(","),
-      ...String(config.runtime.verifierFailover || "").split(","),
-    ]
-      .map((s) => s.trim().toLowerCase())
-      .filter((d, idx, arr) => Boolean(d) && d !== failedDriver && arr.indexOf(d) === idx);
+    const remaining = verifierChain.filter((d) => d !== failedDriver);
 
     if (remaining.length > 0) {
       logger?.warn("gate_b_verifier_malformed_failover", {
@@ -755,15 +769,7 @@ export async function runGateB({
         failedDriver,
         fallbackDrivers: remaining,
       });
-      const fallbackConfig = {
-        ...config,
-        runtime: {
-          ...config.runtime,
-          verifierDriver: remaining[0],
-          verifierFailover: remaining.slice(1).join(","),
-        },
-      };
-      const retryRes = await invokeVerifier(fallbackConfig);
+      const retryRes = await invokeVerifier(configForVerifierChain(remaining));
       if (retryRes.rateLimited) {
         return { rateLimited: true, passed: false, verdict: null };
       }

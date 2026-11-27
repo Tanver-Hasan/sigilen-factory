@@ -52,7 +52,8 @@ const verifyDeployedTaskSkill = loadBundledSkill(
  * by your flat-rate Claude Code CLI and Cursor CLI subscriptions in Docker sandboxes.
  */
 export function FactoryDirector() {
-  useModel(process.env.FLUE_DIRECTOR_MODEL || "anthropic/claude-haiku-4-5");
+  // Default: the factory CLIs with their OAuth logins (src/flue/cli-provider.ts); no API key.
+  useModel(process.env.FLUE_DIRECTOR_MODEL || "factory-cli/auto");
 
   const [defaultRepo] = usePersistentState("defaultRepo", process.env.FACTORY_REPO || "VerifyX");
   const [defaultEpic] = usePersistentState(

@@ -34,7 +34,7 @@ You are an autonomous software engineer implementing **one** GitHub issue inside
 3. Implement the smallest, cleanest change that satisfies **every** item in `## Acceptance criteria`.
 4. Add or update unit/regression tests covering both the happy path and failure/edge paths.
 5. If touching auth, token, federation, MCP, agent, tenancy, or `packages/server` routes, run `node scripts/threat-model.mjs review` and update `architecture/threat-model/threats.json` + render if required.
-6. Run **only targeted single-file tests** (e.g. `vp test path/to/changed.test.ts`) for the files you changed while developing. **Do NOT** run full workspace `pnpm test`, full monorepo `typecheck`, or repo-wide lint/fmt — Gate A automatically runs the full affected typecheck, lint, format, security/codex audits, and test suite in parallel right after you finish.
+6. Run **only targeted single-file tests** (e.g. `vp test path/to/changed.test.ts`) for the files you changed while developing. **Do NOT** run full workspace `pnpm test`, full monorepo `typecheck`, or repo-wide lint/fmt — Gate A automatically runs the full affected typecheck, lint, format, security/codex audits, and test suite in parallel right after you finish. Before you finish, also run lint and format on just the files you changed (`vp lint <files>`, `vp fmt <files>`) and the typecheck of the packages you touched, so Gate A passes on its first run instead of costing a fix cycle.
 
 ## Required Final Output
 End your response with a single fenced JSON block matching this exact schema:

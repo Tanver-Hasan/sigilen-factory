@@ -1,3 +1,4 @@
+import { runInSbx } from "./sbx.mjs";
 import crypto from "node:crypto";
 import path from "node:path";
 import { ensureAwsMcpAccessToken } from "../aws-mcp.mjs";
@@ -26,22 +27,29 @@ export async function acquireSandboxSlot(limitOverride = null) {
       : getSandboxConcurrencyStats().limit;
   if (activeHeavyContainers < limit) {
     activeHeavyContainers += 1;
-    return () => releaseSandboxSlot();
+  } else {
+    // The releasing holder hands its slot straight to the next waiter (see releaseSandboxSlot),
+    // so a concurrent caller can never slip in between and exceed the limit.
+    await new Promise((resolve) => heavyContainerWaiters.push(resolve));
   }
-  await new Promise((resolve) => heavyContainerWaiters.push(resolve));
-  activeHeavyContainers += 1;
-  return () => releaseSandboxSlot();
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    releaseSandboxSlot();
+  };
 }
 
 function releaseSandboxSlot() {
-  activeHeavyContainers = Math.max(0, activeHeavyContainers - 1);
   const next = heavyContainerWaiters.shift();
   if (next) next();
+  else activeHeavyContainers = Math.max(0, activeHeavyContainers - 1);
 }
 
 /**
  * Reap any orphaned `vf-worker-*` containers left behind by an earlier crash or restart.
  */
+/** @param {{ warn: (event: string, fields?: object) => void } | null} [logger] */
 export async function cleanupOrphanWorkerContainers(logger = null) {
   const listRes = await runCmd("docker", ["ps", "-aq", "--filter", "name=vf-worker-"], {
     timeoutMs: 15_000,
@@ -63,44 +71,51 @@ export async function cleanupOrphanWorkerContainers(logger = null) {
  *   - `local`: directly in the current container/WSL environment (used when the orchestrator
  *     itself is already running inside a Kubernetes worker Job or local WSL sandbox).
  */
-export function buildWorkerAuthEnvArgs(env = process.env, { allowGithubCli = false } = {}) {
-  const args = [];
+/**
+ * Worker credentials for `docker run`: name-only `-e NAME` flags plus the values to place in the
+ * docker CLI's own environment. Docker copies each named variable from that environment, so
+ * secrets never show up in the host process list (`ps`) the way `-e NAME=value` argv does.
+ * @returns {{ args: string[], env: Record<string, string> }}
+ */
+export function buildWorkerAuthEnv(env = process.env, { allowGithubCli = false } = {}) {
+  /** @type {Record<string, string>} */
+  const forwarded = {};
   // Claude subscription headless token (`claude setup-token`) — uses flat-rate Claude subscription
   if (env.CLAUDE_CODE_OAUTH_TOKEN) {
-    args.push("-e", `CLAUDE_CODE_OAUTH_TOKEN=${env.CLAUDE_CODE_OAUTH_TOKEN}`);
+    forwarded.CLAUDE_CODE_OAUTH_TOKEN = env.CLAUDE_CODE_OAUTH_TOKEN;
   }
   // Optional opt-in API key for Claude Code CLI workers. Kept separate from ANTHROPIC_API_KEY
   // so Flue Director's Haiku key never accidentally forces Claude Code off your subscription.
   if (env.WORKER_ANTHROPIC_API_KEY) {
-    args.push("-e", `ANTHROPIC_API_KEY=${env.WORKER_ANTHROPIC_API_KEY}`);
+    forwarded.ANTHROPIC_API_KEY = env.WORKER_ANTHROPIC_API_KEY;
   }
   // Cursor CLI headless key (Cursor Dashboard -> Integrations -> User API Keys)
   if (env.CURSOR_API_KEY) {
-    args.push("-e", `CURSOR_API_KEY=${env.CURSOR_API_KEY}`);
+    forwarded.CURSOR_API_KEY = env.CURSOR_API_KEY;
   }
   // Devin auth is the CLI session on the auth volume (HOME=/agent-home), not an API key.
   // GitHub CLI (`gh`) write/update/delete access — strictly opt-in for owner-interactive
   // Research & Plan / Agent Shell sessions (never forwarded to autonomous background workers).
   if (allowGithubCli && env.GH_TOKEN) {
-    args.push("-e", `GH_TOKEN=${env.GH_TOKEN}`);
-    args.push("-e", `GITHUB_TOKEN=${env.GH_TOKEN}`);
+    forwarded.GH_TOKEN = env.GH_TOKEN;
+    forwarded.GITHUB_TOKEN = env.GH_TOKEN;
   }
   // Strictly READ-ONLY Cloudflare token for `cf` CLI & Cloudflare MCP inspection.
   // Never forwards a host write/deploy CLOUDFLARE_API_TOKEN.
   if (env.CLOUDFLARE_READONLY_API_TOKEN) {
-    args.push("-e", `CLOUDFLARE_READONLY_API_TOKEN=${env.CLOUDFLARE_READONLY_API_TOKEN}`);
-    args.push("-e", `CLOUDFLARE_API_TOKEN=${env.CLOUDFLARE_READONLY_API_TOKEN}`);
+    forwarded.CLOUDFLARE_READONLY_API_TOKEN = env.CLOUDFLARE_READONLY_API_TOKEN;
+    forwarded.CLOUDFLARE_API_TOKEN = env.CLOUDFLARE_READONLY_API_TOKEN;
   }
   if (env.CLOUDFLARE_ACCOUNT_ID) {
-    args.push("-e", `CLOUDFLARE_ACCOUNT_ID=${env.CLOUDFLARE_ACCOUNT_ID}`);
+    forwarded.CLOUDFLARE_ACCOUNT_ID = env.CLOUDFLARE_ACCOUNT_ID;
   }
   if (env.AWS_MCP_ACCESS_TOKEN) {
-    args.push("-e", `AWS_MCP_ACCESS_TOKEN=${env.AWS_MCP_ACCESS_TOKEN}`);
+    forwarded.AWS_MCP_ACCESS_TOKEN = env.AWS_MCP_ACCESS_TOKEN;
   }
   if (env.AWS_MCP_URL) {
-    args.push("-e", `AWS_MCP_URL=${env.AWS_MCP_URL}`);
+    forwarded.AWS_MCP_URL = env.AWS_MCP_URL;
   }
-  return args;
+  return { args: Object.keys(forwarded).flatMap((name) => ["-e", name]), env: forwarded };
 }
 
 export async function runInSandbox({
@@ -119,8 +134,25 @@ export async function runInSandbox({
   signal = null,
 }) {
   await ensureAwsMcpAccessToken();
+  if (runtime.executionMode === "sbx") {
+    // Docker Sandboxes: run inside the worktree's microVM sandbox (see src/drivers/sbx.mjs).
+    return runInSbx({
+      worktreePath,
+      baseRepoPath,
+      command,
+      args,
+      stdin,
+      readOnly,
+      extraEnv,
+      timeoutMs,
+      shellCmd,
+      onStdoutLine,
+      signal,
+      workerAuth: buildWorkerAuthEnv(process.env, { allowGithubCli }),
+    });
+  }
   if (runtime.executionMode !== "docker") {
-    // In local/K8s Pod mode, avoid leaking Flue Director's ANTHROPIC_API_KEY into Claude Code CLI
+    // In local/K8s Pod mode, avoid leaking any host ANTHROPIC_API_KEY into Claude Code CLI (keeps it on the subscription)
     // unless WORKER_ANTHROPIC_API_KEY was explicitly set.
     const childEnv = { ...process.env, ...(extraEnv && typeof extraEnv === "object" ? extraEnv : {}) };
     if (childEnv.WORKER_ANTHROPIC_API_KEY) {
@@ -131,6 +163,9 @@ export async function runInSandbox({
     if (!allowGithubCli) {
       delete childEnv.GH_TOKEN;
       delete childEnv.GITHUB_TOKEN;
+    }
+    if (process.env.FACTORY_PNPM_GLOBAL_VIRTUAL_STORE === "true") {
+      childEnv.pnpm_config_enable_global_virtual_store = "true";
     }
 
     if (shellCmd) {
@@ -174,6 +209,7 @@ export async function runInSandbox({
         `${resolvedBaseRepo}/.git:${resolvedBaseRepo}/.git:${volumeMode}`,
       ];
 
+  const workerAuth = buildWorkerAuthEnv(process.env, { allowGithubCli });
   const containerName = `vf-worker-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
   const dockerArgs = [
     "run",
@@ -218,6 +254,11 @@ export async function runInSandbox({
     "npm_config_workspace_concurrency=2",
     "-e",
     "VITEST_MAX_WORKERS=2",
+    // pnpm global virtual store: every worktree's node_modules becomes symlinks into the shared
+    // store volume, so fresh worktrees install in a fraction of the time (opt-in, pnpm >= 11).
+    ...(process.env.FACTORY_PNPM_GLOBAL_VIRTUAL_STORE === "true"
+      ? ["-e", "pnpm_config_enable_global_virtual_store=true", "-e", "pnpm_config_store_dir=/pnpm-store"]
+      : []),
     ...(extraEnv && typeof extraEnv === "object"
       ? Object.entries(extraEnv).flatMap(([k, v]) => ["-e", `${k}=${v}`])
       : []),
@@ -241,7 +282,7 @@ export async function runInSandbox({
     "UV_CACHE_DIR=/cache/uv",
     "-e",
     "PIP_CACHE_DIR=/cache/pip",
-    ...buildWorkerAuthEnvArgs(process.env, { allowGithubCli }),
+    ...workerAuth.args,
     ...repoMounts,
     "-v",
     `${runtime.pnpmVolume}:/pnpm-store:rw`,
@@ -273,9 +314,15 @@ export async function runInSandbox({
 
   const isLightProbe = timeoutMs > 0 && timeoutMs <= 60_000 && readOnly && !shellCmd;
   const releaseSlot = isLightProbe ? () => {} : await acquireSandboxSlot();
+  if (signal?.aborted) {
+    releaseSlot();
+    signal.removeEventListener?.("abort", onAbort);
+    return { code: 124, stdout: "", stderr: "Aborted before the worker container started", timedOut: false, aborted: true, durationMs: 0 };
+  }
 
   try {
     const res = await runCmd("docker", dockerArgs, {
+      env: { ...process.env, ...workerAuth.env },
       input: stdin,
       timeoutMs,
       onStdoutLine,

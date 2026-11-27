@@ -1,0 +1,99 @@
+# Template for the target repo (copy to <repo>/.github/workflows/). Deploys always run here, in
+# GitHub Actions; the factory only watches these runs and, on a post-deploy canary breach,
+# dispatches `action: rollback` (set "rollbackWorkflow": "deploy-gradual.yml" in config/repos.json).
+#
+# Flow: upload a new Worker version without traffic -> send CANARY_PERCENT of traffic to it ->
+# probe HEALTH_URL for SOAK_SECONDS -> promote to 100%, or put the previous version back at 100%
+# and fail the run (the factory then files a remediation issue with the logs).
+name: Deploy (gradual)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "deploy or rollback"
+        default: deploy
+      reason:
+        description: "Why (filled in by the factory on rollback)"
+        default: ""
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  WORKER_DIR: ${{ vars.WORKER_DIR || '.' }}
+  HEALTH_URL: ${{ vars.HEALTH_URL }}
+  CANARY_PERCENT: ${{ vars.CANARY_PERCENT || '10' }}
+  SOAK_SECONDS: ${{ vars.SOAK_SECONDS || '300' }}
+  CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+  CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+jobs:
+  deploy:
+    if: github.event_name == 'push' || inputs.action == 'deploy'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Version currently serving traffic
+        id: current
+        working-directory: ${{ env.WORKER_DIR }}
+        run: |
+          id=$(pnpm exec wrangler deployments status | awk '/Version\(s\)/{f=1} f' | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | head -1)
+          echo "version=$id" >> "$GITHUB_OUTPUT"
+      - name: Upload new version (no traffic yet)
+        id: upload
+        working-directory: ${{ env.WORKER_DIR }}
+        run: |
+          id=$(pnpm exec wrangler versions upload --message "${{ github.sha }}" | grep -i 'version id' | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | tail -1)
+          echo "version=$id" >> "$GITHUB_OUTPUT"
+      - name: Canary split
+        working-directory: ${{ env.WORKER_DIR }}
+        run: |
+          pnpm exec wrangler versions deploy \
+            "${{ steps.upload.outputs.version }}@${CANARY_PERCENT}%" \
+            "${{ steps.current.outputs.version }}@$((100 - CANARY_PERCENT))%" -y
+      - name: Soak and probe
+        run: |
+          deadline=$(( $(date +%s) + SOAK_SECONDS )); failures=0
+          while [ "$(date +%s)" -lt "$deadline" ]; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$HEALTH_URL" || echo 000)
+            case "$code" in 2*) ;; *) failures=$((failures + 1)); echo "probe failed: $code";; esac
+            sleep 10
+          done
+          if [ "$failures" -gt 0 ]; then echo "Canary failed ($failures failed probes)"; exit 1; fi
+      - name: Promote to 100%
+        working-directory: ${{ env.WORKER_DIR }}
+        run: pnpm exec wrangler versions deploy "${{ steps.upload.outputs.version }}@100%" -y
+      - name: Roll back on failure
+        if: failure() && steps.current.outputs.version != ''
+        working-directory: ${{ env.WORKER_DIR }}
+        run: pnpm exec wrangler versions deploy "${{ steps.current.outputs.version }}@100%" -y
+
+  rollback:
+    if: github.event_name == 'workflow_dispatch' && inputs.action == 'rollback'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Roll back to the previous version
+        working-directory: ${{ env.WORKER_DIR }}
+        run: pnpm exec wrangler rollback --message "${{ inputs.reason || 'factory rollback' }}"

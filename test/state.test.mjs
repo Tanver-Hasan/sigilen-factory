@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { computeDiffHash, resolveResumeStage, selectBootResumeItems } from "../src/orchestrator.mjs";
-import { StateStore } from "../src/state.mjs";
+import { openStateStore, StateStore } from "../src/state.mjs";
 
 test("StateStore persists checkpoints atomically and tracks cooldown expiration", () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vf-state-"));
@@ -117,4 +117,55 @@ test("resolveResumeStage skips Gate B verifier when gate_b_rework verdict matche
     resumed.map((i) => i.issueNumber),
     [3, 2, 1]
   );
+});
+
+test("openStateStore shares one store per state file so concurrent writers keep each other's updates", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vf-state-shared-"));
+  const file = path.join(dir, "state.json");
+  const routes = openStateStore(file);
+  const tool = openStateStore(path.join(dir, ".", "state.json"));
+  assert.equal(routes, tool);
+
+  routes.upsertItem("o/r", 1, { stage: "pr_open" });
+  tool.setDriverCooldown("claude", new Date(Date.now() + 60_000).toISOString(), "subscription_rate_limit");
+  const onDisk = new StateStore(file);
+  assert.equal(onDisk.getItem("o/r", 1).stage, "pr_open");
+  assert.ok(onDisk.data.driverCooldowns.claude);
+  onDisk.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("SQLite state imports the legacy JSON file once and keeps it as a .migrated backup", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vf-state-legacy-"));
+  const file = path.join(dir, "state.json");
+  fs.writeFileSync(
+    file,
+    JSON.stringify({ version: 1, driverCooldowns: { cursor: { until: "2999-01-01T00:00:00.000Z", reason: "x" } }, driverHealth: {}, items: { "o/r#9": { repo: "o/r", issueNumber: 9, stage: "pr_open" } } })
+  );
+  const store = new StateStore(file);
+  assert.equal(store.getItem("o/r", 9).stage, "pr_open");
+  assert.equal(store.isDriverCoolingDown("cursor"), true);
+  assert.ok(fs.existsSync(path.join(dir, "state.db")));
+  assert.ok(fs.existsSync(`${file}.migrated`) && !fs.existsSync(file));
+  store.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("separate processes (two connections) see each other's commits and never drop fields", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vf-state-multi-"));
+  const file = path.join(dir, "state.json");
+  const server = new StateStore(file);
+  const cli = new StateStore(file);
+  server.upsertItem("o/r", 1, { stage: "implementing" });
+  assert.equal(cli.getItem("o/r", 1).stage, "implementing", "the CLI sees the server's commit");
+  cli.upsertItem("o/r", 1, { prNumber: 42 });
+  server.upsertItem("o/r", 1, { stage: "pr_open" });
+  const merged = new StateStore(file).getItem("o/r", 1);
+  assert.equal(merged.stage, "pr_open");
+  assert.equal(merged.prNumber, 42, "the server's later write kept the CLI's field");
+  assert.equal(server.rememberWebhookDelivery("d-1"), true);
+  assert.equal(cli.rememberWebhookDelivery("d-1"), false, "dedupe is shared and persistent");
+  server.close();
+  cli.close();
+  fs.rmSync(dir, { recursive: true, force: true });
 });

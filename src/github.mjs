@@ -1,4 +1,8 @@
-import { runCmdOrThrow } from "./exec.mjs";
+import { runCmd, runCmdOrThrow } from "./exec.mjs";
+import { withRetry } from "./resilience.mjs";
+
+/** Idempotent `gh` reads retry transient failures (network, 5xx, rate limits) with backoff. */
+const ghRead = (args, options) => withRetry(() => runCmdOrThrow("gh", args, options));
 
 const FACTORY_LABEL_SPECS = [
   { name: "factory:queued", color: "0e8a16", description: "Queued for VerifyX software factory" },
@@ -29,7 +33,11 @@ async function ghGraphql(query, variables = {}) {
       args.push("-f", `${key}=${value}`);
     }
   }
-  const { stdout } = await runCmdOrThrow("gh", args, { timeoutMs: 60_000 });
+  // Queries are safe to retry; mutations are not (a retried reply could post twice).
+  const isQuery = !/^\s*mutation\b/.test(query);
+  const { stdout } = isQuery
+    ? await ghRead(args, { timeoutMs: 60_000 })
+    : await runCmdOrThrow("gh", args, { timeoutMs: 60_000 });
   const parsed = JSON.parse(stdout);
   if (parsed.errors?.length) {
     throw new Error(`GitHub GraphQL error: ${parsed.errors.map((e) => e.message).join("; ")}`);
@@ -63,7 +71,7 @@ export async function fetchEpicWithSubIssues(owner, name, epicNumber) {
                 nodes {
                   ... on CrossReferencedEvent {
                     source {
-                      ... on PullRequest { number state isDraft url }
+                      ... on PullRequest { number state isDraft url headRefName }
                     }
                   }
                 }
@@ -104,7 +112,10 @@ export async function fetchEpicWithSubIssues(owner, name, epicNumber) {
     for (const node of issue.subIssues.nodes) {
       const openPrs = (node.timelineItems?.nodes ?? [])
         .map((t) => t?.source)
-        .filter((pr) => pr && pr.state === "OPEN");
+        .filter((pr) => pr && pr.state === "OPEN")
+        // A factory draft PR means the factory itself is still working the issue (early CI),
+        // so it must not make the issue look "taken" to the planner or resume logic.
+        .filter((pr) => !(pr.isDraft && String(pr.headRefName || "").startsWith("factory/issue-")));
       subIssues.push({
         number: node.number,
         title: node.title,
@@ -127,7 +138,7 @@ export async function fetchEpicWithSubIssues(owner, name, epicNumber) {
  * Fetch open issues matching a label (used when running across a repo queue instead of one Epic).
  */
 export async function fetchSingleIssue(owner, name, issueNumber) {
-  const { stdout } = await runCmdOrThrow(
+  const { stdout } = await ghRead(
     "gh",
     [
       "issue",
@@ -152,7 +163,7 @@ export async function fetchSingleIssue(owner, name, issueNumber) {
 }
 
 export async function fetchOpenIssuesByLabel(owner, name, label) {
-  const { stdout } = await runCmdOrThrow(
+  const { stdout } = await ghRead(
     "gh",
     [
       "issue",
@@ -223,6 +234,12 @@ export async function ensureFactoryLabels(owner, name) {
   }
 }
 
+/**
+ * @param {string} owner
+ * @param {string} name
+ * @param {number} issueNumber
+ * @param {{ add?: string[], remove?: string[] }} labels
+ */
 export async function editIssueLabels(owner, name, issueNumber, { add = [], remove = [] }) {
   const args = ["issue", "edit", String(issueNumber), "-R", `${owner}/${name}`];
   for (const l of add) args.push("--add-label", l);
@@ -350,6 +367,7 @@ export async function fetchIssueComments(owner, name, issueNumber, limit = 15) {
   const comments = Array.isArray(parsed.comments) ? parsed.comments : [];
   return comments.slice(-limit).map((c) => ({
     author: c.author?.login || "unknown",
+    authorAssociation: c.authorAssociation || "",
     createdAt: c.createdAt || "",
     body: String(c.body || ""),
   }));
@@ -416,7 +434,8 @@ export async function linkSubIssue(owner, name, parentNumber, childNumber) {
   );
 }
 
-export async function createPullRequest(owner, name, { base, head, title, body }) {
+/** @param {string} owner @param {string} name @param {{ base: string, head: string, title: string, body: string, draft?: boolean }} pr */
+export async function createPullRequest(owner, name, { base, head, title, body, draft = false }) {
   const { stdout } = await runCmdOrThrow(
     "gh",
     [
@@ -432,6 +451,7 @@ export async function createPullRequest(owner, name, { base, head, title, body }
       title,
       "--body",
       body,
+      ...(draft ? ["--draft"] : []),
     ],
     { timeoutMs: 60_000 }
   );
@@ -457,6 +477,15 @@ export async function fetchPrDetails(owner, name, prNumber) {
           mergeStateStatus
           headRefName
           headRefOid
+          isDraft
+          autoMergeRequest { enabledAt }
+          mergedAt
+          additions
+          deletions
+          changedFiles
+          files(first: 100) {
+            nodes { path }
+          }
           commits(last: 1) {
             nodes {
               commit {
@@ -482,6 +511,7 @@ export async function fetchPrDetails(owner, name, prNumber) {
                 nodes {
                   id
                   author { login }
+                  authorAssociation
                   body
                   createdAt
                 }
@@ -492,6 +522,7 @@ export async function fetchPrDetails(owner, name, prNumber) {
             nodes {
               id
               author { login }
+              authorAssociation
               state
               body
               submittedAt
@@ -502,6 +533,7 @@ export async function fetchPrDetails(owner, name, prNumber) {
             nodes {
               id
               author { login }
+              authorAssociation
               body
               createdAt
             }
@@ -517,8 +549,7 @@ export async function fetchPrDetails(owner, name, prNumber) {
   // Enrich statusCheckRollup with exact Check Runs (job names like "Verify / Checks") for headRefOid
   if (pr.headRefOid) {
     try {
-      const { stdout } = await runCmdOrThrow(
-        "gh",
+      const { stdout } = await ghRead(
         ["api", `repos/${owner}/${name}/commits/${encodeURIComponent(pr.headRefOid)}/check-runs?per_page=50`],
         { timeoutMs: 30_000 }
       );
@@ -529,6 +560,7 @@ export async function fetchPrDetails(owner, name, prNumber) {
         status: r.status === "completed" ? "COMPLETED" : String(r.status || "PENDING").toUpperCase(),
         conclusion: r.conclusion ? String(r.conclusion).toUpperCase() : null,
         detailsUrl: r.html_url,
+        app: r.app?.slug || "",
       }));
 
       const lastCommit = pr.commits?.nodes?.[0]?.commit;
@@ -599,6 +631,46 @@ export async function mergePullRequest(owner, name, prNumber, { method = "squash
   await runCmdOrThrow("gh", args, { timeoutMs: 60_000 });
 }
 
+export async function markPullRequestReady(owner, name, prNumber) {
+  await runCmdOrThrow("gh", ["pr", "ready", String(prNumber), "-R", `${owner}/${name}`], { timeoutMs: 30_000 });
+}
+
+export async function editPullRequestBody(owner, name, prNumber, body) {
+  await runCmdOrThrow("gh", ["pr", "edit", String(prNumber), "-R", `${owner}/${name}`, "--body", body], {
+    timeoutMs: 30_000,
+  });
+}
+
+export async function closePullRequest(owner, name, prNumber, comment = "") {
+  const args = ["pr", "close", String(prNumber), "-R", `${owner}/${name}`];
+  if (comment) args.push("--comment", comment);
+  await runCmdOrThrow("gh", args, { timeoutMs: 30_000 });
+}
+
+/**
+ * Let GitHub merge the PR the moment its required checks pass (or add it to the merge queue).
+ * `gh` merges immediately when nothing is pending.
+ */
+export async function enablePrAutoMerge(owner, name, prNumber, { method = "squash" } = {}) {
+  const flag = method === "rebase" ? "--rebase" : method === "merge" ? "--merge" : "--squash";
+  await runCmdOrThrow("gh", ["pr", "merge", String(prNumber), "-R", `${owner}/${name}`, "--auto", flag], {
+    timeoutMs: 60_000,
+  });
+}
+
+export async function disablePrAutoMerge(owner, name, prNumber) {
+  await runCmdOrThrow("gh", ["pr", "merge", String(prNumber), "-R", `${owner}/${name}`, "--disable-auto"], {
+    timeoutMs: 30_000,
+  });
+}
+
+/** Start a GitHub Actions workflow run (`workflow_dispatch`); deploys and rollbacks always run there. */
+export async function dispatchWorkflow(owner, name, workflow, { ref = "main", inputs = {} } = {}) {
+  const args = ["workflow", "run", workflow, "-R", `${owner}/${name}`, "--ref", ref];
+  for (const [key, value] of Object.entries(inputs)) args.push("-f", `${key}=${value}`);
+  await runCmdOrThrow("gh", args, { timeoutMs: 30_000 });
+}
+
 export async function updatePrBranch(owner, name, prNumber) {
   await runCmdOrThrow(
     "gh",
@@ -609,8 +681,7 @@ export async function updatePrBranch(owner, name, prNumber) {
 }
 
 export async function listOpenFactoryPrs(owner, name) {
-  const { stdout } = await runCmdOrThrow(
-    "gh",
+  const { stdout } = await ghRead(
     [
       "pr",
       "list",
@@ -621,7 +692,7 @@ export async function listOpenFactoryPrs(owner, name) {
       "--limit",
       "50",
       "--json",
-      "number,title,headRefName,url,labels",
+      "number,title,headRefName,url,labels,isDraft",
     ],
     { timeoutMs: 60_000 }
   );
@@ -657,8 +728,7 @@ export async function rerunFailedWorkflow(owner, name, runId) {
 }
 
 export async function fetchRecentDeployRuns(owner, name, branch = "main") {
-  const { stdout } = await runCmdOrThrow(
-    "gh",
+  const { stdout } = await ghRead(
     [
       "api",
       `repos/${owner}/${name}/actions/runs?branch=${encodeURIComponent(branch)}&per_page=15`,

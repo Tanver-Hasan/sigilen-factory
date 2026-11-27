@@ -33,14 +33,15 @@ function threadFromDevin(thread, logins) {
   );
 }
 
-function hasPassingDevinStatusContext(pr) {
+function hasPassingDevinStatusContext(pr, logins) {
   const contexts = pr?.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes ?? [];
+  const appNames = logins.map((login) => login.replace(/\[bot\]$/, ""));
   return contexts.some((ctx) => {
     const label = String(ctx?.context || ctx?.name || "").trim();
     if (!/^devin\b/i.test(label)) return false;
-    if ("state" in ctx) {
-      return String(ctx.state || "").toUpperCase() === "SUCCESS";
-    }
+    // Only a check run counts, and only from a Devin app: any token with commit-status write
+    // access (including the owner-chat agents' token) could post a "Devin" status.
+    if (ctx.app && !appNames.includes(String(ctx.app).toLowerCase())) return false;
     if ("conclusion" in ctx) {
       return (
         String(ctx.status || "").toUpperCase() === "COMPLETED" &&
@@ -91,7 +92,7 @@ export function assessDevinReview({ pr, saved, logins } = {}) {
       comments: Array.isArray(stored.comments) ? stored.comments : [],
     };
   }
-  if ((storedForHead && stored.cleared === true) || onHead.length > 0 || hasPassingDevinStatusContext(pr)) {
+  if ((storedForHead && stored.cleared === true) || onHead.length > 0 || hasPassingDevinStatusContext(pr, allowed)) {
     return { status: "clear", commentCount: 0, unresolved: [] };
   }
   return { status: "pending", commentCount: 0, unresolved: [] };

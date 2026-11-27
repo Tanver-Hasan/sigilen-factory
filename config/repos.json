@@ -55,7 +55,7 @@
         },
         {
           "name": "lint",
-          "cmd": "FILES=$({ git -c safe.directory='*' diff --name-only --diff-filter=ACMR origin/main -- '*.ts' '*.tsx' '*.js' '*.mjs' '*.cjs'; git -c safe.directory='*' ls-files --others --exclude-standard -- '*.ts' '*.tsx' '*.js' '*.mjs' '*.cjs'; } | sort -u | grep -E '^packages/' || true); if [ -n \"$FILES\" ]; then echo \"$FILES\" | xargs vp lint; else echo 'No package source files changed; skipping lint'; fi"
+          "cmd": "FILES=$({ git -c safe.directory='*' diff --name-only --diff-filter=ACMR origin/main -- '*.ts' '*.tsx' '*.js' '*.mjs' '*.cjs'; git -c safe.directory='*' ls-files --others --exclude-standard -- '*.ts' '*.tsx' '*.js' '*.mjs' '*.cjs'; } | sort -u | grep -E '^packages/' || true); if [ -n \"$FILES\" ]; then echo \"$FILES\" | xargs vp lint || (echo \"$FILES\" | xargs vp lint --fix && echo \"$FILES\" | xargs vp lint); else echo 'No package source files changed; skipping lint'; fi"
         },
         {
           "name": "format-check",

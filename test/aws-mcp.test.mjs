@@ -11,7 +11,7 @@ import {
   saveAwsMcpToken,
   startAwsMcpOAuth,
 } from "../src/aws-mcp.mjs";
-import { buildWorkerAuthEnvArgs } from "../src/drivers/sandbox.mjs";
+import { buildWorkerAuthEnv } from "../src/drivers/sandbox.mjs";
 
 const CODE_MODE_TOOLS = [
   "aws___search_documentation",
@@ -73,8 +73,9 @@ test("a short-lived token is saved only after code mode is confirmed", async () 
     assert.ok(status.expiresAt);
     const stored = JSON.parse(fs.readFileSync(process.env.FACTORY_AWS_MCP_FILE, "utf8"));
     assert.equal(stored.accessToken, token);
-    const args = buildWorkerAuthEnvArgs({ AWS_MCP_ACCESS_TOKEN: token, AWS_MCP_URL: stored.url });
-    assert.ok(args.includes(`AWS_MCP_ACCESS_TOKEN=${token}`));
+    const auth = buildWorkerAuthEnv({ AWS_MCP_ACCESS_TOKEN: token, AWS_MCP_URL: stored.url });
+    assert.ok(auth.args.includes("AWS_MCP_ACCESS_TOKEN"));
+    assert.equal(auth.env.AWS_MCP_ACCESS_TOKEN, token);
     clearAwsMcpToken();
     assert.equal(awsMcpPublicStatus().status, "unconfigured");
   } finally {

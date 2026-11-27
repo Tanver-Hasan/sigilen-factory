@@ -23,6 +23,10 @@ export function createQuotaReopenScheduler({
   const timers = new Map();
 
   return {
+    /**
+     * @param {Record<string, { until?: string, reason?: string }> | null | undefined} cooldowns
+     * @param {(driver: string) => void} onFire
+     */
     sync(cooldowns, onFire) {
       const plans = planQuotaReopens(cooldowns, now());
       const next = new Map(plans.map((plan) => [plan.driver, plan.untilMs]));

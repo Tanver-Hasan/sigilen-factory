@@ -55,3 +55,33 @@ test("routeGitHubWebhook dispatches queued issues, factory PR reviews, and CI co
   });
   assert.equal(ci?.signalType, "github.ci.completed");
 });
+
+test("routeGitHubWebhook maps merge, CI, deploy and queue events to deterministic actions", () => {
+  const repository = { name: "VerifyX" };
+  assert.equal(
+    routeGitHubWebhook("issues", { action: "labeled", label: { name: "factory:queued" }, issue: { number: 7 }, repository })?.action,
+    "factory_pass"
+  );
+  const merged = routeGitHubWebhook("pull_request", {
+    action: "closed",
+    pull_request: { number: 12, merged: true, head: { ref: "factory/issue-7-x" } },
+    repository,
+  });
+  assert.deepEqual([merged?.action, merged?.signalType, merged?.prNumber], ["shepherd", "github.pr.merged", 12]);
+  assert.equal(
+    routeGitHubWebhook("check_run", { action: "completed", check_run: { name: "Checks", check_suite: { head_branch: "factory/issue-7-x" } }, repository })?.action,
+    "shepherd"
+  );
+  assert.equal(
+    routeGitHubWebhook("workflow_run", { action: "completed", workflow_run: { name: "Deploy Workers", head_branch: "main" }, repository })?.signalType,
+    "github.workflow_run.completed"
+  );
+  assert.equal(
+    routeGitHubWebhook("workflow_run", { action: "completed", workflow_run: { name: "Lint", head_branch: "main" }, repository }),
+    null
+  );
+  assert.equal(
+    routeGitHubWebhook("pull_request", { action: "opened", pull_request: { number: 3, head: { ref: "factory/issue-1-y" } }, repository }),
+    null
+  );
+});

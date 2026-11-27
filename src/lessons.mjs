@@ -229,6 +229,7 @@ export class LessonsAndEvalsStore {
     );
   }
 
+  /** @param {string | null} [repoFull] */
   listLessons(repoFull = null) {
     if (repoFull) return this.data.lessons[repoFull] || [];
     return this.data.lessons;
