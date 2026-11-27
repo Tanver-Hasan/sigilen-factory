@@ -55,6 +55,10 @@ End your response with a single fenced JSON block matching this exact schema:
   "prerequisites": [{ "title": "Missing work that must land first, when no issue covers it", "body": "What it is, files and acceptance criteria" }]
 }
 ```
+**Research-owned files.** Do not create or edit architecture design documents (for this repo:
+{{RESEARCH_OWNED}}); research agents own them. If the code needs a design change, list it in `follow_ups`. Required
+status updates the repo's AGENTS.md asks for (threat model, security and status lists) are allowed.
+
 **Missing prerequisites.** If this issue cannot be built because other work must land first (a feature, table,
 flag or API that is not on `origin/main` yet), do not implement that other work here. Set `status: "blocked"`,
 list the open issues that provide it in `blocked_by`, and describe any missing work that has no issue in

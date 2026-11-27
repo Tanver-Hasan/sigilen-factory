@@ -130,6 +130,12 @@ export function planBacklog({
       continue;
     }
 
+    // Design / architecture work belongs to the research agents (Research & Plan), not the coding pipeline.
+    if (isResearchTask(issue)) {
+      skipped.push({ issue, reason: "research_task" });
+      continue;
+    }
+
     if (labelSet.has(labelsConfig.needsApproval)) {
       skipped.push({ issue, reason: "needs_owner_approval" });
       continue;
@@ -231,4 +237,11 @@ export function selectModelTier(labels = []) {
     return "fast";
   }
   return "standard";
+}
+
+/** An issue whose deliverable is a design or architecture document (title "Design: …" or a design/research label). */
+export function isResearchTask(issue) {
+  const labels = (issue?.labels ?? []).map((l) => (typeof l === "string" ? l : l?.name || "").toLowerCase());
+  if (labels.some((l) => ["design", "architecture", "research", "rfc", "adr"].includes(l))) return true;
+  return /(^|[\]:\s])(design|architecture|rfc|adr)\s*:/i.test(String(issue?.title || ""));
 }

@@ -293,6 +293,22 @@ export async function runGateA({
     };
   }
 
+  // Research-owned paths (architecture design documents): coding agents must not edit them.
+  const researchOwned = researchOwnedViolations(repoConfig, changedFiles);
+  if (researchOwned.length > 0) {
+    return {
+      passed: false,
+      results: [
+        {
+          name: "research-owned-files",
+          passed: false,
+          durationMs: 0,
+          output: `These files belong to the research agents (design documents), not to a coding task. Revert your changes to them and list the needed design change as a follow-up: ${researchOwned.join(", ")}`,
+        },
+      ],
+    };
+  }
+
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const gateAPrefix = cycle > 1 ? "Re-verify Gate A (after Gate B fix)" : "Gate A";
   const checks = (repoConfig.gateACommands ?? [])
@@ -965,4 +981,16 @@ export function semgrepCheck(repoConfig, { excludeRules = [] } = {}) {
     `node "$FMT" "$OUT" "$DIFF" "$NEW"`,
   ].join("\n");
   return { name: "semgrep-rules", cmd, timeoutSec: 300 };
+}
+
+const globToRegExp = (glob) =>
+  new RegExp(`^${String(glob).replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*\*/g, "\u0000").replace(/\*/g, "[^/]*").replace(/\u0000/g, ".*")}$`);
+
+/** Changed files under the repo's research-owned paths that are not on its allow-list (e.g. the threat model). */
+export function researchOwnedViolations(repoConfig, changedFiles = []) {
+  const owned = repoConfig?.researchOwnedPaths;
+  if (!owned?.paths?.length) return [];
+  const inOwned = owned.paths.map(globToRegExp);
+  const allowed = (owned.allow || []).map(globToRegExp);
+  return changedFiles.filter((f) => inOwned.some((re) => re.test(f)) && !allowed.some((re) => re.test(f)));
 }

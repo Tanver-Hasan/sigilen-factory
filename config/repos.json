@@ -153,7 +153,19 @@
           "path": "packages/control-plane/src/lib/tenant-migrations.generated.ts",
           "command": "node scripts/generate-tenant-migrations.mjs"
         }
-      ]
+      ],
+      "researchOwnedPaths": {
+        "paths": [
+          "architecture/**"
+        ],
+        "allow": [
+          "architecture/threat-model/**",
+          "architecture/CODEX_COMPLIANCE.md",
+          "architecture/SECURITY_HARDENING.md",
+          "architecture/OBSERVABILITY.md",
+          "architecture/FRONTEND.md"
+        ]
+      }
     },
     "verifyx-agentd": {
       "owner": "Tanver-Hasan",

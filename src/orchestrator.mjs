@@ -516,6 +516,7 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
         semgrepRules: semgrepRuleCount(repoConfig),
       });
       const implPrompt = renderPrompt("implementer", {
+        RESEARCH_OWNED: (repoConfig.researchOwnedPaths?.paths || []).join(", ") || "none configured",
         PROJECT_RULES: projectRules({ repoConfig, stateFile: config.runtime.stateFile, worktreePath: wt.worktreePath }),
         REPO_LESSONS: lessonsBlock,
         CONTEXT_PACK: contextPack.markdown,

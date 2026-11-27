@@ -204,6 +204,11 @@ Set a **read-only** Cloudflare token (`CLOUDFLARE_READONLY_API_TOKEN` + `CLOUDFL
   claims them. Hidden dependencies are declared in the issue (`Depends on #N`, so the scheduler builds the
   prerequisite first), missing prerequisites get their own issues, and product questions are raised as
   `needs-owner-approval` up front. Issues are re-checked when `main` changes or after a day.
+- **Research-owned work:** issues whose deliverable is a design or architecture document (title "Design: …", or a
+  `design`/`architecture`/`research` label) are left to the research agents and never claimed by the coding pipeline.
+  Coding agents cannot edit the repo's research-owned paths (`researchOwnedPaths`; for VerifyX `architecture/**`,
+  except the threat model and the security/status lists its AGENTS.md requires): Gate A rejects such edits and the
+  fixer reverts them.
 - **Generated files** (`generatedFiles` per repo, e.g. VerifyX's tenant migrations bundle) are never hand-merged:
   on a conflict the factory takes `main`'s version and re-runs the generator.
 - **Stale conflicted PRs are rebuilt** on the latest `main` once a patch attempt has failed, or straight away when
