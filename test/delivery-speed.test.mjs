@@ -187,3 +187,38 @@ test("reconcile: a tracked issue closed on GitHub is finished in the factory too
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("serious design findings on a design document go to the owner, not to fixer retries", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vf-design-"));
+  const fake = installFakeGh({
+    prList: [{ number: 61, title: "Design (#1148)", headRefName: "factory/issue-1148-design", url: "", labels: [] }],
+    prs: {
+      61: {
+        number: 61, url: "u", state: "OPEN", mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", headRefName: "factory/issue-1148-design", headRefOid: "sha61",
+        mergedAt: null, additions: 288, deletions: 34, changedFiles: 1, files: { nodes: [{ path: "architecture/user-database-sharding.md" }] },
+        commits: { nodes: [{ commit: { statusCheckRollup: { state: "SUCCESS", contexts: { nodes: [] } } } }] },
+        reviewThreads: { nodes: [{ id: "t1", isResolved: false, isOutdated: false, path: "architecture/user-database-sharding.md", line: 143, comments: { nodes: [{ author: { login: "cursor" }, body: "### Unfenced writer duplicates claimed identifiers\n\n**High Severity**\n\nRecovery deletes the reservation while the writer can still finish." }] } }] },
+        reviews: { nodes: [] }, comments: { nodes: [] },
+      },
+    },
+  });
+  const state = new StateStore(path.join(tmp, "state.json"));
+  try {
+    state.upsertItem("o/r", 1148, { repo: "o/r", stage: "pr_open", prNumber: 61, verifierPassed: true, branch: "factory/issue-1148-design", labels: [], devinReview: { headOid: "sha61", cleared: true } });
+    const outcomes = await shepherdOpenPrs({
+      config: { labels: { queued: "factory:queued", inProgress: "factory:in-progress", readyForReview: "factory:ready-for-review", blocked: "factory:blocked", needsApproval: "needs-owner-approval" }, mergePolicy: { mode: "manual" }, budgets: { maxFixRetries: 3 }, runtime: { stateFile: path.join(tmp, "state.json"), reposDir: tmp, worktreesDir: path.join(tmp, "wt") } },
+      repoConfig: { owner: "o", name: "r", defaultBranch: "main", requiredCiChecks: [] },
+      state,
+      logger: silent,
+    });
+    assert.ok(outcomes.some((o) => o.pr === 61 && o.action === "needs_owner_decision"), JSON.stringify(outcomes));
+    const calls = fake.calls();
+    assert.ok(calls.some((c) => c[0] === "issue" && c[1] === "edit" && c.includes("needs-owner-approval")));
+    assert.ok(calls.some((c) => c[0] === "issue" && c[1] === "comment" && c.join(" ").includes("Design decision needed")));
+    assert.equal(state.getItem("o/r", 1148).stage, "needs_owner_approval");
+  } finally {
+    state.close();
+    fake.restore();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

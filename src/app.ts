@@ -51,6 +51,7 @@ import { closeIssue, closePullRequest, commentOnIssue, editIssueLabels, fetchOpe
 import { LessonsAndEvalsStore } from "./lessons.mjs";
 import { rulesSummary } from "./project-rules.mjs";
 import { coordinateQueue, coordinatorStatus } from "./coordinator.mjs";
+import { mergeAnyway } from "./merge-override.mjs";
 import { learnRules, openRulesPr } from "./rule-learning.mjs";
 import { ruleStoreFor } from "./rule-store.mjs";
 import { clearRecentLogs, createLogger, getIssueLogs, getRecentLogs } from "./logger.mjs";
@@ -1003,6 +1004,11 @@ app.post("/api/shepherd", async (c) => {
   return c.json({ accepted: true, activeRun: runEntry, activeRuns }, 202);
 });
 
+function isPlainRetry(comment: string | undefined) {
+  const text = String(comment || "").trim();
+  return !text || /^approved to proceed\.?$/i.test(text);
+}
+
 async function submitOwnerApproval({
   repoKey,
   issueNumber,
@@ -1037,11 +1043,18 @@ async function submitOwnerApproval({
   });
 
   const prevItem = state.getItem(repoFull, issueNumber);
+  if (prevItem?.prNumber && prevItem?.stage === "blocked" && prevItem?.escalated && isPlainRetry(comment)) {
+    // The strongest model already failed on this PR: a decision is needed, not another plain retry.
+    throw new Error("A retry with the strongest model already failed for this PR. Add instructions (what to change or decide) and approve again.");
+  }
   state.upsertItem(repoFull, issueNumber, {
     stage: prevItem?.prNumber ? "pr_open" : "approved",
     shepherdRetries: 0,
     // A retried PR that still conflicts is rebuilt on the latest main rather than patched again.
     retriedByOwner: Boolean(prevItem?.prNumber),
+    // A plain retry of a blocked PR runs once with the strongest model; instructions reset it.
+    escalated: Boolean(prevItem?.prNumber && prevItem?.stage === "blocked" && isPlainRetry(comment)),
+    fixRejections: [],
     reason: "",
   });
   logger.info("owner_approval_submitted", { repo: repoFull, issue: issueNumber, triggerRun });
@@ -2802,6 +2815,24 @@ if (process.env.FACTORY_COORDINATOR !== "false") {
   });
 }
 app.post("/api/coordinator/run", async (c) => c.json(await runCoordinator("manual"), 202));
+
+// Owner override: merge a factory PR despite open review findings (threads answered and resolved, findings
+// kept in a follow-up issue, branch protection respected).
+app.post("/api/issues/:issueNumber/merge-anyway", async (c) => {
+  const issueNumber = Number.parseInt(c.req.param("issueNumber"), 10);
+  if (!Number.isFinite(issueNumber)) return c.json({ error: "Invalid issue number" }, 400);
+  const body = (await c.req.json().catch(() => ({}))) as { repo?: string; reason?: string };
+  const config = loadConfig();
+  const repoConfig = getRepoConfig(config, body.repo?.split("/").pop() || getFocusTarget().repo);
+  try {
+    const result = await mergeAnyway({ config, repoConfig, state: getSharedStateStore(), issueNumber, reason: body.reason || "" });
+    logger.info("owner_merge_anyway", { repo: `${repoConfig.owner}/${repoConfig.name}`, issue: issueNumber, ...result });
+    scheduleImmediateSlotRefill("owner_merge_anyway");
+    return c.json(result);
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 409);
+  }
+});
 
 // Nightly: distil the day's findings into proposed rules (needs a few new findings; see FACTORY_RULE_LEARNING_MIN_FINDINGS).
 if (process.env.FACTORY_RULE_LEARNING_CRON !== "false") {

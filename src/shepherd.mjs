@@ -347,6 +347,18 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
     : null;
   let openPrs = await listOpenFactoryPrs(repoConfig.owner, repoConfig.name);
   const outcomes = [];
+  // Remember why fix attempts were rejected, so the "blocked" comment can say so.
+  const REJECTED = { shepherd_gate_a_failed: "Gate A failed on the fix", shepherd_gate_b_failed: "Gate B rejected the fix", ci_fix_still_failing: "the failing CI test still failed after the fix", ci_unreproducible: "the CI failure could not be reproduced" };
+  const pushOutcome = outcomes.push.bind(outcomes);
+  outcomes.push = (...items) => {
+    for (const o of items) {
+      if (!REJECTED[o?.action] || !o.issue) continue;
+      const detail = String(o.reason || o.summary || o.failedCheck || o.detail || "").replace(/\s+/g, " ").slice(0, 240);
+      const prev = state.getItem(repoFull, o.issue)?.fixRejections || [];
+      state.upsertItem(repoFull, o.issue, { fixRejections: [...prev, `${new Date().toISOString().slice(11, 16)} UTC: ${REJECTED[o.action]}${detail ? ` (${detail})` : ""}`].slice(-3) });
+    }
+    return pushOutcome(...items);
+  };
   // A factory PR whose issue was closed (by the owner or on GitHub) is finished: close it instead of
   // fixing it, and stop counting it as open work.
   const issueOfPr = (pr) => Number(/^factory\/issue-(\d+)-/.exec(pr.headRefName || "")?.[1]) || null;
@@ -421,6 +433,23 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
       { allowedBots: [...(config.reviewBots || []), ...devinReviewerLogins()] }
     );
     const totalUnresolvedFeedback = unresolvedThreads.length + actionableComments.length;
+    // Serious design findings on a design document need the owner's decision, not fixer retries.
+    const docsOnly = (pr.files?.nodes || []).length > 0 && (pr.files?.nodes || []).every((f) => /\.mdx?$/i.test(f.path || ""));
+    const seriousDesign = unresolvedThreads.filter((t) => /\b(High|Critical) Severity\b/i.test(t.comments?.nodes?.[0]?.body || ""));
+    if (prBound && issueNumber && docsOnly && seriousDesign.length > 0 && !saved?.retriedByOwner && saved?.stage !== "needs_owner_approval") {
+      await editIssueLabels(repoConfig.owner, repoConfig.name, issueNumber, { add: [config.labels.needsApproval], remove: [config.labels.inProgress] }).catch(() => {});
+      await commentOnIssue(
+        repoConfig.owner,
+        repoConfig.name,
+        issueNumber,
+        `### Design decision needed (PR #${pr.number})\n\nReviewers found ${seriousDesign.length} serious design problem(s) in this design document. They need your decision, not automatic fix attempts:\n\n${seriousDesign
+          .map((t) => `- ${String(t.comments?.nodes?.[0]?.body || "").replace(/<[^>]*>/g, "").replace(/\s+/g, " ").slice(0, 300)}`)
+          .join("\n")}\n\nApprove in Mission Control with the design you want (the factory writes it up and answers the threads), or close the PR.`
+      ).catch(() => {});
+      state.upsertItem(repoFull, issueNumber, { stage: "needs_owner_approval", reason: `Design decision needed: ${seriousDesign.length} serious review finding(s) on PR #${pr.number}` });
+      outcomes.push({ pr: pr.number, issue: issueNumber, action: "needs_owner_decision" });
+      continue;
+    }
 
     const prLogger =
       typeof logger?.child === "function"
@@ -541,7 +570,14 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
             : totalUnresolvedFeedback > 0
               ? `${totalUnresolvedFeedback} unresolved review item(s)`
               : "unresolved merge conflicts";
-        const blockReason = `Factory PR #${pr.number} exceeded PR Pilot fix retries (${config.budgets.maxFixRetries}): ${detail}. Marking \`${config.labels.blocked}\` for human review.`;
+        const rejections = saved?.fixRejections || [];
+        const blockReason = `Factory PR #${pr.number} exceeded PR Pilot fix retries (${config.budgets.maxFixRetries}): ${detail}. Marking \`${config.labels.blocked}\` for human review.${
+          rejections.length ? `\n\nWhy the last attempts were not pushed:\n${rejections.map((r) => `- ${r}`).join("\n")}` : ""
+        }${
+          saved?.escalated
+            ? "\n\nThis retry already used the strongest model. Retry again only with instructions (what to change or decide)."
+            : "\n\nA plain retry runs once more with the strongest model; adding instructions in Mission Control works better."
+        }`;
         await editIssueLabels(repoConfig.owner, repoConfig.name, issueNumber, {
           add: [config.labels.blocked],
           remove: [config.labels.inProgress],
@@ -644,7 +680,7 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
             state,
             logger: prLogger,
             role: "fixer",
-            tier: "standard",
+            tier: state.getItem(repoFull, issueNumber)?.escalated ? "high" : "standard",
             prompt,
             worktreePath: wt.worktreePath,
             baseRepoPath: wt.basePath,
@@ -757,7 +793,7 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
                 state,
                 logger: prLogger,
                 role: "fixer",
-                tier: "standard",
+                tier: state.getItem(repoFull, issueNumber)?.escalated ? "high" : "standard",
                 prompt: reworkPrompt,
                 worktreePath: wt.worktreePath,
                 baseRepoPath: wt.basePath,
@@ -867,7 +903,7 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
             state,
             logger: prLogger,
             role: "fixer",
-            tier: "standard",
+            tier: state.getItem(repoFull, issueNumber)?.escalated ? "high" : "standard",
             prompt,
             worktreePath: wt.worktreePath,
             baseRepoPath: wt.basePath,

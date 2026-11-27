@@ -2324,7 +2324,33 @@ export function App() {
                           )}
 
                           {!it.deferred && !["deployed", "completed"].includes(it.stage) && (
-                            <div className="mt-3 flex justify-end">
+                            <div className="mt-3 flex justify-end gap-2">
+                              {it.prNumber && ["blocked", "needs_owner_approval", "pr_open", "ready_for_review"].includes(it.stage) && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const reason = window.prompt(
+                                      `Merge PR #${it.prNumber} anyway?\n\nOpen review threads get this reason and are resolved, the findings go into a follow-up issue, and branch protection still applies.`,
+                                      "Accepted as open questions; tracked in a follow-up issue."
+                                    );
+                                    if (reason === null) return;
+                                    void fetch(`/api/issues/${it.issueNumber}/merge-anyway`, {
+                                      method: "POST",
+                                      headers: { "content-type": "application/json" },
+                                      body: JSON.stringify({ repo: it.repo, reason }),
+                                    })
+                                      .then(async (res) => {
+                                        const data = await res.json().catch(() => ({}));
+                                        flash(res.ok ? `Merged PR #${it.prNumber}${data.followUp ? `; findings tracked in #${data.followUp}` : ""}` : data.error || "Merge failed");
+                                      })
+                                      .then(() => loadPlanAndStatus());
+                                  }}
+                                  className="inline-flex min-h-8 items-center rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-1 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/20"
+                                  title="Merge this PR despite open review findings"
+                                >
+                                  Merge anyway
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 disabled={approvingIssue === it.issueNumber}
