@@ -138,3 +138,52 @@ test("plan checks reject oversized subtasks", () => {
   });
   assert.ok(errors.some((e) => /split it into smaller subtasks/.test(e.message)));
 });
+
+test("a factory PR whose issue was closed is closed too, and stops counting as open work", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vf-closed-"));
+  const fake = installFakeGh({
+    prList: [{ number: 41, title: "Leaked creds (#1154)", headRefName: "factory/issue-1154-leaked-credentials", url: "", labels: [] }],
+    prs: {},
+    issueStates: { 1154: "CLOSED" },
+  });
+  const state = new StateStore(path.join(tmp, "state.json"));
+  try {
+    state.upsertItem("o/r", 1154, { repo: "o/r", stage: "blocked", prNumber: 41 });
+    const outcomes = await shepherdOpenPrs({
+      config: { labels: { queued: "factory:queued", inProgress: "factory:in-progress", readyForReview: "factory:ready-for-review", blocked: "factory:blocked", needsApproval: "needs-owner-approval" }, mergePolicy: { mode: "manual" }, budgets: { maxFixRetries: 3 }, runtime: { stateFile: path.join(tmp, "state.json"), reposDir: tmp, worktreesDir: path.join(tmp, "wt") } },
+      repoConfig: { owner: "o", name: "r", defaultBranch: "main", requiredCiChecks: [] },
+      state,
+      logger: silent,
+    });
+    assert.ok(outcomes.some((o) => o.pr === 41 && o.action === "pr_closed"), JSON.stringify(outcomes));
+    assert.ok(fake.calls().some((c) => c[0] === "pr" && c[1] === "close" && c[2] === "41" && !c.includes("--delete-branch")), "PR closed, branch kept");
+    assert.equal(state.getItem("o/r", 1154).stage, "completed");
+  } finally {
+    state.close();
+    fake.restore();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("reconcile: a tracked issue closed on GitHub is finished in the factory too", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vf-recon-"));
+  const fake = installFakeGh({ prList: [], prs: {}, issueStates: { 501: "CLOSED", 502: "OPEN" } });
+  const state = new StateStore(path.join(tmp, "state.json"));
+  try {
+    state.upsertItem("o/r", 501, { repo: "o/r", stage: "waiting_dependency" });
+    state.upsertItem("o/r", 502, { repo: "o/r", stage: "blocked" });
+    const outcomes = await shepherdOpenPrs({
+      config: { labels: { queued: "factory:queued", inProgress: "factory:in-progress", readyForReview: "factory:ready-for-review", blocked: "factory:blocked", needsApproval: "needs-owner-approval" }, mergePolicy: { mode: "manual" }, budgets: { maxFixRetries: 3 }, runtime: { stateFile: path.join(tmp, "state.json"), reposDir: tmp, worktreesDir: path.join(tmp, "wt") } },
+      repoConfig: { owner: "o", name: "r", defaultBranch: "main", requiredCiChecks: [] },
+      state,
+      logger: silent,
+    });
+    assert.ok(outcomes.some((o) => o.issue === 501 && o.action === "issue_closed_reconciled"));
+    assert.equal(state.getItem("o/r", 501).stage, "completed");
+    assert.equal(state.getItem("o/r", 502).stage, "blocked", "open issues are untouched");
+  } finally {
+    state.close();
+    fake.restore();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

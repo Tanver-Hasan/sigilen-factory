@@ -96,3 +96,8 @@ fi`);
     restore();
   }
 });
+
+test("guard: every ghRead call passes the argument list first (the bug that crashed Run Next)", () => {
+  const src = fs.readFileSync(new URL("../src/github.mjs", import.meta.url), "utf8");
+  assert.equal((src.match(/ghRead\(\s*"/g) || []).length, 0, 'ghRead(args, options) must not be called with "gh"');
+});

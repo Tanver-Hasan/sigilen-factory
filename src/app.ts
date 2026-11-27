@@ -46,8 +46,8 @@ import {
   startDriverOAuthLogin,
   submitDriverOAuthCode,
 } from "./drivers/oauth-login.mjs";
-import { getLiveAgentsSnapshot, syncPipelinesWithTrackedItems } from "./drivers/stream-tracker.mjs";
-import { closeIssue, commentOnIssue, editIssueLabels, fetchOpenEpics } from "./github.mjs";
+import { finishIssuePipeline, getLiveAgentsSnapshot, syncPipelinesWithTrackedItems } from "./drivers/stream-tracker.mjs";
+import { closeIssue, closePullRequest, commentOnIssue, editIssueLabels, fetchOpenEpics } from "./github.mjs";
 import { LessonsAndEvalsStore } from "./lessons.mjs";
 import { rulesSummary } from "./project-rules.mjs";
 import { coordinateQueue, coordinatorStatus } from "./coordinator.mjs";
@@ -1349,6 +1349,12 @@ app.post("/api/issues/:number/close", async (c) => {
     await closeIssue(repoConfig.owner, repoConfig.name, issueNumber, closeMsg);
 
     const state = getSharedStateStore();
+    // Closing the issue finishes its work: close the factory PR too (branch kept) and end the pipeline.
+    const openPr = state.getItem(repoFull, issueNumber)?.prNumber;
+    if (openPr) {
+      await closePullRequest(repoConfig.owner, repoConfig.name, openPr, `Closing: issue #${issueNumber} was closed in Mission Control. The branch is kept.`).catch(() => {});
+    }
+    finishIssuePipeline(repoFull, issueNumber);
     state.upsertItem(repoFull, issueNumber, {
       stage: "completed",
       reason: body.comment?.trim() || "Closed by owner via Mission Control",

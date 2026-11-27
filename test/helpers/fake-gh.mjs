@@ -22,7 +22,11 @@ else if (args[0] === "api" && args[1] === "graphql") {
   const numArg = args.find((a) => a.startsWith("number="));
   const num = numArg ? numArg.split("=")[1] : "";
   if (query.includes("pullRequest(number")) out({ data: { repository: { pullRequest: (fixture.prs || {})[num] || null } } });
-  else out({ data: {} });
+  else if (query.includes("issue(number:")) {
+    const repository = {};
+    for (const m of query.matchAll(/i(\\d+): issue\\(number: (\\d+)\\)/g)) repository["i" + m[1]] = { number: Number(m[2]), state: (fixture.issueStates || {})[m[2]] || "OPEN" };
+    out({ data: { repository } });
+  } else out({ data: {} });
 } else if (args[0] === "api" && /check-runs/.test(args[1] || "")) {
   const sha = (args[1].match(/commits\\/([^/]+)\\/check-runs/) || [])[1];
   out({ check_runs: (fixture.checkRuns || {})[decodeURIComponent(sha || "")] || [] });

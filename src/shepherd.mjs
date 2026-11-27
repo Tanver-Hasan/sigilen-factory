@@ -1,3 +1,4 @@
+import { finishIssuePipeline } from "./drivers/stream-tracker.mjs";
 import { runCmdOrThrow } from "./exec.mjs";
 import { currentMainSha, reproduceOnMain } from "./main-worktree.mjs";
 import { runDuePostDeployChecks } from "./post-deploy-checks.mjs";
@@ -17,6 +18,7 @@ import { LessonsAndEvalsStore } from "./lessons.mjs";
 import {
   closePullRequest,
   commentOnIssue,
+  fetchIssueStates,
   setCommitStatus,
   createIssue,
   disablePrAutoMerge,
@@ -343,8 +345,37 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
   const lessonsStore = config?.runtime?.stateFile
     ? new LessonsAndEvalsStore(path.join(path.dirname(config.runtime.stateFile), "lessons.json"))
     : null;
-  const openPrs = await listOpenFactoryPrs(repoConfig.owner, repoConfig.name);
+  let openPrs = await listOpenFactoryPrs(repoConfig.owner, repoConfig.name);
   const outcomes = [];
+  // A factory PR whose issue was closed (by the owner or on GitHub) is finished: close it instead of
+  // fixing it, and stop counting it as open work.
+  const issueOfPr = (pr) => Number(/^factory\/issue-(\d+)-/.exec(pr.headRefName || "")?.[1]) || null;
+  const linked = [...new Set(openPrs.map(issueOfPr).filter(Boolean))];
+  if (linked.length > 0) {
+    const issueStates = await fetchIssueStates(repoConfig.owner, repoConfig.name, linked).catch(() => new Map());
+    const closedIssue = (pr) => issueStates.get(issueOfPr(pr)) === "CLOSED";
+    for (const pr of openPrs.filter(closedIssue)) {
+      const issueNumber = issueOfPr(pr);
+      await closePullRequest(repoConfig.owner, repoConfig.name, pr.number, `Closing: issue #${issueNumber} is closed, so this PR is no longer needed. The branch is kept.`).catch(() => {});
+      state.upsertItem(repoFull, issueNumber, { stage: "completed", closedAt: new Date().toISOString(), reason: `Issue #${issueNumber} closed; PR #${pr.number} closed` });
+      logger.info("shepherd_pr_closed_issue_closed", { repo: repoFull, pr: pr.number, issue: issueNumber });
+      outcomes.push({ pr: pr.number, issue: issueNumber, action: "pr_closed" });
+    }
+    openPrs = openPrs.filter((pr) => !closedIssue(pr));
+  }
+  // Reconcile: tracked issues closed on GitHub are finished here too (no stale pipeline card, no slot
+  // under the open-PR limit). Merged/deploying items are left alone: merging closes their issue on purpose.
+  const lingering = (state.listItems?.() || []).filter(
+    (it) => it.repo === repoFull && ["blocked", "waiting_dependency", "pr_open", "ready_for_review", "needs_owner_approval"].includes(it.stage)
+  );
+  if (lingering.length > 0) {
+    const states = await fetchIssueStates(repoConfig.owner, repoConfig.name, lingering.map((it) => it.issueNumber)).catch(() => new Map());
+    for (const it of lingering.filter((i) => states.get(i.issueNumber) === "CLOSED")) {
+      state.upsertItem(repoFull, it.issueNumber, { stage: "completed", closedAt: new Date().toISOString(), reason: `Issue #${it.issueNumber} closed on GitHub` });
+      finishIssuePipeline(repoFull, it.issueNumber);
+      outcomes.push({ pr: it.prNumber ?? null, issue: it.issueNumber, action: "issue_closed_reconciled" });
+    }
+  }
 
   for (const prSummary of openPrs) {
     const prKey = `${repoFull}#${prSummary.number}`;
