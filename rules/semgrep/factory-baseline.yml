@@ -1,0 +1,106 @@
+# Factory baseline rules, run by Gate A on changed files (TypeScript/JavaScript, and Go for agentd).
+# ERROR and WARNING findings block the change and go back to the fixer; INFO is ignored.
+# Repo-specific rules go in the target repo under .factory/semgrep/ (same format).
+rules:
+  - id: vf-no-eval
+    languages: [typescript, javascript]
+    severity: ERROR
+    message: "eval() runs arbitrary code. Parse the data instead (JSON.parse) or use an explicit lookup."
+    pattern: eval(...)
+    paths:
+      exclude: ["*.test.*", "*.spec.*", "**/test/**", "**/tests/**", "**/__tests__/**"]
+
+  - id: vf-no-new-function
+    languages: [typescript, javascript]
+    severity: ERROR
+    message: "new Function() compiles arbitrary code at runtime (and is blocked in Workers). Use a normal function."
+    pattern: new Function(...)
+    paths:
+      exclude: ["*.test.*", "*.spec.*", "**/test/**", "**/tests/**", "**/__tests__/**"]
+
+  - id: vf-tls-verification-disabled
+    languages: [typescript, javascript]
+    severity: ERROR
+    message: "TLS certificate verification is disabled. Remove this; fix the certificate or trust store instead."
+    pattern-either:
+      - pattern: "{..., rejectUnauthorized: false, ...}"
+      - pattern: process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0"
+
+  - id: vf-shell-command-interpolation
+    languages: [typescript, javascript]
+    severity: WARNING
+    message: "Interpolating values into a shell command allows command injection. Use execFile/spawn with an argument array."
+    patterns:
+      - pattern-either:
+          - pattern: $EXEC(`...${$X}...`, ...)
+          - pattern: $EXEC("..." + $X, ...)
+      - metavariable-regex:
+          metavariable: $EXEC
+          regex: ^(exec|execSync|child_process\.exec|child_process\.execSync|cp\.exec|cp\.execSync)$
+
+  - id: vf-timing-unsafe-secret-compare
+    languages: [typescript, javascript]
+    severity: WARNING
+    message: "Comparing a secret, signature, HMAC or API key with ===/!== leaks timing. Use a constant-time comparison (crypto.subtle.timingSafeEqual)."
+    patterns:
+      - pattern-either:
+          - pattern: $A === $B
+          - pattern: $A !== $B
+      # The variable holds the secret value itself: its name ends in secret/signature/hmac/apiKey or a credential token.
+      - metavariable-regex:
+          metavariable: $A
+          regex: (?i)^[\w.]*(secret|signature|hmac|api_?key|(refresh|access|session|bearer|id)_?token)$
+      # Comparing with a fixed value or another non-secret (flags, enum values, emptiness) is not a timing leak.
+      - pattern-not: $A === "..."
+      - pattern-not: $A !== "..."
+      - pattern-not: $A === `...`
+      - pattern-not: $A !== `...`
+      - pattern-not: $A === true
+      - pattern-not: $A === false
+      - pattern-not: $A !== true
+      - pattern-not: $A !== false
+      - pattern-not: $A === undefined
+      - pattern-not: $A !== undefined
+      - pattern-not: $A === null
+      - pattern-not: $A !== null
+      - pattern-not: typeof $A === $T
+      - pattern-not: typeof $A !== $T
+      - metavariable-pattern:
+          metavariable: $B
+          patterns:
+            - pattern-not: "$X.length"
+            - pattern-not: "$X.provider"
+    paths:
+      exclude: ["*.test.*", "*.spec.*", "**/test/**", "**/tests/**", "**/__tests__/**"]
+
+  - id: vf-jwt-decoded-without-verification
+    languages: [typescript, javascript]
+    severity: WARNING
+    message: "This decodes a JWT without verifying its signature. Use jwtVerify()/jwt.verify() before trusting any claim."
+    pattern-either:
+      - pattern: jwt.decode(...)
+      - pattern: jsonwebtoken.decode(...)
+      - pattern: decodeJwt(...)
+    paths:
+      exclude: ["*.test.*", "*.spec.*", "**/test/**", "**/tests/**", "**/__tests__/**"]
+
+  - id: vf-go-tls-insecure-skip-verify
+    languages: [go]
+    severity: ERROR
+    message: "InsecureSkipVerify disables TLS certificate checks. Remove it; configure RootCAs instead."
+    pattern: "tls.Config{..., InsecureSkipVerify: true, ...}"
+
+  - id: vf-go-shell-exec
+    languages: [go]
+    severity: WARNING
+    message: "Running a command through a shell with a dynamic string allows command injection. Call exec.Command with separate arguments."
+    patterns:
+      - pattern-either:
+          - pattern: exec.Command("sh", "-c", $CMD)
+          - pattern: exec.Command("bash", "-c", $CMD)
+          - pattern: exec.CommandContext($CTX, "sh", "-c", $CMD)
+          - pattern: exec.CommandContext($CTX, "bash", "-c", $CMD)
+      - pattern-not: exec.Command("sh", "-c", "...")
+      - pattern-not: exec.Command("bash", "-c", "...")
+      - pattern-not: exec.CommandContext($CTX, "sh", "-c", "...")
+      - pattern-not: exec.CommandContext($CTX, "bash", "-c", "...")

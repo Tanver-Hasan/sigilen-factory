@@ -1,3 +1,4 @@
+import { projectRules } from "./project-rules.mjs";
 import { runInSandbox } from "./drivers/sandbox.mjs";
 import fs from "node:fs";
 import crypto from "node:crypto";
@@ -502,6 +503,7 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
         a.lessonsInjected = (String(lessonsBlock).match(/^\s*[-*] /gm) || []).length;
       });
       const implPrompt = renderPrompt("implementer", {
+        PROJECT_RULES: projectRules({ repoConfig, stateFile: config.runtime.stateFile, worktreePath: wt.worktreePath }),
         REPO_LESSONS: lessonsBlock,
         CONTEXT_PACK: contextPack.markdown,
         EPIC_CONTEXT: epicContext,
@@ -710,6 +712,7 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
           ? [...state.getItem(repoFull, issue.number).priorFixAttempts]
           : [];
         const fixPrompt = renderPrompt("fixer", {
+          PROJECT_RULES: projectRules({ repoConfig, stateFile: config.runtime.stateFile, worktreePath: wt.worktreePath }),
           ISSUE_NUMBER: issue.number,
           ISSUE_TITLE: issue.title,
           FAILURE_STAGE: `Gate A (${failedStep?.name || "checks"})`,
@@ -907,6 +910,7 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
         ? [...state.getItem(repoFull, issue.number).priorFixAttempts]
         : [];
       const reworkPrompt = renderPrompt("fixer", {
+        PROJECT_RULES: projectRules({ repoConfig, stateFile: config.runtime.stateFile, worktreePath: wt.worktreePath }),
         ISSUE_NUMBER: issue.number,
         ISSUE_TITLE: issue.title,
         FAILURE_STAGE: "Gate B (Independent Verifier)",

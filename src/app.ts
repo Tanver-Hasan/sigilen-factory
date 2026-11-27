@@ -49,7 +49,7 @@ import {
 import { getLiveAgentsSnapshot, syncPipelinesWithTrackedItems } from "./drivers/stream-tracker.mjs";
 import { closeIssue, commentOnIssue, editIssueLabels, fetchOpenEpics } from "./github.mjs";
 import { LessonsAndEvalsStore } from "./lessons.mjs";
-import { clearRecentLogs, createLogger, getRecentLogs } from "./logger.mjs";
+import { clearRecentLogs, createLogger, getIssueLogs, getRecentLogs } from "./logger.mjs";
 import { loadControlBands, runMaintainCheck } from "./maintain.mjs";
 import {
   loadBacklogPlan,
@@ -733,6 +733,10 @@ app.get("/api/logs", (c) => {
     logs: getRecentLogs(Number.isFinite(limit) ? limit : 150),
   });
 });
+
+app.get("/api/pipelines/:issue/logs", (c) =>
+  c.json({ logs: getIssueLogs(c.req.param("issue"), Number(c.req.query("limit")) || 400) })
+);
 
 app.post("/api/logs/clear", (c) => {
   clearRecentLogs();

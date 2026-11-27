@@ -21,6 +21,10 @@ Your job is to **fail closed**: approve ONLY if every acceptance criterion is ge
 {{GIT_DIFF}}
 ```
 
+## Project Rules (Learned From This Repo's Reviews)
+Treat a change that breaks one of these rules as a defect:
+{{PROJECT_RULES}}
+
 ## Problems Reviewers Found in Recent PRs
 PR reviewers (Cursor Bugbot, Devin, humans) raised these on recent PRs in this repo. Check this diff for the
 same kinds of mistakes and report any you find as defects, so they are fixed before the PR opens:

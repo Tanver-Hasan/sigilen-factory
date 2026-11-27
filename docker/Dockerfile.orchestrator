@@ -31,6 +31,7 @@ RUN npm ci
 COPY flue.config.ts vite.config.ts vite.ui.config.ts tsconfig.json ./
 COPY config ./config
 COPY prompts ./prompts
+COPY rules ./rules
 COPY skills ./skills
 COPY web ./web
 COPY src ./src

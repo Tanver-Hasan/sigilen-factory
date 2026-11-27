@@ -184,6 +184,39 @@ Set a **read-only** Cloudflare token (`CLOUDFLARE_READONLY_API_TOKEN` + `CLOUDFL
   worker containers. Interrupted work resumes on boot from checkpoints.
 - **Lead time:** `GET /api/metrics/lead-time` (and the Evals view) shows p50/p90 per stage, start to deploy.
 
+## Rule checks (Semgrep)
+
+Gate A runs [Semgrep Community Edition](https://semgrep.dev) (LGPL-2.1, pinned in the worker image) on the
+change's new and modified TypeScript, JavaScript and Go files. It needs no model and costs no tokens.
+
+- **Rules:** the factory's baseline in `rules/semgrep/` (for example `eval`, disabled TLS checks, shell-command
+  injection, timing-unsafe secret comparisons, unverified JWTs, and `InsecureSkipVerify` / shell exec in Go),
+  rules kept in the factory for one repo in `rules/semgrep/repos/<repo name>/` (VerifyX: tenant-scoped user
+  storage, no wildcard CORS, no `passThroughOnException`, no raw SQL on `users`), and the target repo's own
+  rules in `.factory/semgrep/*.yml` (same format), all picked up automatically.
+- **Enforcement:** `ERROR` and `WARNING` findings on lines the change added or modified fail Gate A and go back
+  to the fixer as `path:line rule [SEVERITY] message`; existing findings elsewhere in a touched file are
+  reported but do not block, and `INFO` rules are ignored. A wrong finding can be silenced on its line
+  with `// nosemgrep: <rule-id>` and a reason.
+- **Settings:** `FACTORY_SEMGREP=false` turns it off; `"semgrep": false` in `config/repos.json` turns it off for
+  one repo. Where Semgrep is not installed (local mode on a Mac), the check is skipped with a note.
+
+## Project rules (learned from reviews)
+
+Like Cursor Bugbot's and Devin's repo rules, every implementer, fixer and Gate B verifier gets a set of
+project rules, combined from three sources:
+
+- **Curated, learned from history:** `rules/review/<repo>.md`. VerifyX's rules were distilled from 179 Devin
+  Review and Cursor Bugbot findings on its PRs (partial saves that revert other edits, missing tenant/database
+  scope, fail-open security paths, token checks after consumption, non-atomic counters and locks, incomplete
+  deletions, unguarded forms, missing regression tests), each citing the PRs where it happened. Edit freely.
+- **The repo's own:** `.factory/review-rules.md` in the target repo, if present.
+- **Learned automatically:** findings from PR reviews, CI failures and Gate B that recur (seen at least twice)
+  are added as rules on the next run.
+
+Gate B treats a change that breaks a rule as a defect, so it goes back to the fixer before the PR opens.
+Rules that can be checked mechanically belong in Semgrep (`rules/semgrep/`), above.
+
 ## No API keys: Flue on the CLIs' OAuth logins
 
 The Flue director agent's model is `factory-cli/auto` (`src/flue/cli-provider.ts`), a Flue/Pi provider registered

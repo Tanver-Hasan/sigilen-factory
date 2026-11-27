@@ -1,3 +1,4 @@
+import { projectRules } from "./project-rules.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { renderPrompt } from "./config.mjs";
@@ -129,6 +130,7 @@ export async function runRegressionTask({ config, repoConfig, state, task, drive
   const started = Date.now();
   try {
     const prompt = renderPrompt("implementer", {
+      PROJECT_RULES: projectRules({ repoConfig, worktreePath: wt.dir }),
       REPO_LESSONS: lessonsBlock,
       CONTEXT_PACK: "",
       EPIC_CONTEXT: "",

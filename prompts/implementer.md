@@ -13,6 +13,9 @@ You are an autonomous software engineer implementing **one** GitHub issue inside
    - An ambiguous product/API design decision not answered by the issue or parent Epic
    - Rotating secrets, modifying production Cloudflare/AWS infrastructure, or running remote migrations
 
+## Project Rules (Learned From This Repo's Reviews — Mandatory)
+{{PROJECT_RULES}}
+
 ## Learned Repo Lessons (From Past Gate A / Gate B Runs)
 {{REPO_LESSONS}}
 

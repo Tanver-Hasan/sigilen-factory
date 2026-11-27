@@ -146,3 +146,23 @@ test("a CLI marked rate-limited rejoins the parallel pool once its cooldown is o
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("the pipeline card shows the model that took over after a rate limit", async () => {
+  const { startIssuePipeline, updateIssuePipeline, getLiveAgentsSnapshot } = await import("../src/drivers/stream-tracker.mjs");
+  const h = harness({ claude: { err: "Claude AI usage limit reached|1900000000", code: 1 }, agent: { out: OK } });
+  try {
+    startIssuePipeline({ repo: "o/r", issueNumber: 77, title: "t", tier: "standard" });
+    updateIssuePipeline("o/r", 77, { activeDriver: "claude", activeModel: "opus" });
+    const logger = { fields: { repo: "o/r", issue: 77 }, info() {}, warn() {}, error() {}, debug() {}, child() { return logger; } };
+    const res = await invokeAgent({
+      config: { budgets: { stepTimeoutMin: 2, rateLimitCooldownMin: 20 }, runtime: { executionMode: "local", implementerDriver: "claude", implementerFailover: "cursor", models: { claude: {}, cursor: {} } } },
+      state: h.state, logger, role: "implementer", prompt: "do it", worktreePath: os.tmpdir(), baseRepoPath: os.tmpdir(),
+    });
+    assert.equal(res.driver, "cursor");
+    const card = getLiveAgentsSnapshot().pipelines.find((p) => p.repo === "o/r" && p.issueNumber === 77);
+    assert.ok(card, "pipeline registered");
+    assert.equal(card.activeDriver, "cursor", "the card follows the failover");
+  } finally {
+    h.done();
+  }
+});

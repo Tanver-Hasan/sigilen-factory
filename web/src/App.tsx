@@ -371,6 +371,7 @@ export function App() {
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [logFilter, setLogFilter] = useState<"all" | "info" | "warn" | "error">("all");
   const [logIssueFilter, setLogIssueFilter] = useState<string>("all");
+  const [pipelineStreamLogs, setPipelineStreamLogs] = useState<LogEntry[]>([]);
   const [selectedPipelineKey, setSelectedPipelineKey] = useState<string | null>(null);
   const [runDriver, setRunDriver] = useState<string>("auto");
   const [autoScroll, setAutoScroll] = useState(true);
@@ -545,6 +546,25 @@ export function App() {
       // Ignore transient polling errors
     }
   }, [repo, epic]);
+
+  // The selected pipeline's own event history (not the shared, frequently overwritten log buffer).
+  const streamIssue = (status?.liveAgents?.pipelines || []).find((p) => p.key === selectedPipelineKey)?.issueNumber
+    ?? (status?.liveAgents?.pipelines || [])[0]?.issueNumber
+    ?? null;
+  useEffect(() => {
+    if (!streamIssue || view !== "backlog") return;
+    let stopped = false;
+    const pull = async () => {
+      const res = await fetch(`/api/pipelines/${streamIssue}/logs?limit=400`).catch(() => null);
+      if (!stopped && res?.ok) setPipelineStreamLogs(((await res.json().catch(() => ({}))).logs || []) as LogEntry[]);
+    };
+    void pull();
+    const t = window.setInterval(() => void pull(), 2000);
+    return () => {
+      stopped = true;
+      window.clearInterval(t);
+    };
+  }, [streamIssue, view]);
 
   const loadLogs = useCallback(async () => {
     try {
@@ -1674,7 +1694,7 @@ export function App() {
                     w.issueNumber === activeSelectedPipeline.issueNumber ||
                     (w.issueNumber == null && livePipelines.length === 1)
                 );
-                const selectedPipelineLogs = logs
+                const selectedPipelineLogs = (pipelineStreamLogs.length > 0 && String(pipelineStreamLogs[0]?.issue ?? "") === selectedIssueStr ? pipelineStreamLogs : logs)
                   .filter(
                     (entry) =>
                       String(entry.issue ?? "") === selectedIssueStr ||

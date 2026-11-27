@@ -22,10 +22,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     jq \
     openssh-client \
     python3 \
+    python3-venv \
     ripgrep \
     unzip \
     xz-utils \
   && rm -rf /var/lib/apt/lists/*
+
+# Semgrep Community Edition (LGPL-2.1) for Gate A's rule checks, pinned, in its own venv.
+ARG SEMGREP_VERSION=1.186.0
+RUN python3 -m venv /opt/semgrep \
+  && /opt/semgrep/bin/pip install --no-cache-dir "semgrep==${SEMGREP_VERSION}" \
+  && ln -s /opt/semgrep/bin/semgrep /usr/local/bin/semgrep \
+  && semgrep --version
 
 # Official GitHub CLI (gh)
 RUN mkdir -p -m 755 /etc/apt/keyrings \

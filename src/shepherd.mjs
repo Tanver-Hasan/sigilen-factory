@@ -1,3 +1,4 @@
+import { projectRules } from "./project-rules.mjs";
 import path from "node:path";
 import { sendFactoryAlert } from "./alerts.mjs";
 import { renderPrompt } from "./config.mjs";
@@ -701,6 +702,7 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
                 currentStep: `PR #${pr.number} — reworking ${gateB.verdict?.defects?.length ?? 0} Gate B defect(s) in-place`,
               });
               const reworkPrompt = renderPrompt("fixer", {
+                PROJECT_RULES: projectRules({ repoConfig, stateFile: config.runtime.stateFile, worktreePath: wt.worktreePath }),
                 ISSUE_NUMBER: issueNumber,
                 ISSUE_TITLE: saved?.title || prSummary.title || `Issue #${issueNumber}`,
                 FAILURE_STAGE: `PR #${pr.number} Shepherd Gate B (Independent Verifier)`,
@@ -810,6 +812,7 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
           }
         } else if (conflictedFiles.length > 0) {
           const prompt = renderPrompt("fixer", {
+            PROJECT_RULES: projectRules({ repoConfig, stateFile: config.runtime.stateFile, worktreePath: wt.worktreePath }),
             ISSUE_NUMBER: issueNumber,
             ISSUE_TITLE: saved?.title || prSummary.title,
             FAILURE_STAGE: `Git Merge Conflicts with origin/${repoConfig.defaultBranch || "main"}`,
@@ -933,6 +936,7 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
               : "",
           ].join("\n");
           const prompt = renderPrompt("fixer", {
+            PROJECT_RULES: projectRules({ repoConfig, stateFile: config.runtime.stateFile, worktreePath: wt.worktreePath }),
             ISSUE_NUMBER: issueNumber,
             ISSUE_TITLE: saved?.title || prSummary.title,
             FAILURE_STAGE: "GitHub Actions CI",

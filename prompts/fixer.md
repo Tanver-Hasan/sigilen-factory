@@ -10,6 +10,9 @@ You are fixing specific verification or review failures on an in-progress implem
 5. If a reported failure turns out to require an owner decision (crypto, new dependency, ambiguous spec), return `status: "needs_owner_approval"`.
 6. The failure report starts with `FAILING TEST FILES`. Verify your fix by running **only those files** (`vp test path/to/failing.test.ts`). Do not run a package directory or the workspace suite. Gate A re-runs the tests for the changed files after you finish.
 
+## Project Rules (Learned From This Repo's Reviews — Mandatory)
+{{PROJECT_RULES}}
+
 ## Previous Fix Attempts (Do Not Repeat Already-Completed Work)
 {{PREVIOUS_ATTEMPTS}}
 

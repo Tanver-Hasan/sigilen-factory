@@ -1,4 +1,7 @@
-import { renderPrompt } from "./config.mjs";
+import { projectRules } from "./project-rules.mjs";
+import fs from "node:fs";
+import path from "node:path";
+import { FACTORY_ROOT, renderPrompt } from "./config.mjs";
 import { LessonsAndEvalsStore } from "./lessons.mjs";
 import { invokeAgent } from "./drivers/index.mjs";
 import { runInSandbox } from "./drivers/sandbox.mjs";
@@ -250,6 +253,8 @@ export async function runGateA({
   const checks = (repoConfig.gateACommands ?? [])
     .filter((check) => (!onlyChecks || onlyChecks.includes(check.name)) && !(skipChecks || []).includes(check.name))
     .map((check) => (check.name === "affected-test" ? { ...check, cmd: renderAffectedTestCommand() } : check));
+  const semgrep = semgrepCheck(repoConfig);
+  if (semgrep && (!onlyChecks || onlyChecks.includes(semgrep.name)) && !(skipChecks || []).includes(semgrep.name)) checks.push(semgrep);
   const manifestChanged = (changedFiles ?? []).some((f) =>
     /(?:^|\/)(?:package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|go\.mod|go\.sum)$/.test(f)
   );
@@ -599,6 +604,7 @@ export async function runGateB({
     GIT_DIFF: diffSummary.diff || "(empty diff)",
     SECURITY_REVIEW_GUIDANCE: secReview.promptSection,
     REVIEW_CHECKLIST: reviewChecklist(config, repoConfig),
+    PROJECT_RULES: projectRules({ repoConfig, stateFile: config?.runtime?.stateFile, worktreePath }),
   });
 
   const repoFull = `${repoConfig?.owner || ""}/${repoConfig?.name || ""}`;
@@ -854,4 +860,48 @@ export function reviewChecklist(config, repoConfig, { limit = 12 } = {}) {
   } catch {
     return "(no review history yet)";
   }
+}
+
+/**
+ * Gate A rule check with Semgrep: the factory's baseline rules (rules/semgrep/) plus the repo's own
+ * (.factory/semgrep/), on changed TypeScript/JavaScript/Go files only. ERROR and WARNING findings fail
+ * the check, so they go back to the fixer like any failing test. Skipped when Semgrep is not installed,
+ * or with FACTORY_SEMGREP=false / repo "semgrep": false.
+ */
+export function semgrepCheck(repoConfig) {
+  if (process.env.FACTORY_SEMGREP === "false" || repoConfig?.semgrep === false) return null;
+  // Baseline rules for every repo, plus this repo's rules kept in the factory (rules/semgrep/repos/<name>/).
+  const ruleFiles = (dir) =>
+    fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => /\.ya?ml$/.test(f)).sort().map((f) => fs.readFileSync(path.join(dir, f), "utf8")) : [];
+  const root = path.join(FACTORY_ROOT, "rules", "semgrep");
+  const baseline = [...ruleFiles(root), ...(repoConfig?.name ? ruleFiles(path.join(root, "repos", repoConfig.name)) : [])];
+  // Several rule files are merged into one config by concatenating their rule lists.
+  const merged = ["rules:", ...baseline.map((text) => text.replace(/^[\s\S]*?^rules:\s*$/m, "").trimEnd())].join("\n");
+  const b64 = Buffer.from(merged, "utf8").toString("base64");
+  const base = repoConfig?.defaultBranch || "main";
+  const cmd = [
+    `GLOBS="'*.ts' '*.tsx' '*.mts' '*.cts' '*.js' '*.mjs' '*.cjs' '*.jsx' '*.go'"`,
+    // Changed tracked files plus new untracked ones (an implementer's new files are often not committed yet).
+    `FILES=$( { eval "git -c safe.directory='*' diff --name-only --diff-filter=ACMR origin/${base} -- $GLOBS"; eval "git -c safe.directory='*' ls-files --others --exclude-standard -- $GLOBS"; } | sort -u | grep -v -E '(^|/)(node_modules|dist|vendor)/' || true)`,
+    `if [ -z "$FILES" ]; then echo "semgrep: no changed TypeScript/JavaScript/Go files"; exit 0; fi`,
+    `if ! command -v semgrep >/dev/null 2>&1; then echo "semgrep is not installed here; rule checks skipped"; exit 0; fi`,
+    `RULES=$(mktemp -t vf-semgrep-XXXXXX.yml)`,
+    `printf '%s' '${b64}' | base64 -d > "$RULES"`,
+    `CONFIGS="--config $RULES"`,
+    `if [ -d .factory/semgrep ]; then CONFIGS="$CONFIGS --config .factory/semgrep"; fi`,
+    `OUT=$(mktemp -t vf-semgrep-out-XXXXXX.json)`,
+    // Only ERROR/WARNING rules block; offline (no metrics or version check).
+    `semgrep scan $CONFIGS --metrics=off --disable-version-check --quiet --severity ERROR --severity WARNING --json $FILES > "$OUT"`,
+    `RC=$?`,
+    `if [ "$RC" -gt 1 ]; then echo "WARNING: semgrep could not run (exit $RC); rule checks skipped:"; head -c 2000 "$OUT"; exit 0; fi`,
+    // Only findings on lines this change added or modified block; old ones in touched files do not.
+    `DIFF=$(mktemp -t vf-semgrep-diff-XXXXXX)`,
+    `NEW=$(mktemp -t vf-semgrep-new-XXXXXX)`,
+    `git -c safe.directory='*' diff -U0 --no-color origin/${base} -- $FILES > "$DIFF" 2>/dev/null || true`,
+    `git -c safe.directory='*' ls-files --others --exclude-standard -- $FILES > "$NEW" 2>/dev/null || true`,
+    `FMT=$(mktemp -t vf-semgrep-fmt-XXXXXX.cjs)`,
+    `printf '%s' '${Buffer.from(fs.readFileSync(path.join(FACTORY_ROOT, "src", "semgrep-findings.cjs"), "utf8")).toString("base64")}' | base64 -d > "$FMT"`,
+    `node "$FMT" "$OUT" "$DIFF" "$NEW"`,
+  ].join("\n");
+  return { name: "semgrep-rules", cmd, timeoutSec: 300 };
 }

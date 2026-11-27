@@ -28,7 +28,7 @@ test("runGateA can re-run only the failed check, or everything except it", async
   await runGateA({ ...base, skipChecks: ["unit"] });
   const names = (script) => [...script.matchAll(/@@GATE_START:([^@]+)@@/g)].map((m) => m[1]);
   assert.deepEqual(names(scripts[0]), ["unit"]);
-  assert.deepEqual(names(scripts[1]), ["lint", "build"]);
+  assert.deepEqual(names(scripts[1]), ["lint", "build", "semgrep-rules"], "the built-in Semgrep rule check runs with the rest");
 });
 
 test("Claude fixers resume the implementer session and fall back to a fresh run when it is gone", async () => {

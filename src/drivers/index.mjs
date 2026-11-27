@@ -6,7 +6,7 @@ import { buildDevinInvocation } from "./devin.mjs";
 import { assessDevinQuota, devinQuotaDetail, readDevinQuota } from "./devin-quota.mjs";
 import { quotaCooldownUntil } from "./quota-reset.mjs";
 import { runInSandbox } from "./sandbox.mjs";
-import { createWorkerStreamTracker, getLiveAgentsSnapshot } from "./stream-tracker.mjs";
+import { createWorkerStreamTracker, getLiveAgentsSnapshot, updateIssuePipeline } from "./stream-tracker.mjs";
 
 const RATE_LIMIT_PATTERNS = [
   /rate[\s_-]?limit/i,
@@ -269,6 +269,11 @@ export async function invokeAgent(params) {
       mode: config.runtime.executionMode,
     });
     onDriverStart?.({ driver: driverName, model, role });
+    // Keep the issue's pipeline card on the model actually running (also after a failover),
+    // whichever role started it.
+    if (logger?.fields?.repo && logger?.fields?.issue) {
+      updateIssuePipeline(logger.fields.repo, logger.fields.issue, { activeDriver: driverName, activeModel: model || "default" });
+    }
 
     const workerId = `${driverName}-${role}-${Date.now().toString(36)}`;
     const abortController = new AbortController();
