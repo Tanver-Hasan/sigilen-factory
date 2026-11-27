@@ -74,6 +74,7 @@ interface LivePipeline {
   phase:
     | "implementing"
     | "gate_a"
+    | "bugbot"
     | "gate_b"
     | "creating_pr"
     | "pr_review"
@@ -1498,6 +1499,7 @@ export function App() {
                 gateAIssues: livePipelines
                   .filter((p) => p.phase === "gate_a" && !fixerIssues.has(p.issueNumber))
                   .map((p) => p.issueNumber),
+                bugbotIssues: livePipelines.filter((p) => p.phase === "bugbot" && p.issueNumber > 0).map((p) => p.issueNumber),
                 buildFixingIssues: livePipelines
                   .filter((p) => (p.phase === "gate_a" || p.phase === "gate_b") && fixerIssues.has(p.issueNumber))
                   .map((p) => p.issueNumber),
@@ -1750,23 +1752,25 @@ export function App() {
                           ? ([
                               { id: "implementing", label: "1. Implement" },
                               { id: "gate_a", label: "2. Gate A" },
-                              { id: "gate_b", label: "3. Gate B" },
-                              { id: "creating_pr", label: "4. Open PR" },
-                              { id: "pr_review", label: "5. PR Review" },
-                              { id: "pr_gate_b", label: "6. Gate A + B" },
-                              { id: "deploying", label: "7. PR Merge" },
-                              { id: "monitoring_deploy", label: "8. Monitor" },
-                              { id: "deployed", label: "9. Deployed" },
+                              { id: "bugbot", label: "3. Bugbot" },
+                              { id: "gate_b", label: "4. Gate B" },
+                              { id: "creating_pr", label: "5. Open PR" },
+                              { id: "pr_review", label: "6. PR Review" },
+                              { id: "pr_gate_b", label: "7. Gate A + B" },
+                              { id: "deploying", label: "8. PR Merge" },
+                              { id: "monitoring_deploy", label: "9. Monitor" },
+                              { id: "deployed", label: "10. Deployed" },
                             ] as const)
                           : ([
                               { id: "implementing", label: "1. Implement" },
                               { id: "gate_a", label: "2. Gate A" },
-                              { id: "gate_b", label: "3. Gate B" },
-                              { id: "creating_pr", label: "4. Open PR" },
-                              { id: "pr_review", label: "5. PR Review" },
-                              { id: "deploying", label: "6. PR Merge" },
-                              { id: "monitoring_deploy", label: "7. Monitor" },
-                              { id: "deployed", label: "8. Deployed" },
+                              { id: "bugbot", label: "3. Bugbot" },
+                              { id: "gate_b", label: "4. Gate B" },
+                              { id: "creating_pr", label: "5. Open PR" },
+                              { id: "pr_review", label: "6. PR Review" },
+                              { id: "deploying", label: "7. PR Merge" },
+                              { id: "monitoring_deploy", label: "8. Monitor" },
+                              { id: "deployed", label: "9. Deployed" },
                             ] as const);
                         const normalizedPhase = p.phase === "awaiting_deploy" ? "pr_review" : p.phase;
                         const curIdx = stages.findIndex((s) => s.id === normalizedPhase);
@@ -1882,7 +1886,7 @@ export function App() {
                                     className={`rounded-md border px-1.5 py-0.5 ${p.semgrepFindings > 0 ? "border-amber-500/35 bg-amber-500/10 text-amber-200" : "border-emerald-500/30 bg-emerald-500/10 text-emerald-200"}`}
                                     title={p.semgrepFired?.join(", ") || "No new Semgrep findings"}
                                   >
-                                    Gate A Semgrep: {p.semgrepFindings > 0 ? `${p.semgrepFindings} new finding${p.semgrepFindings === 1 ? "" : "s"}` : "clean"}
+                                    Bugbot: {p.semgrepFindings > 0 ? `${p.semgrepFindings} new finding${p.semgrepFindings === 1 ? "" : "s"} → fixer` : "clean"}
                                   </span>
                                 )}
                                 {p.rulesChecked && (

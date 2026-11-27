@@ -92,3 +92,23 @@ export function rulesSummary({ repoConfig, stateFile = null }) {
   }
   return { projectRules: countRules(projectRules({ repoConfig, stateFile })), semgrepRules: semgrepRuleCount(repoConfig), pending, approved };
 }
+
+/**
+ * Report the Factory Bugbot's result on the PR head as a "Factory Bugbot" status: its Semgrep rules ran in
+ * Gate A and Gate B checked the project rules, both passing, or this would not be pushed. Never throws.
+ */
+export async function postBugbotStatus({ repoConfig, worktreePath, stateFile = null, setStatus, runGit }) {
+  try {
+    const sha = String((await runGit(["-C", worktreePath, "rev-parse", "HEAD"])).stdout || "").trim();
+    if (!/^[0-9a-f]{40}$/.test(sha)) return false;
+    const project = countRules(projectRules({ repoConfig, stateFile, worktreePath }));
+    await setStatus(repoConfig.owner, repoConfig.name, sha, {
+      state: "success",
+      context: "Factory Bugbot",
+      description: `${semgrepRuleCount(repoConfig)} Semgrep rules: no new findings · ${project} project rules: none broken`,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}

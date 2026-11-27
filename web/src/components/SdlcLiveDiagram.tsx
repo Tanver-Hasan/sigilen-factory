@@ -7,6 +7,7 @@ export interface SdlcDiagramStageMetrics {
   queuedCount: number;
   implementingIssues: number[];
   gateAIssues: number[];
+  bugbotIssues?: number[];
   gateBIssues: number[];
   /** Issues whose fixer is running in the build loop (Gate A fix retries or Gate B rework). */
   buildFixingIssues?: number[];
@@ -79,7 +80,7 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace, rules = null, onOpen
     startX + widths.slice(0, idx).reduce((sum, w) => sum + w + gap, 0);
 
   const buildLiveIssues = Array.from(
-    new Set([...metrics.implementingIssues, ...metrics.gateAIssues, ...(metrics.buildFixingIssues ?? []), ...metrics.gateBIssues])
+    new Set([...metrics.implementingIssues, ...metrics.gateAIssues, ...(metrics.bugbotIssues ?? []), ...(metrics.buildFixingIssues ?? []), ...metrics.gateBIssues])
   );
 
   const stages: StageNode[] = [
@@ -132,7 +133,7 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace, rules = null, onOpen
     {
       step: 3,
       title: "3. Build",
-      subtitle: "Impl → Gate A → Fix → Gate B",
+      subtitle: "Impl → Gate A → Bugbot → Fix → Gate B",
       artifact: "Generator / :ro Verifier",
       summary: "Anthropic Evaluator-Optimizer build loop: isolated :rw Implementer, batched deterministic Gate A CI, a :rw Fixer that repairs every Gate A failure and Gate B defect, and an independent :ro Gate B Verifier.",
       whatHappens: [
@@ -141,7 +142,7 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace, rules = null, onOpen
         "Fixer (:rw): When a Gate A check fails, the Fixer repairs the root cause (up to 3 retries; the failed check re-runs first). When Gate B rejects, the Fixer reworks every defect and the change goes back through Gate A. Claude fixers resume the implementer's session, so they start with full context.",
         "Gate B (Independent :ro Verifier): Launches a separate read-only (:ro) container on an independent high-tier LLM family (antigravity → claude/cursor/devin) to verify every acceptance criterion and diff; fail-closed JSON defects loop back to Implementer + Gate A (up to 2 rework cycles).",
         "Rules — Implement & Fix: the implementer and every fixer get the Project Rules (curated rules learned from past reviews, the repo's .factory/review-rules.md, approved learned rules, and findings that keep recurring).",
-        "Rules — Gate A: the semgrep-rules check runs the factory baseline, this repo's rules and .factory/semgrep/ on changed files; a finding on a line the change added or modified fails Gate A and goes to the fixer.",
+        "Factory Bugbot (after Gate A's checks): runs the Semgrep rules (factory baseline, this repo's rules, .factory/semgrep/) on the lines the change adds or modifies; any finding goes to the fixer like a failing test. When the PR opens or a fix is pushed, it reports a \"Factory Bugbot\" status on GitHub, next to Cursor Bugbot and Devin Review.",
         "Rules — Gate B: the verifier checks the diff against the Project Rules and recent reviewer findings, and names the rule a defect breaks, so it is fixed before the PR opens.",
       ],
       toolsAndModels: [
@@ -169,6 +170,7 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace, rules = null, onOpen
       subSteps: [
         { label: "Impl", active: metrics.implementingIssues.length > 0, count: metrics.implementingIssues.length, color: "#60a5fa" },
         { label: "Gate A", active: metrics.gateAIssues.length > 0, count: metrics.gateAIssues.length, color: "#22d3ee" },
+        { label: "Bugbot", active: (metrics.bugbotIssues?.length ?? 0) > 0, count: metrics.bugbotIssues?.length ?? 0, color: "#a78bfa" },
         { label: "Fix", active: (metrics.buildFixingIssues?.length ?? 0) > 0, count: metrics.buildFixingIssues?.length ?? 0, color: "#f59e0b" },
         { label: "Gate B", active: metrics.gateBIssues.length > 0, count: metrics.gateBIssues.length, color: "#14b8a6" },
       ],
@@ -667,7 +669,7 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace, rules = null, onOpen
           <ol className="mt-2 grid gap-2 text-[12px] sm:grid-cols-2 xl:grid-cols-5">
             {[
               { step: "Implement & Fix", text: `Agents follow ${rules.projectRules} project rules${rules.approved ? ` (incl. ${rules.approved} learned)` : ""}` },
-              { step: "Gate A", text: `Semgrep enforces ${rules.semgrepRules} rules on the lines a change adds` },
+              { step: "Bugbot", text: `Factory Bugbot enforces ${rules.semgrepRules} Semgrep rules on the lines a change adds` },
               { step: "Gate B", text: "Verifier rejects changes that break a project rule, naming it" },
               { step: "PR Review · CI · Deploy", text: "Findings, CI failures, reverts and blocks are recorded as lessons" },
               { step: "Learn (nightly)", text: `Lessons become proposed rules; you approve them${rules.pending ? ` · ${rules.pending} waiting` : ""}` },

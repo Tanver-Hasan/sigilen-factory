@@ -91,6 +91,8 @@ test("end to end: an issue goes from claim to implementation, Gate A, early draf
     assert.ok(calls.some((c) => c[0] === "pr" && c[1] === "ready" && c[2] === "77"), "marked ready after Gate B");
     assert.ok(calls.some((c) => c[0] === "pr" && c[1] === "edit" && c[2] === "77"), "final PR body published");
     assert.ok(calls.indexOf(create) < calls.findIndex((c) => c[0] === "pr" && c[1] === "ready"));
+    const bugbot = calls.find((c) => c[0] === "api" && c.includes("-X") && c.some((a) => /\/statuses\/[0-9a-f]{40}$/.test(a)));
+    assert.ok(bugbot && bugbot.includes("context=Factory Bugbot") && bugbot.includes("state=success"), "the PR head gets a Factory Bugbot status");
     const splitOff = calls.find((c) => c[0] === "issue" && c[1] === "create" && c.includes("Add part two"));
     assert.ok(splitOff && splitOff.join(" ").includes("Split off from #5"), "work split off to keep the PR small becomes a linked issue");
 

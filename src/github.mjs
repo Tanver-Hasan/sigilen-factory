@@ -835,3 +835,10 @@ export async function fetchFailedRunLogs(owner, name, headSha, { extract = (text
     return "";
   }
 }
+
+/** Commit status shown in the PR's checks list (works with a personal token; check runs need an App). */
+export async function setCommitStatus(owner, name, sha, { state, context, description = "", targetUrl = "" }) {
+  const args = ["api", "-X", "POST", `repos/${owner}/${name}/statuses/${sha}`, "-f", `state=${state}`, "-f", `context=${context}`, "-f", `description=${String(description).slice(0, 140)}`];
+  if (targetUrl) args.push("-f", `target_url=${targetUrl}`);
+  await runCmdOrThrow("gh", args, { timeoutMs: 30_000 });
+}

@@ -1,4 +1,5 @@
-import { countRules, projectRules, semgrepRuleCount } from "./project-rules.mjs";
+import { runCmdOrThrow } from "./exec.mjs";
+import { countRules, postBugbotStatus, projectRules, semgrepRuleCount } from "./project-rules.mjs";
 import { runInSandbox } from "./drivers/sandbox.mjs";
 import fs from "node:fs";
 import crypto from "node:crypto";
@@ -50,6 +51,7 @@ import {
   closeIssue,
   editIssueBody,
   fetchIssueForUpdate,
+  setCommitStatus,
   closePullRequest,
   commentOnIssue,
   createPullRequest,
@@ -1023,6 +1025,13 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
       });
     }
 
+    await postBugbotStatus({
+      repoConfig,
+      worktreePath: wt.worktreePath,
+      stateFile: config.runtime.stateFile,
+      setStatus: setCommitStatus,
+      runGit: (args) => runCmdOrThrow("git", args, { timeoutMs: 15_000 }),
+    });
     state.markStage(repoFull, issue.number, "prReadyAt");
     state.upsertItem(repoFull, issue.number, {
       stage: "pr_open",

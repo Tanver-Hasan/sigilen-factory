@@ -1,4 +1,5 @@
-import { projectRules } from "./project-rules.mjs";
+import { runCmdOrThrow } from "./exec.mjs";
+import { postBugbotStatus, projectRules } from "./project-rules.mjs";
 import path from "node:path";
 import { sendFactoryAlert } from "./alerts.mjs";
 import { renderPrompt } from "./config.mjs";
@@ -14,6 +15,7 @@ import { LessonsAndEvalsStore } from "./lessons.mjs";
 import {
   closePullRequest,
   commentOnIssue,
+  setCommitStatus,
   createIssue,
   disablePrAutoMerge,
   dispatchWorkflow,
@@ -1036,6 +1038,14 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
         }
 
         state.upsertItem(repoFull, issueNumber, { shepherdRetries: retries });
+        // Fixes are pushed only after Gate A (with the Bugbot rules) and Gate B pass: mark the new head.
+        await postBugbotStatus({
+          repoConfig,
+          worktreePath: wt.worktreePath,
+          stateFile: config.runtime.stateFile,
+          setStatus: setCommitStatus,
+          runGit: (args) => runCmdOrThrow("git", args, { timeoutMs: 15_000 }),
+        });
         outcomes.push({ pr: pr.number, issue: issueNumber, action: "updated_pr" });
       } finally {
         await removeIssueWorktree(wt.basePath, wt.worktreePath);

@@ -1,4 +1,4 @@
-import { projectRules } from "./project-rules.mjs";
+import { projectRules, semgrepRuleCount } from "./project-rules.mjs";
 import { recordRuleActivity, semgrepRuleIdsFromOutput, suppressedRuleIds } from "./rule-store.mjs";
 import fs from "node:fs";
 import path from "node:path";
@@ -397,10 +397,14 @@ export async function runGateA({
         });
       } else {
         logger?.info("gate_a_check_start", { check: startedName, issue: issue.number });
-        updateIssuePipeline(repoFull, issue.number, {
-          phase: "gate_a",
-          currentStep: `${gateAPrefix}: ${startedName}`,
-        });
+        // The Factory Bugbot's rule check runs last; show it as its own step while it runs.
+        updateIssuePipeline(
+          repoFull,
+          issue.number,
+          startedName === "semgrep-rules"
+            ? { phase: "bugbot", currentStep: `Factory Bugbot: checking ${semgrepRuleCount(repoConfig)} rules on the lines this change adds` }
+            : { phase: "gate_a", currentStep: `${gateAPrefix}: ${startedName}` }
+        );
         upsertPipelineCheck(repoFull, issue.number, {
           name: startedName,
           status: "running",
