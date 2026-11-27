@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { EvalQualityPanel } from "./components/EvalQualityPanel";
+import { PlanDraftEditor } from "./components/PlanDraftEditor";
 import { LeadTimePanel } from "./components/LeadTimePanel";
 import {
   Activity,
@@ -271,6 +273,22 @@ function formatCooldownRemaining(until: string): string {
   return rem === 0 ? `${hours}h left` : `${hours}h ${rem}m left`;
 }
 
+/** How long an agent has been running, e.g. "3m 12s". */
+function formatElapsed(startedAt: unknown) {
+  const ms = Date.now() - Date.parse(String(startedAt || ""));
+  if (!Number.isFinite(ms) || ms < 0) return "";
+  const sec = Math.floor(ms / 1000);
+  return sec < 60 ? `${sec}s` : sec < 3600 ? `${Math.floor(sec / 60)}m ${sec % 60}s` : `${Math.floor(sec / 3600)}h ${Math.floor((sec % 3600) / 60)}m`;
+}
+
+/** Log timestamps in the viewer's local time (the raw ISO strings are UTC). */
+function formatLocalTime(ts: unknown) {
+  const parsed = Date.parse(String(ts || ""));
+  return Number.isFinite(parsed)
+    ? new Date(parsed).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })
+    : "";
+}
+
 function stageBadgeClass(stage: string) {
   switch (stage) {
     case "pr_open":
@@ -385,6 +403,11 @@ export function App() {
   >([]);
   const [plannerInput, setPlannerInput] = useState("");
   const [plannerBusy, setPlannerBusy] = useState(false);
+  const [plannerMode, setPlannerMode] = useState<"deep" | "quick">("deep");
+  const [plannerThreads, setPlannerThreads] = useState<
+    Array<{ id: string; title: string; updatedAt: string; messages: number; hasDraft: boolean; published: boolean; active: boolean }>
+  >([]);
+  const [plannerEditing, setPlannerEditing] = useState(false);
   const [plannerPublishing, setPlannerPublishing] = useState(false);
   const [plannerWorkspaceTab, setPlannerWorkspaceTab] = useState<"chat" | "plan">("chat");
   const [plannerPreviewTab, setPlannerPreviewTab] = useState<"subtasks" | "intent" | "spec">("subtasks");
@@ -406,6 +429,7 @@ export function App() {
   });
   const [plannerLiveStream, setPlannerLiveStream] = useState<PlannerLiveStream | null>(null);
   const [evalsData, setEvalsData] = useState<{
+    regression?: Record<string, any>;
     evals?: {
       totalRuns: number;
       shipped: number;
@@ -484,7 +508,7 @@ export function App() {
     try {
       const res = await fetch(`/api/epics?repo=${encodeURIComponent(targetRepo)}`);
       if (!res.ok) return;
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       setEpics(data.epics || []);
       if (!keepSelected && data.focus?.repo === targetRepo && data.focus?.epic) {
         setEpic(String(data.focus.epic));
@@ -522,7 +546,7 @@ export function App() {
     try {
       const res = await fetch("/api/logs?limit=500");
       if (!res.ok) return;
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       setLogs(data.logs || []);
     } catch {
       // Ignore transient polling errors
@@ -567,7 +591,7 @@ export function App() {
     try {
       const res = await fetch("/api/agent/chat");
       if (!res.ok) return;
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       setShellMessages(data.messages || []);
     } catch {
       // Ignore transient polling errors
@@ -578,7 +602,7 @@ export function App() {
     try {
       const res = await fetch(`/api/planner/chat?driver=${encodeURIComponent(runDriver)}`);
       if (!res.ok) return;
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       setPlannerMessages(data.messages || []);
       setPlannerDraft(data.draftPlan || null);
       setPlannerPublished(data.published || null);
@@ -586,6 +610,7 @@ export function App() {
         setPlannerFrontier({ driver: data.frontier.driver, model: data.frontier.model });
       }
       setPlannerLiveStream(data.liveStream || null);
+      setPlannerThreads(Array.isArray(data.threads) ? data.threads : []);
       const isActive = Boolean(data.running || data.liveStream);
       setPlannerBusy(isActive);
     } catch {
@@ -593,9 +618,63 @@ export function App() {
     }
   }, [runDriver]);
 
+  // One handler for both maintain buttons; filing issues on GitHub asks first.
+  const runMaintainCheck = async (autoCreateIssues: boolean) => {
+    if (autoCreateIssues && !window.confirm("Run the production checks and open GitHub issues for any breach found?")) return;
+    setMaintainBusy(true);
+    try {
+      const res = await fetch("/api/maintain/check", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ repo, autoCreateIssues }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) setMaintainReport(data);
+      if (!res.ok) flash(data.error || `Check failed (HTTP ${res.status})`);
+      else if (autoCreateIssues) flash(`Maintain check complete (${data.createdIssues?.length ?? 0} issues filed)`);
+      else flash(data.ok ? "All production control bands PASS" : "Control band breach detected");
+    } catch (err) {
+      flash(err instanceof Error ? `Check failed: ${err.message}` : "Check failed: network error");
+    } finally {
+      setMaintainBusy(false);
+    }
+  };
+
+  const retryPlanner = async (text?: string) => {
+    setPlannerBusy(true);
+    const res = await fetch("/api/planner/chat/retry", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ...(text ? { text } : {}), mode: plannerMode, driver: runDriver }),
+    });
+    if (!res.ok) {
+      flash((await res.json().catch(() => null))?.error || "Could not retry");
+      setPlannerBusy(false);
+    }
+    await loadPlannerChat();
+  };
+
+  const plannerThreadAction = async (url: string, method: string, body?: unknown) => {
+    const res = await fetch(url, {
+      method,
+      headers: { "content-type": "application/json" },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    });
+    if (!res.ok) flash((await res.json().catch(() => null))?.error || "Conversation action failed");
+    setPlannerEditing(false);
+    await loadPlannerChat();
+  };
+
   const sendPlannerMessage = async (textOverride?: string) => {
     const msg = (textOverride ?? plannerInput).trim();
     if (!msg || plannerBusy) return;
+    if (plannerEditing && !textOverride) {
+      // Edited last message: discard the old exchange and resend (like Claude Desktop).
+      setPlannerEditing(false);
+      setPlannerInput("");
+      await retryPlanner(msg);
+      return;
+    }
     if (!textOverride) setPlannerInput("");
     setPlannerBusy(true);
     setPlannerMessages((prev) => [...prev, { ts: new Date().toISOString(), role: "user", text: msg }]);
@@ -603,7 +682,7 @@ export function App() {
       const res = await fetch("/api/planner/chat", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ repo, message: msg, driver: runDriver }),
+        body: JSON.stringify({ repo, message: msg, driver: runDriver, mode: plannerMode }),
       });
       const data = await res.json().catch(() => null);
       if (res.status === 202 || data?.accepted || data?.running) {
@@ -796,7 +875,7 @@ export function App() {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ repo, epic: epic || null, maxSubtasks: 1, driver: runDriver }),
     });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
     flash(res.ok ? `Started pass on ${repo}${epic ? ` #${epic}` : ""} (${runDriver})` : data.error || "Failed to start");
     await loadLiveStatus();
     void Promise.all([loadPlanAndStatus(), loadLogs()]);
@@ -811,7 +890,7 @@ export function App() {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ repo }),
     });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
     flash(res.ok ? `Started PR Pilot on ${repo}` : data.error || "Failed to start");
     await loadLogs();
   };
@@ -828,7 +907,7 @@ export function App() {
           triggerRun,
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       flash(
         res.ok
           ? `Approved #${issueNumber}${data.runStarted ? ` & resumed on ${data.driver}` : " & queued (all parallel slots currently busy)"}`
@@ -877,7 +956,7 @@ export function App() {
           driver: runDriver,
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       flash(
         res.ok
           ? `Resumed #${issueNumber} from preserved worktree (${runDriver})`
@@ -905,7 +984,7 @@ export function App() {
           runNext,
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       flash(
         res.ok
           ? `Closed #${issueNumber}${data.runStarted ? " & started next item" : ""}`
@@ -937,7 +1016,7 @@ export function App() {
           targetIssue: shellTargetIssue ? Number(shellTargetIssue) : null,
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (data.messages) setShellMessages(data.messages);
       if (data.focus?.epic) setEpic(String(data.focus.epic));
       await Promise.all([loadPlanAndStatus(), loadLogs()]);
@@ -949,6 +1028,8 @@ export function App() {
   const repoFull = plan?.repo || `Tanver-Hasan/${repo}`;
   const liveWorkers = status?.liveAgents?.workers || [];
   const livePipelines = status?.liveAgents?.pipelines || [];
+  // What the Research & Plan agent is doing right now (file reads, commands), shown while it works.
+  const plannerActivity = liveWorkers.find((w) => (w as LiveWorker & { purpose?: string | null }).purpose === "planner")?.currentAction || "";
   // A fixer is running for an issue exactly while a live worker with role "fixer" exists for it.
   const fixerIssues = new Set(liveWorkers.filter((w) => w.role === "fixer" && w.issueNumber).map((w) => Number(w.issueNumber)));
   const followedPipeline =
@@ -979,6 +1060,18 @@ export function App() {
   const maxSlots = status?.concurrency || plan?.concurrency || 2;
   const slotsFull = activeRunsList.length >= maxSlots;
   const totalActiveSubagents = liveWorkers.reduce((acc, w) => acc + w.subagents.filter((s) => s.status === "running").length, 0);
+  // One navigation list for the desktop sidebar and the mobile menu, so the two can't drift apart.
+  const navItems = [
+    { id: "overview", label: "SDLC & Security", icon: GitBranch, count: 7 },
+    { id: "planner", label: "Research & Plan", icon: Sparkles, count: plannerDraft?.subtasks?.length ?? plannerMessages.length },
+    { id: "backlog", label: "Build", icon: Layers, count: plan?.eligible?.length ?? 0 },
+    { id: "agents", label: "Live Agents & Logs", icon: Activity, count: liveWorkers.length + totalActiveSubagents },
+    { id: "sdlc", label: "Deploys & Maintain", icon: Workflow, count: evalsData?.lessons?.length ?? 0 },
+    { id: "security", label: "Security", icon: ShieldAlert, count: securityAudit?.totalEvents ?? 0 },
+    { id: "subscriptions", label: "Subscriptions", icon: Cpu, count: Object.keys(status?.models || {}).length || 4 },
+    { id: "shell", label: "Agent Shell", icon: Terminal, count: shellMessages.length },
+    { id: "capabilities", label: "Skills & MCP", icon: Wrench, count: (status?.skills?.length ?? 0) + (status?.mcp?.length ?? 0) },
+  ] as const;
   const logIssues = Array.from(
     new Set(logs.map((l) => (l.issue != null ? String(l.issue) : null)).filter((x): x is string => Boolean(x)))
   );
@@ -1250,19 +1343,7 @@ export function App() {
         {/* Sidebar Navigation (desktop; mobile uses slide-over drawer + bottom bar) */}
         <aside className="hidden min-w-0 flex-col gap-4 lg:flex">
           <nav aria-label="Primary" className="panel-surface squircle flex flex-col gap-1 rounded-2xl p-2">
-            {(
-              [
-                { id: "overview", label: "SDLC & Security", icon: GitBranch, count: 7 },
-                { id: "planner", label: "Research & Plan", icon: Sparkles, count: plannerDraft?.subtasks?.length ?? plannerMessages.length },
-                { id: "backlog", label: "Build", icon: Layers, count: plan?.eligible?.length ?? 0 },
-                { id: "agents", label: "Live Agents & Logs", icon: Activity, count: liveWorkers.length + totalActiveSubagents },
-                { id: "sdlc", label: "Deploys & Maintain", icon: Workflow, count: evalsData?.lessons?.length ?? 0 },
-                { id: "security", label: "Security", icon: ShieldAlert, count: securityAudit?.totalEvents ?? 0 },
-                { id: "subscriptions", label: "Subscriptions", icon: Cpu, count: Object.keys(status?.models || {}).length || 4 },
-                { id: "shell", label: "Agent Shell", icon: Terminal, count: shellMessages.length },
-                { id: "capabilities", label: "Skills & MCP", icon: Wrench, count: (status?.skills?.length ?? 0) + (status?.mcp?.length ?? 0) },
-              ] as const
-            ).map((item) => {
+            {navItems.map((item) => {
               const Icon = item.icon;
               const active = view === item.id;
               return (
@@ -1807,7 +1888,7 @@ export function App() {
                           </div>
                         ) : (
                           selectedPipelineLogs.map((entry, idx) => {
-                            const time = String(entry.ts || "").slice(11, 19);
+                            const time = formatLocalTime(entry.ts);
                             const { badges, message } = formatLogSummary(entry);
                             const lvlColor =
                               entry.level === "error"
@@ -2124,7 +2205,7 @@ export function App() {
               <section className="panel-surface squircle rounded-2xl p-5">
                 <div className="mb-3 flex items-center justify-between">
                   <h2 className="text-xs font-bold uppercase tracking-wider text-slate-300">
-                    Active Workers &amp; Subagents (stream-json)
+                    Running Agents &amp; Subagents
                   </h2>
                   <span className="rounded-full border border-violet-500/35 bg-violet-500/15 px-2.5 py-0.5 text-xs font-semibold text-violet-200">
                     {liveWorkers.length} live
@@ -2136,13 +2217,15 @@ export function App() {
                     No active worker containers right now. When a worker spawns internal subagents (Claude Agent/Task, Antigravity subagents), they appear live in this tree.
                   </div>
                 ) : (
-                  <ul className="flex flex-col gap-3" role="tree" aria-label="Active workers and subagents">
+                  <ul className="flex flex-col gap-3" aria-label="Running agents">
                     {liveWorkers.map((w) => (
-                      <li key={w.id} role="treeitem" aria-expanded={true} className="rounded-xl border border-blue-500/30 bg-blue-500/[0.07] p-3.5">
+                      <li key={w.id} className="rounded-xl border border-blue-500/30 bg-blue-500/[0.07] p-3.5">
                         <div className="flex items-center justify-between gap-2">
                           <span className="flex items-center gap-2 text-xs font-bold text-white">
                             <Workflow className="h-4 w-4 text-blue-400" aria-hidden="true" />
                             {w.driver}/{w.model} · {w.role}
+                            {w.issueNumber ? <span className="font-mono text-blue-200">#{w.issueNumber}</span> : null}
+                            <span className="font-mono text-[10px] font-normal text-slate-400">{formatElapsed(w.startedAt)}</span>
                           </span>
                           <span className="rounded-full bg-blue-500/20 px-2 py-0.5 font-mono text-[11px] text-blue-200">
                             {w.currentAction}
@@ -2153,7 +2236,7 @@ export function App() {
                             {w.activity.slice(-12).map((act, i) => (
                               <div key={`${act.ts}-${i}`} className="flex items-start gap-2 leading-snug">
                                 <span className="shrink-0 font-mono text-[10px] text-slate-500">
-                                  {act.ts.slice(11, 19)}
+                                  {formatLocalTime(act.ts)}
                                 </span>
                                 {act.kind === "thinking" ? (
                                   <span className="italic text-slate-400">💭 {act.text}</span>
@@ -2173,9 +2256,9 @@ export function App() {
                           </div>
                         )}
                         {w.subagents.length > 0 && (
-                          <ul className="mt-2.5 space-y-2 border-l border-violet-500/40 pl-3" role="group">
+                          <ul className="mt-2.5 space-y-2 border-l border-violet-500/40 pl-3" aria-label="Subagents">
                             {w.subagents.map((s) => (
-                              <li key={s.id} role="treeitem" className="rounded-lg bg-[#0b101b] p-2.5 text-xs">
+                              <li key={s.id} className="rounded-lg bg-[#0b101b] p-2.5 text-xs">
                                 <div className="flex items-center justify-between gap-2">
                                   <span className="font-semibold text-violet-200">
                                     ↳ {s.role} ({s.toolName})
@@ -2271,6 +2354,7 @@ export function App() {
                     <button
                       type="button"
                       onClick={async () => {
+                        if (!window.confirm("Clear the recent log buffer for everyone viewing this factory?")) return;
                         await fetch("/api/logs/clear", { method: "POST" });
                         await loadLogs();
                       }}
@@ -2284,13 +2368,13 @@ export function App() {
 
                 <div
                   ref={logBoxRef}
-                  className="factory-scroll h-[520px] overflow-y-auto rounded-xl border border-white/[0.08] bg-[#06090f] p-3 font-mono text-xs leading-relaxed"
+                  className="factory-scroll h-[60vh] max-h-[520px] min-h-[280px] overflow-y-auto rounded-xl border border-white/[0.08] bg-[#06090f] p-3 font-mono text-xs leading-relaxed"
                 >
                   {filteredLogs.length === 0 ? (
                     <div className="p-6 text-center text-slate-500">No log events matching filter.</div>
                   ) : (
                     filteredLogs.map((entry, idx) => {
-                      const time = String(entry.ts || "").slice(11, 19);
+                      const time = formatLocalTime(entry.ts);
                       const { badges, message } = formatLogSummary(entry);
                       const lvlColor =
                         entry.level === "error"
@@ -2560,6 +2644,76 @@ export function App() {
 
               {/* TAB 1: Full-Width Slack-Style Interactive Research Chat */}
               {plannerWorkspaceTab === "chat" && (
+                <div className="mb-2 flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
+                  {(() => {
+                    const current = plannerThreads.find((t) => t.active);
+                    const btn = "rounded-md border border-white/10 bg-white/[0.04] px-2 py-0.5 font-semibold text-slate-200 hover:bg-white/[0.1] disabled:opacity-40";
+                    return (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <select
+                          aria-label="Conversation"
+                          value={current?.id || ""}
+                          disabled={plannerBusy || plannerThreads.length < 2}
+                          onChange={(e) => void plannerThreadAction(`/api/planner/threads/${e.target.value}/open`, "POST")}
+                          className="max-w-[18rem] truncate rounded bg-black/30 px-1.5 py-0.5 text-slate-200"
+                        >
+                          {plannerThreads.length === 0 && <option value="">New conversation</option>}
+                          {plannerThreads.map((t) => (
+                            <option key={t.id} value={t.id}>
+                              {t.title}
+                              {t.hasDraft ? " · draft" : ""}
+                              {t.published ? " · published" : ""}
+                            </option>
+                          ))}
+                        </select>
+                        <button type="button" className={btn} disabled={plannerBusy} onClick={() => void plannerThreadAction("/api/planner/threads", "POST", { repo })}>
+                          + New chat
+                        </button>
+                        {current?.id && (
+                          <>
+                            <button
+                              type="button"
+                              className={btn}
+                              onClick={() => {
+                                const title = window.prompt("Rename conversation", current.title);
+                                if (title?.trim()) void plannerThreadAction(`/api/planner/threads/${current.id}`, "PATCH", { title });
+                              }}
+                            >
+                              Rename
+                            </button>
+                            <button
+                              type="button"
+                              className={btn}
+                              disabled={plannerBusy}
+                              onClick={() => {
+                                if (window.confirm(`Delete "${current.title}"? This cannot be undone.`)) {
+                                  void plannerThreadAction(`/api/planner/threads/${current.id}`, "DELETE");
+                                }
+                              }}
+                            >
+                              Delete
+                            </button>
+                          </>
+                        )}
+                        {plannerEditing && <span className="text-amber-300">Editing your last message: send to replace it</span>}
+                      </div>
+                    );
+                  })()}
+                  <label className="flex items-center gap-1">
+                    Mode
+                    <select
+                      value={plannerMode}
+                      onChange={(e) => setPlannerMode(e.target.value === "quick" ? "quick" : "deep")}
+                      className="rounded bg-black/30 px-1.5 py-0.5 text-slate-200"
+                    >
+                      <option value="deep">Deep research + plan</option>
+                      <option value="quick">Quick answer</option>
+                    </select>
+                  </label>
+                  {plannerBusy && plannerActivity && <span className="truncate text-sky-300">Now: {plannerActivity}</span>}
+                </div>
+              )}
+              {plannerWorkspaceTab === "chat" && (
                 <PlannerSlackChat
                   repo={repo}
                   messages={plannerMessages}
@@ -2581,6 +2735,11 @@ export function App() {
                   }}
                   busy={plannerBusy}
                   liveStream={plannerLiveStream}
+                  onRetry={() => void retryPlanner()}
+                  onEditLast={(text) => {
+                    setPlannerInput(text);
+                    setPlannerEditing(true);
+                  }}
                   frontierDriver={plannerFrontier.driver}
                   frontierModel={plannerFrontier.model}
                   hasDraft={Boolean(plannerDraft)}
@@ -2734,9 +2893,12 @@ export function App() {
                             <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
                           </a>
                         ) : (
-                          <span className="text-[11px] text-slate-400">
-                            Want changes? Ask in chat on the left before approving.
-                          </span>
+                          <PlanDraftEditor
+                            draft={plannerDraft as never}
+                            disabled={plannerBusy || plannerPublishing}
+                            onSaved={(draft) => setPlannerDraft(draft as never)}
+                            onRegenerate={(instruction) => void sendPlannerMessage(instruction)}
+                          />
                         )}
                         <button
                           type="button"
@@ -2788,9 +2950,38 @@ export function App() {
                   </button>
                 </div>
                 {(() => {
-                  const deployTracked = (status?.items || []).filter((it) =>
-                    ["merged", "deploy_failed", "deployed"].includes(it.stage)
-                  );
+                  // Every post-merge state, newest first (monitoring and unverified deploys were hidden before).
+                  const deployTracked = (status?.items || [])
+                    .filter((it) => ["merged", "monitoring_deploy", "deploy_failed", "deploy_unverified", "deploy_skipped", "deployed"].includes(it.stage))
+                    .sort((a, b) =>
+                      String((b as Record<string, any>).mergedAt || (b as Record<string, any>).updatedAt || "").localeCompare(
+                        String((a as Record<string, any>).mergedAt || (a as Record<string, any>).updatedAt || "")
+                      )
+                    );
+                  const deployLabel: Record<string, string> = {
+                    merged: "deploying",
+                    monitoring_deploy: "monitoring",
+                    deploy_failed: "deploy failed",
+                    deploy_unverified: "not verified",
+                    deploy_skipped: "no deploy run",
+                    deployed: "deployed",
+                  };
+                  const deployBadge = (stage: string) =>
+                    stage === "deployed"
+                      ? stageBadgeClass("completed")
+                      : stage === "deploy_failed"
+                        ? stageBadgeClass("failed")
+                        : stage === "deploy_unverified"
+                          ? "bg-amber-500/15 text-amber-200 border-amber-500/35"
+                          : stage === "deploy_skipped"
+                            ? "bg-slate-500/15 text-slate-300 border-slate-500/35"
+                            : stageBadgeClass("running");
+                  const ago = (iso?: string) => {
+                    const ms = Date.now() - Date.parse(iso || "");
+                    if (!Number.isFinite(ms) || ms < 0) return "";
+                    const min = Math.round(ms / 60_000);
+                    return min < 60 ? `${min}m ago` : min < 2880 ? `${Math.round(min / 60)}h ago` : `${Math.round(min / 1440)}d ago`;
+                  };
                   if (deployTracked.length === 0) {
                     return (
                       <p className="rounded-xl border border-dashed border-white/10 p-3.5 text-center text-xs text-slate-400">
@@ -2799,31 +2990,42 @@ export function App() {
                     );
                   }
                   return (
+                    <>
                     <ul className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3" role="list">
-                      {deployTracked.slice(0, 6).map((it) => (
+                      {deployTracked.slice(0, 9).map((it) => (
                         <li
                           key={`${it.repo}#${it.issueNumber}`}
                           className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-[#121827]/90 px-3 py-2.5 text-xs"
                         >
                           <div className="min-w-0">
                             <div className="font-mono font-semibold text-slate-100">
-                              #{it.issueNumber}{it.prNumber ? ` · PR #${it.prNumber}` : ""}
+                              #{it.issueNumber}
+                              {it.prNumber ? (
+                                <a
+                                  href={`https://github.com/${it.repo}/pull/${it.prNumber}`}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="ml-1 text-blue-300 hover:text-blue-200"
+                                >
+                                  · PR #{it.prNumber}
+                                </a>
+                              ) : null}
                             </div>
                             <div className="truncate text-[11px] text-slate-400">{it.title || it.repo}</div>
+                            <div className="text-[10px] text-slate-500">
+                              {ago((it as Record<string, any>).mergedAt || (it as Record<string, any>).updatedAt)}
+                            </div>
                           </div>
-                          <span
-                            className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${it.stage === "deployed"
-                                ? stageBadgeClass("completed")
-                                : it.stage === "deploy_failed"
-                                  ? stageBadgeClass("failed")
-                                  : stageBadgeClass("running")
-                              }`}
-                          >
-                            {it.stage === "merged" ? "deploying" : it.stage.replaceAll("_", " ")}
+                          <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${deployBadge(it.stage)}`}>
+                            {deployLabel[it.stage] || it.stage.replaceAll("_", " ")}
                           </span>
                         </li>
                       ))}
                     </ul>
+                    {deployTracked.length > 9 && (
+                      <p className="mt-2 text-[11px] text-slate-500">+{deployTracked.length - 9} older deploys not shown</p>
+                    )}
+                    </>
                   );
                 })()}
               </section>
@@ -2844,21 +3046,7 @@ export function App() {
                       <button
                         type="button"
                         disabled={maintainBusy}
-                        onClick={async () => {
-                          setMaintainBusy(true);
-                          try {
-                            const res = await fetch("/api/maintain/check", {
-                              method: "POST",
-                              headers: { "content-type": "application/json" },
-                              body: JSON.stringify({ repo, autoCreateIssues: false }),
-                            });
-                            const data = await res.json();
-                            if (res.ok) setMaintainReport(data);
-                            flash(res.ok ? (data.ok ? "All production control bands PASS" : "Control band breach detected") : data.error || "Check failed");
-                          } finally {
-                            setMaintainBusy(false);
-                          }
-                        }}
+                        onClick={() => void runMaintainCheck(false)}
                         className="rounded-lg border border-white/10 bg-[#141c2e] px-2.5 py-1.5 text-[11px] font-semibold text-slate-200 hover:bg-[#1a243b] disabled:opacity-50"
                       >
                         {maintainBusy ? "Probing..." : "Run Live Check"}
@@ -2866,24 +3054,10 @@ export function App() {
                       <button
                         type="button"
                         disabled={maintainBusy}
-                        onClick={async () => {
-                          setMaintainBusy(true);
-                          try {
-                            const res = await fetch("/api/maintain/check", {
-                              method: "POST",
-                              headers: { "content-type": "application/json" },
-                              body: JSON.stringify({ repo, autoCreateIssues: true }),
-                            });
-                            const data = await res.json();
-                            if (res.ok) setMaintainReport(data);
-                            flash(res.ok ? `Maintain check complete (${data.createdIssues?.length ?? 0} issues filed)` : data.error || "Check failed");
-                          } finally {
-                            setMaintainBusy(false);
-                          }
-                        }}
+                        onClick={() => void runMaintainCheck(true)}
                         className="rounded-lg bg-emerald-600 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
                       >
-                        Check &amp; Auto-File Drift
+                        Check &amp; File Issues
                       </button>
                     </div>
                   </div>
@@ -2946,6 +3120,7 @@ export function App() {
                     </div>
                   </div>
                   <LeadTimePanel />
+                  <EvalQualityPanel evals={evalsData?.evals as Record<string, any> | undefined} regression={evalsData?.regression} />
                   {(evalsData?.evals?.byModel?.length ?? 0) > 0 && (
                     <div className="mb-3 rounded-xl border border-white/[0.07] bg-[#0e1422] p-2.5">
                       <div className="mb-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">
@@ -2965,10 +3140,21 @@ export function App() {
                           </thead>
                           <tbody className="divide-y divide-white/[0.05] text-slate-200">
                             {(evalsData?.evals?.byModel ?? []).map((m) => (
-                              <tr key={m.key}>
+                              <tr
+                                key={m.key}
+                                className={(m as Record<string, any>).enoughData === false ? "opacity-60" : ""}
+                                title={(m as Record<string, any>).enoughData === false ? "Fewer than 5 finished attempts: not enough data to rank" : undefined}
+                              >
                                 <td className="py-1 pr-2 text-blue-300">{m.key}</td>
                                 <td className="py-1 px-1.5 text-right tabular-nums">{m.runs}</td>
-                                <td className="py-1 px-1.5 text-right tabular-nums text-sky-300">{m.shipRatePct ?? m.firstPassRatePct}%</td>
+                                <td className="py-1 px-1.5 text-right tabular-nums text-sky-300">
+                                  {m.shipRatePct ?? m.firstPassRatePct}%
+                                  {(m as Record<string, any>).shipCi?.n ? (
+                                    <span className="ml-1 text-[9px] text-slate-500">
+                                      {(m as Record<string, any>).shipCi.lo}–{(m as Record<string, any>).shipCi.hi}
+                                    </span>
+                                  ) : null}
+                                </td>
                                 <td className="py-1 px-1.5 text-right tabular-nums text-emerald-300">{m.firstPassRatePct}%</td>
                                 <td className="py-1 px-1.5 text-right tabular-nums text-slate-400">{m.avgDurationSec}s</td>
                                 <td className="py-1 pl-1.5 text-right tabular-nums text-amber-300">{m.defectsCaught}</td>
@@ -2991,7 +3177,7 @@ export function App() {
                           headers: { "content-type": "application/json" },
                           body: JSON.stringify({ repo }),
                         });
-                        const data = await res.json();
+                        const data = await res.json().catch(() => ({}));
                         if (res.ok) {
                           flash(`Consolidated lessons: ${data.beforeCount} → ${data.afterCount} (${data.removed} merged/cleaned)`);
                           await loadEvals();
@@ -3092,7 +3278,7 @@ export function App() {
                           className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-[#0e1422] px-3 py-1.5"
                         >
                           <div className="flex items-center gap-2 truncate">
-                            <span className="font-mono text-[10px] text-slate-500">{ev.ts.slice(11, 19)}</span>
+                            <span className="font-mono text-[10px] text-slate-500">{formatLocalTime(ev.ts)}</span>
                             {ev.issue && <span className="font-mono font-semibold text-blue-300">#{ev.issue}</span>}
                             <span className="truncate font-mono text-slate-200">{ev.event}</span>
                           </div>
@@ -3140,7 +3326,7 @@ export function App() {
                       drivers: secSelectedDrivers,
                     }),
                   });
-                  const data = await res.json();
+                  const data = await res.json().catch(() => ({}));
                   if (res.ok) {
                     setSecReviewResult(data);
                     flash(`Security review complete: ${data.verdict} (${data.driver})`);
@@ -3324,7 +3510,7 @@ export function App() {
                                     setOauthStarting(name);
                                     try {
                                       const res = await fetch(`/api/drivers/${name}/oauth/start`, { method: "POST" });
-                                      const data = await res.json();
+                                      const data = await res.json().catch(() => ({}));
                                       if (res.ok && data.session) {
                                         setOauthSessions((prev) => ({ ...prev, [name]: data.session }));
                                         flash(
@@ -3396,7 +3582,7 @@ export function App() {
                                               headers: { "content-type": "application/json" },
                                               body: JSON.stringify({ code }),
                                             });
-                                            const data = await res.json();
+                                            const data = await res.json().catch(() => ({}));
                                             if (res.ok && data.session) {
                                               setOauthSessions((prev) => ({ ...prev, [name]: data.session }));
                                               setOauthCodeInputs((prev) => ({ ...prev, [name]: "" }));
@@ -3969,18 +4155,7 @@ export function App() {
             </div>
 
             <nav aria-label="Mobile full navigation" className="factory-scroll flex-1 space-y-1 overflow-y-auto p-3">
-              {(
-                [
-                  { id: "overview", label: "SDLC & Security", icon: GitBranch, count: 7 },
-                  { id: "planner", label: "Research & Plan", icon: Sparkles, count: plannerDraft?.subtasks?.length ?? plannerMessages.length },
-                  { id: "backlog", label: "Build", icon: Layers, count: plan?.eligible?.length ?? 0 },
-                  { id: "agents", label: "Live Agents & Logs", icon: Activity, count: liveWorkers.length + totalActiveSubagents },
-                  { id: "sdlc", label: "Deploys & Maintain", icon: Workflow, count: evalsData?.lessons?.length ?? 0 },
-                  { id: "security", label: "Security", icon: ShieldAlert, count: securityAudit?.totalEvents ?? 0 },
-                  { id: "shell", label: "Agent Shell", icon: Terminal, count: shellMessages.length },
-                  { id: "capabilities", label: "Skills, MCP & LLMs", icon: Cpu, count: (status?.skills?.length ?? 0) + (status?.mcp?.length ?? 0) },
-                ] as const
-              ).map((item) => {
+              {navItems.map((item) => {
                 const Icon = item.icon;
                 const active = view === item.id;
                 return (

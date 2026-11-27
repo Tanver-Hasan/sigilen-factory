@@ -2,6 +2,7 @@ import path from "node:path";
 import { sendFactoryAlert } from "./alerts.mjs";
 import { renderPrompt } from "./config.mjs";
 import { assessDevinReview, devinReviewerLogins, normalizeDevinReviewComments } from "./devin-review.mjs";
+import { applyPostMergeSignals, setOutcome, updateAttempt } from "./evals.mjs";
 import { isTrustedAuthor, sanitizeUntrustedText } from "./untrusted-text.mjs";
 import { invokeAgent } from "./drivers/index.mjs";
 import { syncPipelinesWithTrackedItems, updateIssuePipeline } from "./drivers/stream-tracker.mjs";
@@ -19,6 +20,7 @@ import {
   fetchPrDetails,
   fetchRecentDeployRuns,
   fetchRunFailedLogsById,
+  listRecentlyMergedPrs,
   listOpenFactoryPrs,
   mergePullRequest,
   postPullRequestReview,
@@ -150,7 +152,11 @@ export function evaluateDeployStatus({ mergedAt, deployRuns = [], nowMs = Date.n
     if (mergedMs && nowMs - mergedMs < 3 * 60 * 1000) {
       return { status: "pending", runs: [], failedRuns: [] };
     }
-    return { status: "verified", runs: [], failedRuns: [] };
+    // Never claim a deploy that was not seen. The repo deploys, but nothing ran for this merge
+    // (path filters, disabled workflow, stuck queue): keep waiting until the shepherd's timeout.
+    if (deployRuns.length > 0) return { status: "pending", runs: [], failedRuns: [] };
+    // The repo has no deploy workflow at all.
+    return { status: "no_workflow", runs: [], failedRuns: [] };
   }
 
   const failedRuns = relevant.filter(
@@ -442,6 +448,22 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
       } finally {
         await removeIssueWorktree(wt.basePath, wt.worktreePath);
       }
+    }
+
+    if (prBound && issueNumber) {
+      // Eval signals: CI result on the first checked commit, CI failures after a Gate B pass, and
+      // review findings Gate B missed (verifier calibration).
+      updateAttempt(state, repoFull, issueNumber, (a) => {
+        if ((ci.state === "SUCCESS" || ci.state === "FAILURE") && !a.ciFirstResult) a.ciFirstResult = ci.state;
+        if (ci.state === "FAILURE" && a.lastCiFailureHead !== pr.headRefOid) {
+          a.lastCiFailureHead = pr.headRefOid;
+          if (a.verdicts?.some((v) => v.passed)) a.ciFailuresAfterGateB = (a.ciFailuresAfterGateB || 0) + 1;
+        }
+        if (totalUnresolvedFeedback > 0 && a.lastFeedbackHead !== pr.headRefOid) {
+          a.lastFeedbackHead = pr.headRefOid;
+          a.reviewFindingRounds = (a.reviewFindingRounds || 0) + 1;
+        }
+      });
     }
 
     // 1. Handle CI failures, unresolved review threads / PR comments (Devin Review / Cursor / Copilot / human), or merge conflicts
@@ -1162,6 +1184,7 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
           mergedAt: new Date().toISOString(),
         });
         state.markStage(repoFull, issueNumber, "mergedAt");
+        recordMergeOutcome(state, repoFull, issueNumber, new Date().toISOString());
       }
       logger.info("shepherd_pr_auto_merged", { repo: repoFull, pr: pr.number, issue: issueNumber });
       outcomes.push({ pr: pr.number, issue: issueNumber, action: "auto_merged" });
@@ -1208,8 +1231,13 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
         const mergedAt = pr.mergedAt || new Date().toISOString();
         state.upsertItem(repoFull, item.issueNumber, { stage: "merged", mergedAt });
         state.markStage(repoFull, item.issueNumber, "mergedAt", mergedAt);
+        recordMergeOutcome(state, repoFull, item.issueNumber, mergedAt);
         item.stage = "merged";
         item.mergedAt = mergedAt;
+      } else if (pr?.state === "CLOSED") {
+        updateAttempt(state, repoFull, item.issueNumber, (a) => {
+          if (a.outcome === "pr_open") Object.assign(a, { outcome: "closed_unmerged", closedAt: pr.closedAt || new Date().toISOString() });
+        });
       }
     }
   }
@@ -1236,7 +1264,34 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
       });
 
       if (deploy.status === "pending") {
-        outcomes.push({ pr: item.prNumber, issue: item.issueNumber, action: "deploy_pending" });
+        const waitedMin = (Date.now() - Date.parse(item.mergedAt || item.updatedAt || "")) / 60_000;
+        const limitMin = Number(process.env.FACTORY_DEPLOY_WAIT_TIMEOUT_MIN) || 180;
+        if (Number.isFinite(waitedMin) && waitedMin > limitMin && deploy.runs.length === 0) {
+          // No deploy ran for this merge at all (typically a path-filtered deploy): stop waiting quietly.
+          state.upsertItem(repoFull, item.issueNumber, { stage: "deploy_skipped", deployTimedOutAt: new Date().toISOString() });
+          logger.info("shepherd_deploy_skipped", { repo: repoFull, issue: item.issueNumber, pr: item.prNumber });
+          outcomes.push({ pr: item.prNumber, issue: item.issueNumber, action: "deploy_skipped" });
+        } else if (Number.isFinite(waitedMin) && waitedMin > limitMin) {
+          // A deploy run started but never finished: stop waiting so the item no longer holds its area,
+          // and tell the owner instead of polling forever.
+          state.upsertItem(repoFull, item.issueNumber, { stage: "deploy_unverified", deployTimedOutAt: new Date().toISOString() });
+          await commentOnIssue(
+            repoConfig.owner,
+            repoConfig.name,
+            item.issueNumber,
+            `### Deploy Not Verified (PR #${item.prNumber})\n\nNo completed deploy run was found within ${limitMin} minutes of the merge${
+              deploy.runs.length > 0 ? ` (${deploy.runs.length} run(s) still in progress)` : ""
+            }. The factory has stopped waiting; please check the deploy workflow.`
+          ).catch(() => {});
+          logger.warn("shepherd_deploy_timeout", { repo: repoFull, issue: item.issueNumber, pr: item.prNumber, waitedMin: Math.round(waitedMin) });
+          outcomes.push({ pr: item.prNumber, issue: item.issueNumber, action: "deploy_timeout" });
+        } else {
+          outcomes.push({ pr: item.prNumber, issue: item.issueNumber, action: "deploy_pending" });
+        }
+      } else if (deploy.status === "no_workflow") {
+        // Nothing deploys this repo: the merge is the end of the line, recorded honestly (not "deployed").
+        state.upsertItem(repoFull, item.issueNumber, { stage: "deploy_skipped" });
+        outcomes.push({ pr: item.prNumber, issue: item.issueNumber, action: "no_deploy_workflow" });
       } else if (deploy.status === "failed") {
         const links = deploy.failedRuns.map((r) => `- ${r.name}: ${r.htmlUrl}`).join("\n");
         const primaryFailed = deploy.failedRuns[0];
@@ -1390,6 +1445,9 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
           }
         }
         if (rollbackDispatched) {
+          updateAttempt(state, repoFull, item.issueNumber, (a) => {
+            a.rolledBack = true;
+          });
           await commentOnIssue(
             repoConfig.owner,
             repoConfig.name,
@@ -1415,13 +1473,7 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
           phase: "deployed",
           currentStep: `PR #${item.prNumber} deployed and verified`,
         });
-        lessonsStore?.recordEvalRun({
-          repo: repoFull,
-          issueNumber: item.issueNumber,
-          outcome: "deployed",
-          driver: item.lastDriver || config?.runtime?.implementerDriver || null,
-          model: item.lastModel || null,
-        });
+        setOutcome(state, repoFull, item.issueNumber, "deployed", { deployedAt: new Date().toISOString() });
         logger.info("shepherd_deploy_verified", {
           repo: repoFull,
           issue: item.issueNumber,
@@ -1433,5 +1485,28 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
   }
 
   syncPipelinesWithTrackedItems(state.listItems?.() || []);
+  await checkPostMergeQuality({ repoConfig, state, logger }).catch((err) =>
+    logger.warn("eval_post_merge_check_failed", { repo: repoFull, error: err instanceof Error ? err.message : String(err) })
+  );
   return outcomes;
+}
+
+function recordMergeOutcome(state, repoFull, issueNumber, mergedAt) {
+  const readyAt = Date.parse(state.getItem(repoFull, issueNumber)?.timeline?.prReadyAt || "");
+  setOutcome(state, repoFull, issueNumber, "merged", {
+    mergedAt,
+    timeToMergeMs: Number.isFinite(readyAt) ? Math.max(0, Date.parse(mergedAt) - readyAt) : null,
+  });
+}
+
+const lastPostMergeCheck = new Map();
+
+/** Every few hours: mark reverted attempts and follow-up fixes from recently merged PRs. */
+async function checkPostMergeQuality({ repoConfig, state, logger }) {
+  const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+  const everyMs = (Number(process.env.FACTORY_POST_MERGE_CHECK_HOURS) || 6) * 3_600_000;
+  if (Date.now() - (lastPostMergeCheck.get(repoFull) || 0) < everyMs) return;
+  lastPostMergeCheck.set(repoFull, Date.now());
+  const updates = applyPostMergeSignals(state, repoFull, await listRecentlyMergedPrs(repoConfig.owner, repoConfig.name));
+  if (updates.length > 0) logger.info("eval_post_merge_signals", { repo: repoFull, updates: updates.length });
 }

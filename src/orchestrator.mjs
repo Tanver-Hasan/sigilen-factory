@@ -60,6 +60,7 @@ import {
 import { extractLessonMetadata, LessonsAndEvalsStore } from "./lessons.mjs";
 import { checkIssueReadiness, clarifyUnclearIssue } from "./planner.mjs";
 import { parseDependencies, planBacklog, selectModelTier } from "./scheduler.mjs";
+import { beginAttempt, listAttempts, rankDriversByEvidence, setOutcome, updateAttempt } from "./evals.mjs";
 import { raceAttempts } from "./race.mjs";
 import { scanDiffSecurity } from "./security-gate.mjs";
 import { shepherdOpenPrs } from "./shepherd.mjs";
@@ -258,6 +259,9 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
   const pauseForRateLimit = async () => {
     keepWorktree = true;
     log.warn("issue_paused_rate_limit");
+    updateAttempt(state, repoFull, issue.number, (a) => {
+      a.rateLimitPauses += 1;
+    });
     await editIssueLabels(repoConfig.owner, repoConfig.name, issue.number, {
       remove: [config.labels.inProgress],
     });
@@ -272,6 +276,11 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
 
   log.info("issue_claim", { title: issue.title, labels: issue.labels });
   state.markStage(repoFull, issue.number, "claimedAt");
+  beginAttempt(state, repoFull, issue.number, {
+    tier: selectModelTier(issue.labels),
+    packages: extractLessonMetadata(`${issue.title || ""}\n${issue.body || ""}`).packages,
+    title: issue.title,
+  });
   let draftPrNumber = priorState?.draftPr && priorState?.prNumber ? priorState.prNumber : null;
   // Push Gate-A-verified work as a draft PR so GitHub CI runs while Gate B reviews it. The
   // deterministic secret/supply-chain scan runs first, so nothing unscanned leaves the sandbox.
@@ -482,11 +491,15 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
         contextPack.packages || []
       );
 
+      const lessonsBlock = lessonsStore.formatLessonsPromptBlock(repoFull, {
+        packages: issueMeta.packages,
+        domains: issueMeta.domains,
+      });
+      updateAttempt(state, repoFull, issue.number, (a) => {
+        a.lessonsInjected = (String(lessonsBlock).match(/^\s*[-*] /gm) || []).length;
+      });
       const implPrompt = renderPrompt("implementer", {
-        REPO_LESSONS: lessonsStore.formatLessonsPromptBlock(repoFull, {
-          packages: issueMeta.packages,
-          domains: issueMeta.domains,
-        }),
+        REPO_LESSONS: lessonsBlock,
         CONTEXT_PACK: contextPack.markdown,
         EPIC_CONTEXT: epicContext,
         ISSUE_NUMBER: issue.number,
@@ -512,7 +525,7 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
         }
       } else {
         implRes = await invokeAgent({
-          config,
+          config: routeImplementerByEvidence({ config, state, repoFull, tier, log }),
           state,
           logger: log,
           role: "implementer",
@@ -595,6 +608,7 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
           reason: implJson.summary || "Already completed on main",
         });
         log.info("issue_auto_closed_already_completed", { summary: implJson.summary || "" });
+        setOutcome(state, repoFull, issue.number, "already_completed");
         return { status: "already_completed", issue: issue.number };
       }
 
@@ -804,6 +818,9 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
         });
 
         if (gateB.rateLimited) return await pauseForRateLimit();
+        updateAttempt(state, repoFull, issue.number, (a) => {
+          a.verdicts.push({ passed: Boolean(gateB.passed), defects: gateB.verdict?.defects?.length ?? 0, driver: gateB.driver || null });
+        });
 
         if (gateB.passed) {
           state.markStage(repoFull, issue.number, "gateBPassedAt");
@@ -983,19 +1000,13 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
       linesChanged: diffSummary.linesChanged,
     });
 
-    const issuePackages = extractLessonMetadata(`${issue.title || ""}\n${issue.body || ""}`).packages;
-    lessonsStore.recordEvalRun({
-      repo: repoFull,
-      issueNumber: issue.number,
-      outcome: "pr_open",
-      driver: state.getItem(repoFull, issue.number)?.lastDriver || config.runtime.implementerDriver,
-      model: state.getItem(repoFull, issue.number)?.lastModel || null,
-      tier,
-      packages: issuePackages,
+    setOutcome(state, repoFull, issue.number, "pr_open", {
+      prNumber: pr.number,
       gateARetries: gateARetriesUsed,
       gateBCycles: gateBCyclesUsed,
-      gateBDefectsCaught,
+      gateBDefects: gateBDefectsCaught,
       durationMs: Date.now() - issueStartedAt,
+      changedFiles: (diffSummary?.changedFiles || []).slice(0, 200),
     });
 
     log.info("pr_created", { pr: pr.number, url: pr.url });
@@ -1010,6 +1021,21 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
     if (keepWorktree) releaseIssueWorktree(wt.worktreePath);
     else await removeIssueWorktree(wt.basePath, wt.worktreePath);
   }
+}
+
+/**
+ * Reorder the implementer chain by this repo's eval history (good outcomes, Wilson lower bound),
+ * so the CLI that actually ships for this tier goes first. FACTORY_EVAL_ROUTING=false disables.
+ */
+export function routeImplementerByEvidence({ config, state, repoFull, tier, log = null }) {
+  if (process.env.FACTORY_EVAL_ROUTING === "false" || !state?.db) return config;
+  const configured = [config.runtime.implementerDriver, ...String(config.runtime.implementerFailover || "").split(",").map((d) => d.trim())].filter(
+    (d, i, arr) => d && arr.indexOf(d) === i
+  );
+  const order = rankDriversByEvidence(listAttempts(state, { repo: repoFull, limit: 500 }), { candidates: configured, tier });
+  if (order[0] === configured[0]) return config;
+  log?.info("eval_routing_applied", { tier, order });
+  return { ...config, runtime: { ...config.runtime, implementerDriver: order[0], implementerFailover: order.slice(1).join(",") } };
 }
 
 /**
@@ -1172,19 +1198,7 @@ async function markBlocked(config, repoConfig, issueNumber, state, detail, baseS
     autoUnblockCount: item?.autoUnblockCount || 0,
   });
   try {
-    const lessonsStore = new LessonsAndEvalsStore(
-      path.join(path.dirname(config.runtime.stateFile), "lessons.json")
-    );
-    const meta = extractLessonMetadata(`${item?.title || ""}\n${detail || ""}`);
-    lessonsStore.recordEvalRun({
-      repo: repoFull,
-      issueNumber,
-      outcome: "blocked",
-      driver: item?.lastDriver || config.runtime.implementerDriver,
-      model: item?.lastModel || null,
-      tier: selectModelTier(item?.labels || []),
-      packages: meta.packages,
-    });
+    setOutcome(state, repoFull, issueNumber, "blocked", { blockedReason: String(detail || "").slice(0, 300) });
   } catch {
     // Non-fatal eval telemetry recording
   }

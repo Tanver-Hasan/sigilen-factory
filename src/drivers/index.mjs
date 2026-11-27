@@ -1,3 +1,4 @@
+import { recordAgentRun, saveTranscript, transcriptsDir } from "../evals.mjs";
 import { buildAntigravityInvocation } from "./antigravity.mjs";
 import { buildClaudeInvocation } from "./claude.mjs";
 import { buildCursorInvocation } from "./cursor.mjs";
@@ -294,6 +295,7 @@ export async function invokeAgent(params) {
       idleTimer.unref?.();
     };
 
+    const capturedLines = [];
     const tracker = createWorkerStreamTracker({
       workerId,
       driver: driverName,
@@ -334,6 +336,7 @@ export async function invokeAgent(params) {
                 resetIdleTimer();
               }
               tracker.handleLine(line);
+              if (capturedLines.length < 20_000) capturedLines.push(line);
             }
           : null,
         signal: abortController.signal,
@@ -361,7 +364,25 @@ export async function invokeAgent(params) {
     const normalizedStdout = useStreamJson
       ? tracker.extractFinalText(result.stdout)
       : result.stdout;
-    lastResult = { ...result, stdout: normalizedStdout, driver: driverName, model, sessionId: tracker.getSessionId() };
+    lastResult = {
+      ...result,
+      stdout: normalizedStdout,
+      driver: driverName,
+      model,
+      sessionId: tracker.getSessionId(),
+      usage: tracker.getResultMeta(),
+    };
+
+    // Eval telemetry for issue work: per-role run record + redacted transcript. Never fatal.
+    if (state?.db && logger?.fields?.repo && logger?.fields?.issue) {
+      try {
+        const ok = result.code === 0;
+        recordAgentRun(state, logger.fields.repo, logger.fields.issue, { role, driver: driverName, model, ok, usage: lastResult.usage });
+        saveTranscript(transcriptsDir(state), { repo: logger.fields.repo, issueNumber: logger.fields.issue, role, driver: driverName, ok, lines: capturedLines });
+      } catch {
+        // Telemetry must never break an agent run
+      }
+    }
 
     if (
       resumeForDriver &&

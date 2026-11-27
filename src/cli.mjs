@@ -6,6 +6,8 @@ import { createLogger } from "./logger.mjs";
 import { loadBacklogPlan, runFactoryPass } from "./orchestrator.mjs";
 import { selectModelTier } from "./scheduler.mjs";
 import { shepherdOpenPrs } from "./shepherd.mjs";
+import { LessonsAndEvalsStore } from "./lessons.mjs";
+import { listRegressionTasks, mineRegressionTasks, regressionReport, runRegressionTask, validateRegressionTask } from "./regression-suite.mjs";
 import { StateStore } from "./state.mjs";
 
 function parseArgs(argv) {
@@ -55,6 +57,40 @@ async function main() {
   const config = loadConfig();
   const state = new StateStore(config.runtime.stateFile);
   const logger = createLogger({ service: "verifyx-factory" });
+
+  if (command.startsWith("evals:")) {
+    // Private regression suite from merged PRs: mine -> validate -> run -> report.
+    const repoConfig = getRepoConfig(config, flags.repo || process.env.FACTORY_REPO || "VerifyX");
+    const repo = `${repoConfig.owner}/${repoConfig.name}`;
+    const limit = Number(flags.limit) || 10;
+    if (command === "evals:mine") {
+      const tasks = await mineRegressionTasks({ repoConfig, state, count: Number(flags.count) || 20 });
+      console.log(`Mined ${tasks.length} candidate task(s): ${tasks.map((t) => t.id).join(", ") || "none"}`);
+    } else if (command === "evals:validate") {
+      for (const task of listRegressionTasks(state, repo, { status: "candidate" }).slice(0, limit)) {
+        const res = await validateRegressionTask({ config, repoConfig, state, task });
+        console.log(`${task.id}: ${res.valid ? "valid" : `invalid (${res.reason})`}`);
+      }
+    } else if (command === "evals:run") {
+      const driver = String(flags.driver || config.runtime.implementerDriver);
+      const trials = Math.max(1, Number(flags.trials) || 1);
+      const lessonsBlock = flags["no-lessons"]
+        ? ""
+        : new LessonsAndEvalsStore(`${config.runtime.stateFile.replace(/[^/\\]+$/, "")}lessons.json`).formatLessonsPromptBlock(repo, {});
+      for (const task of listRegressionTasks(state, repo, { status: "valid" }).slice(0, limit)) {
+        for (let trial = 1; trial <= trials; trial++) {
+          const run = await runRegressionTask({ config, repoConfig, state, task, driver, trial, lessonsBlock });
+          console.log(`${task.id} trial ${trial} on ${driver}: ${run.passed ? "PASS" : "FAIL"} (${Math.round(run.durationMs / 1000)}s)`);
+        }
+      }
+    } else if (command === "evals:report") {
+      console.log(JSON.stringify(regressionReport(state, repo), null, 2));
+    } else {
+      console.error(`Unknown command: ${command}`);
+      process.exitCode = 1;
+    }
+    return;
+  }
 
   if (command === "status") {
     console.log(

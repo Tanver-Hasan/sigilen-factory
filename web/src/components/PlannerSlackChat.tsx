@@ -29,6 +29,8 @@ export interface PlannerLiveStream {
   currentAction: string;
   startedAt: string;
   activity: Array<{ ts: string; kind: string; text: string; detail?: string }>;
+  /** The reply as it is being written. */
+  partialText?: string;
 }
 
 interface PlannerSlackChatProps {
@@ -45,6 +47,10 @@ interface PlannerSlackChatProps {
   hasDraft: boolean;
   draftSubtaskCount?: number;
   onOpenDraftTab?: () => void;
+  /** Regenerate the last answer. */
+  onRetry?: () => void;
+  /** Put the last message back in the composer to edit and resend. */
+  onEditLast?: (text: string) => void;
 }
 
 const STARTER_PROMPTS = [
@@ -116,6 +122,8 @@ export function PlannerSlackChat({
   onStop,
   busy,
   liveStream = null,
+  onRetry,
+  onEditLast,
   frontierDriver,
   frontierModel,
   hasDraft,
@@ -276,6 +284,8 @@ export function PlannerSlackChat({
             <div className="mx-auto flex max-w-[780px] flex-col gap-6 pb-4">
               {messages.map((m, idx) => {
                 const isUser = m.role === "user";
+                const isLastUser = idx === messages.map((x) => x.role).lastIndexOf("user");
+                const isLastAssistant = idx === messages.map((x) => x.role).lastIndexOf("assistant") && idx > messages.map((x) => x.role).lastIndexOf("user");
                 const timeStr = formatTime(m.ts);
                 const animate = idx === messages.length - 1 && messages.length > initialMessageCountRef.current;
                 const enterClass = animate ? "slack-msg-in " : "";
@@ -285,8 +295,13 @@ export function PlannerSlackChat({
                     <article key={`${m.ts}-${idx}`} className={`${enterClass}flex justify-end`}>
                       <div className="max-w-[85%] rounded-2xl border border-white/[0.09] bg-[#1a2234] px-4 py-3 text-[14px] leading-[1.65] text-slate-100 shadow-sm">
                         <div className="whitespace-pre-wrap break-words">{m.text}</div>
-                        {timeStr && (
-                          <div className="mt-1.5 text-right font-mono text-[10px] text-slate-500">
+                        {(timeStr || (isLastUser && onEditLast && !busy)) && (
+                          <div className="mt-1.5 flex items-center justify-end gap-2 font-mono text-[10px] text-slate-500">
+                            {isLastUser && onEditLast && !busy && (
+                              <button type="button" className="font-sans font-medium text-slate-400 hover:text-white" onClick={() => onEditLast(m.text)}>
+                                Edit
+                              </button>
+                            )}
                             {timeStr}
                           </div>
                         )}
@@ -338,6 +353,16 @@ export function PlannerSlackChat({
                             </>
                           )}
                         </button>
+                        {isLastAssistant && onRetry && !busy && (
+                          <button
+                            type="button"
+                            onClick={onRetry}
+                            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-slate-400 transition hover:bg-white/[0.06] hover:text-white"
+                          >
+                            <span aria-hidden="true">↻</span>
+                            <span>Retry</span>
+                          </button>
+                        )}
                       </div>
                     </div>
                   </article>
@@ -353,7 +378,7 @@ export function PlannerSlackChat({
                 const toolEntries = activities.filter((a) => a.kind === "tool" || a.kind === "subagent");
                 const textEntries = activities.filter((a) => a.kind === "text");
                 const latestThinking = thinkingEntries[thinkingEntries.length - 1]?.text || "";
-                const streamedText = textEntries.map((t) => t.text).join("\n").trim();
+                const streamedText = (liveStream?.partialText || textEntries.map((t) => t.text).join("\n")).trim();
 
                 return (
                   <article className="slack-msg-in flex flex-col gap-2.5">

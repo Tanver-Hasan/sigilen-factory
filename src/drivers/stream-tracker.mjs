@@ -243,6 +243,8 @@ export function createWorkerStreamTracker({
     role,
     readOnly: Boolean(readOnly),
     issueNumber: logger?.fields?.issue ?? null,
+    // e.g. "planner": lets the UI show what the Research & Plan agent is doing right now
+    purpose: logger?.fields?.purpose ?? null,
     repo: logger?.fields?.repo ?? null,
     startedAt: new Date().toISOString(),
     status: "running",
@@ -282,6 +284,7 @@ export function createWorkerStreamTracker({
   let agyStepThinkBuf = "";
   let finalResultText = null;
   let sessionId = null;
+  let resultMeta = null;
   const textFragments = [];
 
   function checkDoomLoop(toolName, target) {
@@ -317,6 +320,18 @@ export function createWorkerStreamTracker({
     }
     if (!evt || typeof evt !== "object") return;
     if (typeof evt.session_id === "string" && evt.session_id) sessionId = evt.session_id;
+    if (evt.type === "result") {
+      // Claude's end-of-run report: turns, tokens (incl. cache reads), duration, estimated cost.
+      const usage = evt.usage || {};
+      resultMeta = {
+        turns: Number(evt.num_turns) || 0,
+        durationMs: Number(evt.duration_ms) || 0,
+        costUsd: Number(evt.total_cost_usd) || 0,
+        inputTokens: Number(usage.input_tokens) || 0,
+        outputTokens: Number(usage.output_tokens) || 0,
+        cacheReadTokens: Number(usage.cache_read_input_tokens) || 0,
+      };
+    }
 
     // 1. Final result event (Claude: {type:"result", result:"..."} | Antigravity: {event:"result", result:{response:"..."}})
     if (evt.type === "result" && typeof evt.result === "string") {
@@ -481,6 +496,7 @@ export function createWorkerStreamTracker({
 
       if (block.type === "text" && typeof block.text === "string") {
         textFragments.push(block.text);
+        worker.partialText = textFragments.join("\n\n").slice(-20000);
         pushActivity("text", block.text, "", true);
         if (block.text.trim()) {
           logger?.info("worker_text", {
@@ -574,6 +590,6 @@ export function createWorkerStreamTracker({
     return rawStdout;
   }
 
-  return { handleLine, finish, extractFinalText, getSessionId: () => sessionId };
+  return { handleLine, finish, extractFinalText, getSessionId: () => sessionId, getResultMeta: () => resultMeta };
 }
 

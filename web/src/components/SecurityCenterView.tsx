@@ -76,6 +76,12 @@ interface SecurityReviewRun {
   error: string | null;
 }
 
+/** HH:MM:SS in the viewer's local time (the ISO strings are UTC). */
+function localTime(ts: string) {
+  const t = Date.parse(ts);
+  return Number.isFinite(t) ? new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }) : "";
+}
+
 interface SecurityCenterViewProps {
   repo: string;
   securityAudit: SecurityAuditSummary | null | undefined;
@@ -162,14 +168,20 @@ export function SecurityCenterView({
   const [drawer, setDrawer] = useState<"none" | "layers" | "audit">("none");
   const [sending, setSending] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  // Runs seen so far; null until the first load, so opening the view never scrolls the page.
+  const seenRunsRef = useRef<number | null>(null);
   const feedEndRef = useRef<HTMLDivElement | null>(null);
 
   const loadRuns = useCallback(async () => {
     try {
       const res = await fetch("/api/security/reviews");
       if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data.runs)) setRuns(data.runs);
+        const data = await res.json().catch(() => ({}));
+        if (Array.isArray(data.runs)) {
+          if (seenRunsRef.current === null) seenRunsRef.current = data.runs.length;
+          setRuns(data.runs);
+        }
       }
     } catch {
       // Ignore transient poll errors
@@ -192,17 +204,23 @@ export function SecurityCenterView({
   }, [hasRunning, loadRuns, onRefreshAudit]);
 
   useEffect(() => {
-    feedEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+    if (seenRunsRef.current === null) return;
+    if (runs.length > seenRunsRef.current) feedEndRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    seenRunsRef.current = runs.length;
   }, [runs.length]);
 
   const launchCustomAudit = async (opts?: { prompt?: string; scope?: string; pr?: string }) => {
     const rawPrompt = (opts?.prompt ?? composerText).trim();
     const prMatch = rawPrompt.match(/\bPR\s*#?(\d+)\b/i);
     const prNumber = (opts?.pr ?? secPrInput).trim() || (prMatch ? prMatch[1] : "");
-    const scope = (opts?.scope ?? secScopeInput).trim() || (rawPrompt.match(/\b(?:packages|apps)\/[a-z0-9/_,-]+/i)?.[0] ?? "");
+    // Scope is only the paths named in the request (e.g. packages/server), never the whole sentence.
+    const scope =
+      (opts?.scope ?? "").trim() ||
+      (rawPrompt.match(/\b(?:packages|apps|src|services|workers|lib)\/[A-Za-z0-9/_.-]+/g) || []).join(", ");
     if (!rawPrompt && !prNumber && !scope) return;
 
     setSending(true);
+    setError(null);
     if (!opts?.prompt) setComposerText("");
     try {
       const res = await fetch("/api/security/review", {
@@ -211,18 +229,23 @@ export function SecurityCenterView({
         body: JSON.stringify({
           repo,
           prNumber: prNumber || null,
-          scope: scope || "packages/server, packages/management",
+          scope,
           customInstructions: rawPrompt,
           methodology,
           drivers: secSelectedDrivers.length > 0 ? secSelectedDrivers : ["antigravity", "cursor"],
           async: true,
         }),
       });
-      const data = await res.json();
-      if (res.ok && Array.isArray(data.runs)) {
-        setRuns(data.runs);
+      const data = await res.json().catch(() => ({}));
+      if (Array.isArray(data.runs)) setRuns(data.runs);
+      if (!res.ok) {
+        setError(data.error || `Could not start the review (HTTP ${res.status}).`);
+        if (!opts?.prompt) setComposerText(rawPrompt);
       }
       void onRefreshAudit();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Network error: the review was not started.");
+      if (!opts?.prompt) setComposerText(rawPrompt);
     } finally {
       setSending(false);
     }
@@ -236,7 +259,7 @@ export function SecurityCenterView({
   return (
     <div className="flex flex-col gap-3">
       {/* Main Slack-Style Security Channel Workspace */}
-      <section className="panel-surface squircle flex h-[calc(100vh-148px)] min-h-[620px] flex-col overflow-hidden rounded-2xl">
+      <section className="panel-surface squircle flex min-h-[70vh] flex-col overflow-hidden rounded-2xl lg:h-[calc(100vh-148px)] lg:min-h-[620px]">
         {/* Channel Top Header (Slack-style) */}
         <header className="flex flex-wrap items-center justify-between gap-2.5 border-b border-white/[0.08] bg-[#0b101b]/90 px-4 py-3">
           <div className="flex min-w-0 items-center gap-2.5">
@@ -254,7 +277,7 @@ export function SecurityCenterView({
                 </span>
               </div>
               <p className="truncate text-[11px] text-slate-400">
-                6-phase coverage-led hunt + independent falsifier · zero false-positive verification
+                Ask for a security review of a PR or part of the repo; findings are double-checked by a second model
               </p>
             </div>
           </div>
@@ -262,16 +285,17 @@ export function SecurityCenterView({
           {/* Compact Telemetry Pills + Subtle Drawer Toggles */}
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
-              {passedCount} PASS
+              {passedCount} passed
             </span>
             <span className="rounded-full border border-rose-500/25 bg-rose-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-rose-300">
-              {failedCount} FAIL
+              {failedCount} failed
             </span>
             <span className="rounded-full border border-amber-500/25 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
-              {zeroTokenBlocks} 0-tok blocks
+              {zeroTokenBlocks} secret / dependency blocks
             </span>
             <button
               type="button"
+              aria-pressed={drawer === "layers"}
               onClick={() => setDrawer((d) => (d === "layers" ? "none" : "layers"))}
               className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
                 drawer === "layers"
@@ -279,10 +303,11 @@ export function SecurityCenterView({
                   : "border-white/10 bg-white/[0.03] text-slate-300 hover:bg-white/[0.08]"
               }`}
             >
-              5 Layers
+              Defense layers
             </button>
             <button
               type="button"
+              aria-pressed={drawer === "audit"}
               onClick={() => setDrawer((d) => (d === "audit" ? "none" : "audit"))}
               className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
                 drawer === "audit"
@@ -290,7 +315,7 @@ export function SecurityCenterView({
                   : "border-white/10 bg-white/[0.03] text-slate-300 hover:bg-white/[0.08]"
               }`}
             >
-              Audit Log ({recentEvents.length})
+              Audit log ({securityAudit?.totalEvents ?? recentEvents.length})
             </button>
             <button
               type="button"
@@ -340,7 +365,7 @@ export function SecurityCenterView({
                       className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-[#111827]/70 px-3 py-1.5 font-mono text-[11px]"
                     >
                       <div className="flex items-center gap-2 text-slate-300">
-                        <span className="text-slate-500">{ev.ts.slice(11, 19)}</span>
+                        <span className="text-slate-500">{localTime(ev.ts)}</span>
                         <span className="text-slate-100">{ev.event}</span>
                         {ev.pr && <span className="text-violet-300">PR #{ev.pr}</span>}
                         {ev.issue && <span className="text-blue-300">#{ev.issue}</span>}
@@ -380,7 +405,7 @@ export function SecurityCenterView({
                   <button
                     key={s.title}
                     type="button"
-                    disabled={sending}
+                    disabled={sending || hasRunning}
                     onClick={() => void launchCustomAudit({ prompt: s.prompt, scope: s.scope })}
                     className="group rounded-xl border border-white/[0.08] bg-[#111827]/75 p-3.5 transition hover:border-emerald-500/40 hover:bg-emerald-500/[0.07]"
                   >
@@ -408,7 +433,7 @@ export function SecurityCenterView({
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-baseline gap-2">
                         <span className="text-xs font-bold text-white">You</span>
-                        <span className="font-mono text-[10px] text-slate-500">{run.ts.slice(11, 19)}</span>
+                        <span className="font-mono text-[10px] text-slate-500">{localTime(run.ts)}</span>
                         <span className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
                           {run.methodology === "hunter-verifier" ? "Hunter → Falsifier" : "Parallel 6-Phase"}
                         </span>
@@ -594,6 +619,17 @@ export function SecurityCenterView({
             </div>
           </div>
 
+          {error && (
+            <div role="alert" className="mb-2 flex items-start justify-between gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-200">
+              <span>{error}</span>
+              <button type="button" className="shrink-0 text-rose-300 hover:text-white" onClick={() => setError(null)} aria-label="Dismiss error">
+                ✕
+              </button>
+            </div>
+          )}
+          {hasRunning && (
+            <div className="mb-2 text-[11px] text-sky-300">A review is running; you can start another when it finishes.</div>
+          )}
           {/* Smooth Slack Input Row */}
           <form
             onSubmit={(e) => {
@@ -607,7 +643,8 @@ export function SecurityCenterView({
               value={composerText}
               onChange={(e) => {
                 setComposerText(e.target.value);
-                onSecScopeInputChange(e.target.value);
+                e.currentTarget.style.height = "auto";
+                e.currentTarget.style.height = `${Math.min(e.currentTarget.scrollHeight, 112)}px`;
               }}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.shiftKey) {
@@ -620,7 +657,8 @@ export function SecurityCenterView({
             />
             <button
               type="submit"
-              disabled={sending || (!composerText.trim() && !secPrInput.trim())}
+              disabled={sending || hasRunning || (!composerText.trim() && !secPrInput.trim())}
+              title={hasRunning ? "A review is already running" : undefined}
               className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-emerald-600 px-3 text-xs font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-40"
             >
               <Send className="h-3.5 w-3.5" aria-hidden="true" />

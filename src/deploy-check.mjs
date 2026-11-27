@@ -100,7 +100,8 @@ export function resolveServiceSpec({ service, tenant }) {
     };
   }
 
-  const entry = VERIFYX_SERVICES[service];
+  // Own keys only: names like "constructor" must not resolve to Object.prototype members.
+  const entry = Object.hasOwn(VERIFYX_SERVICES, String(service)) ? VERIFYX_SERVICES[service] : null;
   if (!entry) {
     throw new Error(
       `Unknown VerifyX service "${service}". Known services: ${Object.keys(VERIFYX_SERVICES).join(", ")}`

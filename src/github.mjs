@@ -631,6 +631,24 @@ export async function mergePullRequest(owner, name, prNumber, { method = "squash
   await runCmdOrThrow("gh", args, { timeoutMs: 60_000 });
 }
 
+/** Issues whose body carries a factory marker (e.g. `factory-plan:<id>`), any state. */
+export async function findIssuesByMarker(owner, name, marker) {
+  const { stdout } = await ghRead(
+    ["issue", "list", "-R", `${owner}/${name}`, "--state", "all", "--search", `"${marker}" in:body`, "--limit", "100", "--json", "number,url,body"],
+    { timeoutMs: 60_000 }
+  );
+  return JSON.parse(stdout || "[]");
+}
+
+/** Recently merged PRs with their files, for post-merge quality signals (reverts, follow-up fixes). */
+export async function listRecentlyMergedPrs(owner, name, { limit = 100 } = {}) {
+  const { stdout } = await ghRead(
+    ["pr", "list", "-R", `${owner}/${name}`, "--state", "merged", "--limit", String(limit), "--json", "number,title,body,mergedAt,files"],
+    { timeoutMs: 60_000 }
+  );
+  return JSON.parse(stdout || "[]");
+}
+
 export async function markPullRequestReady(owner, name, prNumber) {
   await runCmdOrThrow("gh", ["pr", "ready", String(prNumber), "-R", `${owner}/${name}`], { timeoutMs: 30_000 });
 }

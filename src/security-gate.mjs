@@ -162,6 +162,9 @@ export function buildSecurityReviewInstructions({ changedFiles = [], issueLabels
 /**
  * Layer 5: Persistent append-only JSONL security audit trail (`/state/audit.jsonl`).
  */
+const AUDIT_ROTATE_BYTES = 5 * 1024 * 1024;
+const summaryCache = new Map();
+
 export class SecurityAuditLog {
   constructor(stateFilePath) {
     const dir = path.dirname(stateFilePath || "./.factory/state.json");
@@ -175,6 +178,10 @@ export class SecurityAuditLog {
     };
     try {
       fs.mkdirSync(path.dirname(this.auditPath), { recursive: true });
+      // Rotate at 5 MB (one previous file kept) so the trail cannot grow without bound.
+      if (fs.existsSync(this.auditPath) && fs.statSync(this.auditPath).size > AUDIT_ROTATE_BYTES) {
+        fs.renameSync(this.auditPath, `${this.auditPath}.1`);
+      }
       fs.appendFileSync(this.auditPath, JSON.stringify(entry) + "\n", "utf8");
     } catch {
       // Non-fatal in read-only test contexts
@@ -183,10 +190,24 @@ export class SecurityAuditLog {
   }
 
   getSummary(limit = 40) {
+    // The UI polls this: re-parse only when the trail actually changed.
+    const files = [`${this.auditPath}.1`, this.auditPath].filter((f) => fs.existsSync(f));
+    const signature = files.map((f) => {
+      const st = fs.statSync(f);
+      return `${f}:${st.size}:${st.mtimeMs}`;
+    }).join("|");
+    const cached = summaryCache.get(this.auditPath);
+    if (cached && cached.signature === signature && cached.limit === limit) return cached.summary;
+    const summary = this._computeSummary(files, limit);
+    summaryCache.set(this.auditPath, { signature, limit, summary });
+    return summary;
+  }
+
+  _computeSummary(files, limit) {
     let entries = [];
     try {
-      if (fs.existsSync(this.auditPath)) {
-        const raw = fs.readFileSync(this.auditPath, "utf8");
+      if (files.length > 0) {
+        const raw = files.map((f) => fs.readFileSync(f, "utf8")).join("\n");
         entries = raw
           .split(/\r?\n/)
           .filter(Boolean)

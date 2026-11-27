@@ -24,6 +24,7 @@ else if (args[0] === "run" && args[1] === "view") out(fixture.runLog || "");
 else if (args[0] === "issue" && args[1] === "create") out("https://github.com/o/r/issues/999\\n");
 else if (args[0] === "pr" && args[1] === "create") out((fixture.createdPrUrl || "https://github.com/o/r/pull/77") + "\\n");
 else if (args[0] === "issue" && args[1] === "view") out({ comments: fixture.issueComments || [] });
+else if (args[0] === "issue" && args[1] === "list") out(fixture.issueList || []);
 `;
 
 /** Install a fixture-driven fake `gh` on PATH; returns helpers to read calls and restore PATH. */

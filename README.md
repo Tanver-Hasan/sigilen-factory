@@ -193,6 +193,27 @@ and execution mode (local, Docker or sbx). To prefer one CLI, set `FLUE_DIRECTOR
 `antigravity`, `devin`); it is tried first and the others remain as failover. Flue still provides the durable conversations (`db.ts`), tools with `step.do()`, MCP
 connections and skills; `observe()` logs any agent work that fails or is aborted.
 
+## Evals
+
+- **One record per attempt** in `state.db`, followed through PR, merge, deploy, revert (90 days) and follow-up
+  fixes (14 days). Shown with 95% confidence intervals; models with fewer than 5 finished attempts are not ranked.
+- **Per role:** implementer, fixers and verifier are credited separately; the verifier's misses (review findings,
+  CI failures or reverts after a Gate B pass) are tracked. Claude runs record turns, cached tokens and cost.
+- **Transcripts** of every agent run (secrets redacted) are kept 7 days (30 if the run failed); open them from Evals.
+- **Routing:** the implementer that actually ships for a tier goes first (`FACTORY_EVAL_ROUTING=false` disables).
+- **Regression suite from your own merged PRs:** `node src/cli.mjs evals:mine`, `evals:validate`,
+  `evals:run --driver claude [--trials 3] [--no-lessons]`, `evals:report` (pass@1 and pass^k per CLI).
+
+## Research & Plan
+
+- The planner is read-only on GitHub (optional `FACTORY_PLANNER_GH_TOKEN`), issue text is treated as untrusted,
+  and follow-up turns resume the same Claude session. Quick-answer and deep-research modes; live activity is shown.
+- Drafts are checked automatically (files exist, dependencies and order, acceptance criteria, migrations,
+  parallel collisions, readiness) and repaired by the planner, then reviewed by a different CLI.
+- You can edit, reorder, delete or regenerate subtasks before approving. Publishing is resumable (no duplicates).
+- One planning thread per repo, plan history, interrupted turns resumed after a restart, and plan quality
+  (how each plan's subtasks fared) fed back into the planner.
+
 ## Docker Sandboxes (sbx) mode
 
 Agents can run in [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/) microVMs instead of plain containers:

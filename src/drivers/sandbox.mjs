@@ -96,9 +96,11 @@ export function buildWorkerAuthEnv(env = process.env, { allowGithubCli = false }
   // Devin auth is the CLI session on the auth volume (HOME=/agent-home), not an API key.
   // GitHub CLI (`gh`) write/update/delete access — strictly opt-in for owner-interactive
   // Research & Plan / Agent Shell sessions (never forwarded to autonomous background workers).
-  if (allowGithubCli && env.GH_TOKEN) {
-    forwarded.GH_TOKEN = env.GH_TOKEN;
-    forwarded.GITHUB_TOKEN = env.GH_TOKEN;
+  // "readonly" (the Research & Plan agent) only ever gets FACTORY_PLANNER_GH_TOKEN, a read-only token.
+  const ghToken = allowGithubCli === "readonly" ? env.FACTORY_PLANNER_GH_TOKEN : env.GH_TOKEN;
+  if (allowGithubCli && ghToken) {
+    forwarded.GH_TOKEN = ghToken;
+    forwarded.GITHUB_TOKEN = ghToken;
   }
   // Strictly READ-ONLY Cloudflare token for `cf` CLI & Cloudflare MCP inspection.
   // Never forwards a host write/deploy CLOUDFLARE_API_TOKEN.
@@ -160,9 +162,12 @@ export async function runInSandbox({
     } else if (command === "claude") {
       delete childEnv.ANTHROPIC_API_KEY;
     }
-    if (!allowGithubCli) {
+    if (!allowGithubCli || (allowGithubCli === "readonly" && !process.env.FACTORY_PLANNER_GH_TOKEN)) {
       delete childEnv.GH_TOKEN;
       delete childEnv.GITHUB_TOKEN;
+    } else if (allowGithubCli === "readonly") {
+      childEnv.GH_TOKEN = process.env.FACTORY_PLANNER_GH_TOKEN;
+      childEnv.GITHUB_TOKEN = process.env.FACTORY_PLANNER_GH_TOKEN;
     }
     if (process.env.FACTORY_PNPM_GLOBAL_VIRTUAL_STORE === "true") {
       childEnv.pnpm_config_enable_global_virtual_store = "true";

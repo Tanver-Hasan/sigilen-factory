@@ -5,6 +5,7 @@ import { dispatch, observe, setProvider } from "@flue/runtime";
 import { createAgentRouter } from "@flue/runtime/routing";
 import { Cron } from "croner";
 import { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { FactoryDirector } from "./agents/factory-director.ts";
 import { factoryCliProvider } from "./flue/cli-provider.ts";
 import {
@@ -31,7 +32,9 @@ import {
 } from "./cloudflare-mcp.mjs";
 import { createCoalescingRunner } from "./coalesce.mjs";
 import { FACTORY_ROOT, getRepoConfig, loadConfig } from "./config.mjs";
+import { listAttempts, listTranscripts, planQuality, readTranscript, summarizeAttempts, transcriptsDir } from "./evals.mjs";
 import { computeLeadTimeStats } from "./lead-time.mjs";
+import { regressionReport } from "./regression-suite.mjs";
 import { validateDeployedService } from "./deploy-check.mjs";
 import { invokeAgent, probeDrivers, selectDistributedDrivers } from "./drivers/index.mjs";
 import { cleanupOrphanWorkerContainers } from "./drivers/sandbox.mjs";
@@ -55,7 +58,8 @@ import {
   runFactoryPass,
   selectBootResumeItems,
 } from "./orchestrator.mjs";
-import { buildPlannerRuntimeConfig, confirmUnansweredInstructions, publishPlanToGitHub, runPlannerChatTurn, runResearchAndPlan } from "./planner.mjs";
+import { lintPlan } from "./plan-lint.mjs";
+import { buildPlannerRuntimeConfig, checkIssueReadiness, confirmUnansweredInstructions, publishPlanToGitHub, runPlannerChatTurn, runResearchAndPlan } from "./planner.mjs";
 import { selectModelTier } from "./scheduler.mjs";
 import { runManualSecurityReview, SecurityAuditLog } from "./security-gate.mjs";
 import { shepherdOpenPrs } from "./shepherd.mjs";
@@ -154,6 +158,12 @@ observe((event) => {
 
 const app = new Hono();
 let shuttingDown = false;
+
+// Cap request bodies before anything reads them (the webhook is internet-facing and is read in full
+// before its signature can be checked). GitHub webhook payloads are capped at 25 MB.
+app.use("/webhooks/*", bodyLimit({ maxSize: 25 * 1024 * 1024, onError: (c) => c.json({ error: "payload_too_large" }, 413) }));
+app.use("/api/*", bodyLimit({ maxSize: 2 * 1024 * 1024, onError: (c) => c.json({ error: "payload_too_large" }, 413) }));
+app.use("/agents/*", bodyLimit({ maxSize: 2 * 1024 * 1024, onError: (c) => c.json({ error: "payload_too_large" }, 413) }));
 
 type ShellMessage = {
   ts: string;
@@ -1593,7 +1603,29 @@ type SecurityReviewRunRecord = {
   error: string | null;
 };
 
-const securityReviewRuns: SecurityReviewRunRecord[] = [];
+// Manual security review runs are kept on the state volume so results survive refreshes and restarts.
+const securityReviewsPath = () => path.join(path.dirname(loadConfig().runtime.stateFile), "security-reviews.json");
+function loadSecurityReviewRuns(): SecurityReviewRunRecord[] {
+  try {
+    const runs = JSON.parse(fs.readFileSync(securityReviewsPath(), "utf8")) as SecurityReviewRunRecord[];
+    // A run that was in progress when the server stopped can never finish: say so instead of spinning forever.
+    return runs.map((r) =>
+      r.status === "running" ? { ...r, status: "failed", phase: "error", error: "Interrupted by a restart", step: "Interrupted by a restart" } : r
+    );
+  } catch {
+    return [];
+  }
+}
+function saveSecurityReviewRuns() {
+  try {
+    fs.mkdirSync(path.dirname(securityReviewsPath()), { recursive: true });
+    fs.writeFileSync(securityReviewsPath(), JSON.stringify(securityReviewRuns.slice(-25), null, 2));
+  } catch (err) {
+    logger.warn("security_reviews_save_failed", { error: err instanceof Error ? err.message : String(err) });
+  }
+}
+const securityReviewRuns: SecurityReviewRunRecord[] = loadSecurityReviewRuns();
+const KNOWN_REVIEW_DRIVERS = new Set(["claude", "cursor", "antigravity", "devin"]);
 
 app.get("/api/security/reviews", (c) => {
   return c.json({ ok: true, runs: securityReviewRuns.slice(-20) });
@@ -1622,7 +1654,11 @@ app.post("/api/security/review", async (c) => {
     const scope = String(body.scope || "").trim();
     const customInstructions = String(body.customInstructions || "").trim();
     const methodology = String(body.methodology || "hunter-verifier").trim();
-    const driversList = Array.isArray(body.drivers) && body.drivers.length > 0 ? body.drivers : ["antigravity", "cursor"];
+    const requested = Array.isArray(body.drivers) ? body.drivers.map((d) => String(d).trim().toLowerCase()).filter((d) => KNOWN_REVIEW_DRIVERS.has(d)) : [];
+    const driversList = requested.length > 0 ? [...new Set(requested)] : ["antigravity", "cursor"];
+    if (securityReviewRuns.some((r) => r.status === "running")) {
+      return c.json({ error: "A security review is already running. Wait for it to finish.", runs: securityReviewRuns.slice(-20) }, 409);
+    }
 
     if (body.async) {
       const run: SecurityReviewRunRecord = {
@@ -1642,6 +1678,7 @@ app.post("/api/security/review", async (c) => {
       };
       securityReviewRuns.push(run);
       if (securityReviewRuns.length > 25) securityReviewRuns.splice(0, securityReviewRuns.length - 25);
+      saveSecurityReviewRuns();
 
       void (async () => {
         try {
@@ -1657,6 +1694,7 @@ app.post("/api/security/review", async (c) => {
             onProgress: ({ phase, step }: { phase?: string; step?: string }) => {
               if (phase) run.phase = phase as SecurityReviewRunRecord["phase"];
               if (step) run.step = step;
+              saveSecurityReviewRuns();
             },
             state: getSharedStateStore(),
             logger,
@@ -1671,6 +1709,8 @@ app.post("/api/security/review", async (c) => {
           run.error = err instanceof Error ? err.message : String(err);
           run.step = run.error;
           logger.error("manual_security_review_failed", { error: run.error });
+        } finally {
+          saveSecurityReviewRuns();
         }
       })();
 
@@ -1743,6 +1783,20 @@ app.get("/api/metrics/lead-time", (c) =>
   c.json({ stages: computeLeadTimeStats(getSharedStateStore().listItems()) })
 );
 
+app.get("/api/evals/transcripts", (c) =>
+  c.json({
+    transcripts: listTranscripts(transcriptsDir(getSharedStateStore()), {
+      repo: c.req.query("repo") || null,
+      issueNumber: Number(c.req.query("issue")) || null,
+    }).slice(0, 200),
+  })
+);
+
+app.get("/api/evals/transcripts/:name", (c) => {
+  const text = readTranscript(transcriptsDir(getSharedStateStore()), c.req.param("name"));
+  return text === null ? c.json({ error: "not_found" }, 404) : c.text(text);
+});
+
 app.get("/api/evals", (c) => {
   const config = loadConfig();
   const repoKey = c.req.query("repo") || getFocusTarget().repo || "VerifyX";
@@ -1751,9 +1805,13 @@ app.get("/api/evals", (c) => {
   const store = new LessonsAndEvalsStore(
     path.join(path.dirname(config.runtime.stateFile), "lessons.json")
   );
+  const evalState = getSharedStateStore();
   return c.json({
     repo: repoFull,
-    evals: store.getEvalSummary(),
+    // One record per attempt, outcomes tracked through merge, revert and follow-up fixes.
+    evals: summarizeAttempts(listAttempts(evalState, { repo: repoFull })),
+    regression: regressionReport(evalState, repoFull),
+    plans: planQuality(evalState, repoFull),
     lessons: store.listLessons(repoFull),
     graduationCandidates: store.getGraduationCandidates(repoFull),
     bands: loadControlBands(),
@@ -1782,10 +1840,20 @@ app.post("/api/evals/consolidate", async (c) => {
 
 type PlannerSession = {
   repo: string;
+  id?: string;
+  title?: string;
+  createdAt?: string;
+  updatedAt?: string;
+  claudeSessionId?: string | null;
+  pendingTurn?: boolean;
+  history?: Array<{ at: string; epicTitle: string; epicNumber?: number | null; subtasks: number }>;
   messages: Array<{ ts: string; role: "user" | "assistant"; text: string; driver?: string; model?: string }>;
   draftPlan: {
     driver?: string;
     model?: string;
+    planId?: string;
+    lint?: unknown;
+    review?: unknown;
     intent_md: string;
     spec_md: string;
     epic: { title: string; body?: string; labels?: string[] };
@@ -1808,6 +1876,7 @@ function loadPlannerSessionFromDisk(): PlannerSession {
     if (fs.existsSync(filePath)) {
       const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as Partial<PlannerSession>;
       return {
+        ...parsed,
         repo: parsed.repo || process.env.FACTORY_REPO || "VerifyX",
         messages: Array.isArray(parsed.messages) ? parsed.messages : [],
         draftPlan: parsed.draftPlan ?? null,
@@ -1825,7 +1894,19 @@ function loadPlannerSessionFromDisk(): PlannerSession {
   };
 }
 
+/** Give a conversation an id, a title from its first message, and an updated time. */
+function ensureThreadMeta(session: PlannerSession) {
+  session.id ||= crypto.randomUUID().slice(0, 8);
+  session.createdAt ||= new Date().toISOString();
+  session.updatedAt = new Date().toISOString();
+  if (!session.title) {
+    const first = session.messages.find((m) => m.role === "user")?.text.replace(/\s+/g, " ").trim();
+    if (first) session.title = first.length > 60 ? `${first.slice(0, 57)}…` : first;
+  }
+}
+
 function savePlannerSessionToDisk(session: PlannerSession) {
+  ensureThreadMeta(session);
   try {
     const filePath = getPlannerSessionFilePath();
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -1840,6 +1921,95 @@ function savePlannerSessionToDisk(session: PlannerSession) {
 }
 
 let plannerSession: PlannerSession = loadPlannerSessionFromDisk();
+
+const plannerThreadsPath = () => path.join(path.dirname(loadConfig().runtime.stateFile), "planner-threads.json");
+function loadPlannerThreads(): Record<string, PlannerSession> {
+  let threads: Record<string, PlannerSession> = {};
+  try {
+    threads = JSON.parse(fs.readFileSync(plannerThreadsPath(), "utf8"));
+  } catch {
+    threads = {};
+  }
+  // One-time import of the older one-thread-per-repo archive.
+  const legacy = path.join(path.dirname(loadConfig().runtime.stateFile), "planner-sessions-archive.json");
+  try {
+    for (const session of Object.values(JSON.parse(fs.readFileSync(legacy, "utf8")) as Record<string, PlannerSession>)) {
+      ensureThreadMeta(session);
+      threads[session.id as string] = session;
+    }
+    fs.renameSync(legacy, `${legacy}.migrated`);
+    savePlannerThreads(threads);
+  } catch {
+    // No legacy archive
+  }
+  return threads;
+}
+function savePlannerThreads(threads: Record<string, PlannerSession>) {
+  try {
+    fs.mkdirSync(path.dirname(plannerThreadsPath()), { recursive: true });
+    const tmp = `${plannerThreadsPath()}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(threads, null, 2));
+    fs.renameSync(tmp, plannerThreadsPath());
+  } catch (err) {
+    logger.warn("planner_threads_save_failed", { error: err instanceof Error ? err.message : String(err) });
+  }
+}
+const emptyPlannerSession = (repo: string): PlannerSession => ({ repo, messages: [], draftPlan: null, published: null });
+
+/** Park the active conversation (if it has anything in it) and make `next` active. */
+function activatePlannerThread(next: PlannerSession) {
+  const threads = loadPlannerThreads();
+  if (plannerSession.messages.length > 0 || plannerSession.draftPlan) {
+    ensureThreadMeta(plannerSession);
+    threads[plannerSession.id as string] = plannerSession;
+  }
+  if (next.id) delete threads[next.id];
+  savePlannerThreads(threads);
+  plannerSession = next;
+  savePlannerSessionToDisk(plannerSession);
+}
+
+function listPlannerThreads(repo: string) {
+  const all = [plannerSession, ...Object.values(loadPlannerThreads())].filter((t) => t.repo === repo);
+  return all
+    .map((t) => ({
+      id: t.id || "",
+      title: t.title || "New conversation",
+      updatedAt: t.updatedAt || t.createdAt || "",
+      messages: t.messages.length,
+      hasDraft: Boolean(t.draftPlan),
+      published: Boolean(t.published?.epic?.number),
+      active: t === plannerSession,
+    }))
+    .sort((a, b) => Number(b.active) - Number(a.active) || b.updatedAt.localeCompare(a.updatedAt));
+}
+
+/** Switching repos opens that repo's most recent conversation (or a new one) instead of wiping. */
+function switchPlannerRepo(repoKey: string) {
+  if (plannerSession.repo === repoKey) return;
+  const latest = Object.values(loadPlannerThreads())
+    .filter((t) => t.repo === repoKey)
+    .sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")))[0];
+  activatePlannerThread(latest || emptyPlannerSession(repoKey));
+}
+
+// A research turn cut off by a restart is re-run once on boot instead of leaving the owner's
+// message unanswered.
+setTimeout(() => {
+  const last = plannerSession.messages.at(-1);
+  if (!plannerSession.pendingTurn || last?.role !== "user" || plannerTurnInFlight) return;
+  plannerSession.messages.pop();
+  plannerSession.pendingTurn = false;
+  logger.info("planner_turn_resumed_after_restart", { repo: plannerSession.repo });
+  void app.request("/api/planner/chat", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      ...(process.env.FACTORY_API_TOKEN ? { authorization: `Bearer ${process.env.FACTORY_API_TOKEN}` } : {}),
+    },
+    body: JSON.stringify({ repo: plannerSession.repo, message: last.text }),
+  });
+}, 5000).unref();
 {
   const repaired = confirmUnansweredInstructions(plannerSession.messages);
   if (repaired.changed) {
@@ -1884,6 +2054,7 @@ app.get("/api/planner/chat", (c) => {
   return c.json({
     ...plannerSession,
     running: plannerTurnInFlight || Boolean(activePlanner),
+    threads: listPlannerThreads(plannerSession.repo),
     lastError: plannerTurnError,
     frontier: getPlannerFrontierInfo(driverOverride),
     liveStream: activePlanner
@@ -1894,6 +2065,8 @@ app.get("/api/planner/chat", (c) => {
           currentAction: activePlanner.currentAction,
           startedAt: activePlanner.startedAt,
           activity: (activePlanner.activity || []).slice(-20),
+          // The reply as it is being written (full text, not just the last few activity entries).
+          partialText: String((activePlanner as { partialText?: string }).partialText || "").slice(-20000),
         }
       : null,
   });
@@ -1906,7 +2079,16 @@ app.delete("/api/planner/chat", (c) => {
   }
   plannerTurnInFlight = false;
   const repoKey = c.req.query("repo") || getFocusTarget().repo || "VerifyX";
-  plannerSession = { repo: repoKey, messages: [], draftPlan: null, published: null };
+  const history = [...(plannerSession.history || [])];
+  if (plannerSession.draftPlan) {
+    history.unshift({
+      at: new Date().toISOString(),
+      epicTitle: plannerSession.draftPlan.epic.title,
+      epicNumber: plannerSession.published?.epic?.number ?? null,
+      subtasks: plannerSession.draftPlan.subtasks.length,
+    });
+  }
+  activatePlannerThread({ ...emptyPlannerSession(repoKey), history: history.slice(0, 20) });
   plannerTurnError = null;
   savePlannerSessionToDisk(plannerSession);
   return c.json({ ok: true, ...plannerSession });
@@ -1938,6 +2120,7 @@ app.post("/api/planner/chat", async (c) => {
     repo?: string;
     message?: string;
     driver?: string;
+    mode?: string;
   };
   const message = String(body.message || "").trim();
   if (!message) {
@@ -1950,9 +2133,7 @@ app.post("/api/planner/chat", async (c) => {
     const config = loadConfig();
     const repoKey = body.repo || getFocusTarget().repo || "VerifyX";
     const repoConfig = getRepoConfig(config, repoKey);
-    if (plannerSession.repo !== repoKey) {
-      plannerSession = { repo: repoKey, messages: [], draftPlan: null, published: null };
-    }
+    switchPlannerRepo(repoKey);
 
     plannerSession.messages.push({
       ts: new Date().toISOString(),
@@ -1961,6 +2142,7 @@ app.post("/api/planner/chat", async (c) => {
     });
     const repaired = confirmUnansweredInstructions(plannerSession.messages);
     if (repaired.changed) plannerSession.messages = repaired.messages;
+    plannerSession.pendingTurn = true;
     savePlannerSessionToDisk(plannerSession);
     plannerTurnInFlight = true;
     plannerTurnError = null;
@@ -1974,12 +2156,17 @@ app.post("/api/planner/chat", async (c) => {
       messages: [...plannerSession.messages],
       draftPlan: plannerSession.draftPlan,
       driver: body.driver || "auto",
+      mode: body.mode === "quick" ? "quick" : "deep",
+      // Follow-up turns continue the same Claude session instead of re-reading the repo cold.
+      resumeSessionId: plannerSession.claudeSessionId || null,
       state: getSharedStateStore(),
-      logger,
+      logger: logger.child({ purpose: "planner" }),
       signal: turnController.signal,
     })
       .then((turn) => {
+        plannerSession.pendingTurn = false;
         if (turnController.signal.aborted || turn.aborted) return;
+        if (turn.driver === "claude" && turn.sessionId) plannerSession.claudeSessionId = turn.sessionId;
         plannerSession.messages.push({
           ts: new Date().toISOString(),
           role: "assistant",
@@ -1994,6 +2181,7 @@ app.post("/api/planner/chat", async (c) => {
         savePlannerSessionToDisk(plannerSession);
       })
       .catch((err) => {
+        plannerSession.pendingTurn = false;
         if (turnController.signal.aborted) return;
         const msg = err instanceof Error ? err.message : String(err);
         plannerTurnError = msg;
@@ -2023,9 +2211,110 @@ app.post("/api/planner/chat", async (c) => {
   }
 });
 
+// Conversations, like Claude Desktop: list, new, open, rename, delete. Switching is refused mid-turn.
+app.get("/api/planner/threads", (c) => c.json({ threads: listPlannerThreads(c.req.query("repo") || plannerSession.repo) }));
+
+app.post("/api/planner/threads", async (c) => {
+  if (plannerTurnInFlight) return c.json({ error: "Wait for the current research turn to finish." }, 409);
+  const body = (await c.req.json().catch(() => ({}))) as { repo?: string };
+  activatePlannerThread(emptyPlannerSession(body.repo || plannerSession.repo || getFocusTarget().repo || "VerifyX"));
+  return c.json({ ok: true, ...plannerSession, threads: listPlannerThreads(plannerSession.repo) });
+});
+
+app.post("/api/planner/threads/:id/open", (c) => {
+  if (plannerTurnInFlight) return c.json({ error: "Wait for the current research turn to finish." }, 409);
+  const id = c.req.param("id");
+  if (plannerSession.id !== id) {
+    const thread = loadPlannerThreads()[id];
+    if (!thread) return c.json({ error: "Conversation not found." }, 404);
+    activatePlannerThread(thread);
+  }
+  return c.json({ ok: true, ...plannerSession, threads: listPlannerThreads(plannerSession.repo) });
+});
+
+app.patch("/api/planner/threads/:id", async (c) => {
+  const id = c.req.param("id");
+  const title = String(((await c.req.json().catch(() => ({}))) as { title?: string }).title || "").trim().slice(0, 80);
+  if (!title) return c.json({ error: "Give the conversation a title." }, 400);
+  if (plannerSession.id === id) {
+    plannerSession.title = title;
+    savePlannerSessionToDisk(plannerSession);
+  } else {
+    const threads = loadPlannerThreads();
+    if (!threads[id]) return c.json({ error: "Conversation not found." }, 404);
+    threads[id].title = title;
+    savePlannerThreads(threads);
+  }
+  return c.json({ ok: true, threads: listPlannerThreads(plannerSession.repo) });
+});
+
+app.delete("/api/planner/threads/:id", (c) => {
+  const id = c.req.param("id");
+  if (plannerSession.id === id) {
+    if (plannerTurnInFlight) return c.json({ error: "Wait for the current research turn to finish." }, 409);
+    const threads = loadPlannerThreads();
+    const next = Object.values(threads)
+      .filter((t) => t.repo === plannerSession.repo)
+      .sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")))[0];
+    if (next?.id) delete threads[next.id];
+    savePlannerThreads(threads);
+    plannerSession = next || emptyPlannerSession(plannerSession.repo);
+    savePlannerSessionToDisk(plannerSession);
+  } else {
+    const threads = loadPlannerThreads();
+    delete threads[id];
+    savePlannerThreads(threads);
+  }
+  return c.json({ ok: true, ...plannerSession, threads: listPlannerThreads(plannerSession.repo) });
+});
+
+// Retry the last answer, or edit the last message and resend it (the old reply is discarded,
+// including from the model's session, as in Claude Desktop).
+app.post("/api/planner/chat/retry", async (c) => {
+  if (plannerTurnInFlight) return c.json({ error: "A research turn is already running." }, 409);
+  const body = (await c.req.json().catch(() => ({}))) as { text?: string; mode?: string; driver?: string };
+  const lastUser = plannerSession.messages.map((m) => m.role).lastIndexOf("user");
+  if (lastUser < 0) return c.json({ error: "Nothing to retry yet." }, 400);
+  const text = String(body.text ?? plannerSession.messages[lastUser].text).trim();
+  if (!text) return c.json({ error: "The message is empty." }, 400);
+  plannerSession.messages = plannerSession.messages.slice(0, lastUser);
+  plannerSession.claudeSessionId = null;
+  savePlannerSessionToDisk(plannerSession);
+  return app.request("/api/planner/chat", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      ...(process.env.FACTORY_API_TOKEN ? { authorization: `Bearer ${process.env.FACTORY_API_TOKEN}` } : {}),
+    },
+    body: JSON.stringify({ repo: plannerSession.repo, message: text, mode: body.mode, driver: body.driver }),
+  });
+});
+
+// Owner edits to the draft (title, body, labels, dependencies, order); re-checked on save.
+app.put("/api/planner/draft", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { draftPlan?: PlannerSession["draftPlan"] };
+  const draft = body.draftPlan;
+  if (!draft?.epic?.title || !Array.isArray(draft.subtasks) || draft.subtasks.length === 0) {
+    return c.json({ error: "A draft needs an epic title and at least one subtask." }, 400);
+  }
+  if (plannerTurnInFlight) return c.json({ error: "Wait for the current research turn to finish." }, 409);
+  const config = loadConfig();
+  const repoConfig = getRepoConfig(config, plannerSession.repo || getFocusTarget().repo || "VerifyX");
+  const basePath = path.join(config.runtime.reposDir, repoConfig.name);
+  plannerSession.draftPlan = {
+    ...draft,
+    planId: plannerSession.draftPlan?.planId || draft.planId,
+    lint: lintPlan(draft, { basePath: fs.existsSync(basePath) ? basePath : null, readiness: checkIssueReadiness }),
+  };
+  plannerSession.published = null;
+  savePlannerSessionToDisk(plannerSession);
+  return c.json({ ok: true, ...plannerSession });
+});
+
 app.post("/api/planner/publish", async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as { repo?: string };
-  if (plannerSession.published?.epic?.number) {
+  // A partial publish (failure halfway) can be retried; markers make the retry reuse what exists.
+  if (plannerSession.published?.epic?.number && !(plannerSession.published as { partial?: boolean }).partial) {
     return c.json({ ok: true, created: plannerSession.published, ...plannerSession });
   }
   if (!plannerSession.draftPlan) {
@@ -2041,8 +2330,22 @@ app.post("/api/planner/publish", async (c) => {
       driver: plannerSession.draftPlan.driver || "claude",
       model: plannerSession.draftPlan.model || null,
       logger,
+      state: getSharedStateStore(),
+      onProgress: (partial: unknown) => {
+        plannerSession.published = { ...(partial as object), partial: true } as PlannerSession["published"];
+        savePlannerSessionToDisk(plannerSession);
+      },
     });
     plannerSession.published = created;
+    plannerSession.history = [
+      {
+        at: new Date().toISOString(),
+        epicTitle: plannerSession.draftPlan.epic.title,
+        epicNumber: created.epic?.number ?? null,
+        subtasks: created.subtasks.length,
+      },
+      ...(plannerSession.history || []),
+    ].slice(0, 20);
     savePlannerSessionToDisk(plannerSession);
     if (created.epic?.number) {
       pushShellMessage({
