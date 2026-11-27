@@ -53,7 +53,9 @@ import { clearRecentLogs, createLogger, getRecentLogs } from "./logger.mjs";
 import { loadControlBands, runMaintainCheck } from "./maintain.mjs";
 import {
   loadBacklogPlan,
+  openPrWorkItems,
   releaseGlobalIssueClaim,
+  resolveWipLimit,
   reserveGlobalIssueClaim,
   runFactoryPass,
   selectBootResumeItems,
@@ -645,6 +647,17 @@ app.get("/api/status", async (c) => {
     executionMode: config.runtime.executionMode,
     mergePolicy: config.mergePolicy.mode,
     directorModel: process.env.FLUE_DIRECTOR_MODEL || "factory-cli/auto",
+    // Work-in-progress limit: new issues wait while this many PRs are open or awaiting deploy.
+    wip: (() => {
+      const repoCfg = getRepoConfig(config, focus.repo || "VerifyX");
+      const open = openPrWorkItems(state, `${repoCfg.owner}/${repoCfg.name}`).map((it: Record<string, any>) => ({
+        issue: it.issueNumber,
+        pr: it.prNumber ?? null,
+        stage: it.stage,
+        title: it.title || "",
+      }));
+      return { limit: resolveWipLimit(config.runtime.concurrency || 2), repo: `${repoCfg.owner}/${repoCfg.name}`, open };
+    })(),
     focus,
     cron: {
       enabled: process.env.FACTORY_CRON_ENABLED === "true",
@@ -2048,9 +2061,9 @@ let plannerAbortController: AbortController | null = null;
 app.get("/api/planner/chat", (c) => {
   const driverOverride = c.req.query("driver") || undefined;
   const liveSnapshot = getLiveAgentsSnapshot();
-  const activePlanner = liveSnapshot.workers.find(
-    (w) => w.readOnly && w.role === "verifier" && !w.issueNumber
-  );
+  // Only the planner's own runs (tagged purpose "planner"); security reviews and automatic issue
+  // clarification are also read-only verifier runs and must not show as a planner turn.
+  const activePlanner = liveSnapshot.workers.find((w) => (w as { purpose?: string | null }).purpose === "planner");
   return c.json({
     ...plannerSession,
     running: plannerTurnInFlight || Boolean(activePlanner),
@@ -2101,6 +2114,7 @@ app.post("/api/planner/chat/stop", (c) => {
     plannerAbortController = null;
   }
   plannerTurnInFlight = false;
+  plannerSession.pendingTurn = false;
   if (wasRunning) {
     plannerSession.messages.push({
       ts: new Date().toISOString(),
@@ -2165,7 +2179,10 @@ app.post("/api/planner/chat", async (c) => {
     })
       .then((turn) => {
         plannerSession.pendingTurn = false;
-        if (turnController.signal.aborted || turn.aborted) return;
+        if (turnController.signal.aborted || turn.aborted) {
+          savePlannerSessionToDisk(plannerSession);
+          return;
+        }
         if (turn.driver === "claude" && turn.sessionId) plannerSession.claudeSessionId = turn.sessionId;
         plannerSession.messages.push({
           ts: new Date().toISOString(),
@@ -2386,7 +2403,7 @@ app.post("/api/planner", async (c) => {
       driver: body.driver || "auto",
       publish: body.publish !== false,
       state: getSharedStateStore(),
-      logger,
+      logger: logger.child({ purpose: "planner" }),
     });
     if (result.created?.epic?.number) {
       pushShellMessage({

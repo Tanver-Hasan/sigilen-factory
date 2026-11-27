@@ -211,6 +211,9 @@ connections and skills; `observe()` logs any agent work that fails or is aborted
 - Drafts are checked automatically (files exist, dependencies and order, acceptance criteria, migrations,
   parallel collisions, readiness) and repaired by the planner, then reviewed by a different CLI.
 - You can edit, reorder, delete or regenerate subtasks before approving. Publishing is resumable (no duplicates).
+- Plans can reuse open issues: a subtask (or the epic) with `existing_issue` updates that issue in place (a plan
+  section in its body, extra labels, linked to the epic; its title and description are kept) instead of opening a duplicate.
+- The chat works like Claude Desktop: a conversation list, answers that stream in smoothly, Retry/Edit, and Esc to stop.
 - One planning thread per repo, plan history, interrupted turns resumed after a restart, and plan quality
   (how each plan's subtasks fared) fed back into the planner.
 

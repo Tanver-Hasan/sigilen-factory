@@ -109,6 +109,35 @@ function isGroupedWithPrevious(prev: PlannerChatMessage | undefined, cur: Planne
   return Math.abs(t2 - t1) < 5 * 60 * 1000;
 }
 
+/**
+ * Reveal streamed text progressively (like Claude Desktop) instead of whole paragraphs popping in.
+ * Catches up quickly when far behind; instant with reduced motion or when the text is replaced.
+ */
+function useSmoothText(target: string, active: boolean) {
+  const [shown, setShown] = useState(target);
+  const shownRef = useRef(target);
+  useEffect(() => {
+    const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    if (!active || reduce || !target.startsWith(shownRef.current)) {
+      shownRef.current = target;
+      setShown(target);
+      return;
+    }
+    let raf = 0;
+    const step = () => {
+      const current = shownRef.current;
+      if (current.length >= target.length) return;
+      const next = target.slice(0, current.length + Math.max(3, Math.ceil((target.length - current.length) / 14)));
+      shownRef.current = next;
+      setShown(next);
+      raf = window.requestAnimationFrame(step);
+    };
+    raf = window.requestAnimationFrame(step);
+    return () => window.cancelAnimationFrame(raf);
+  }, [target, active]);
+  return shown;
+}
+
 function SlackMessageBody({ text }: { text: string }) {
   return <MarkdownView text={text} />;
 }
@@ -140,17 +169,43 @@ export function PlannerSlackChat({
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
   const [elapsedSec, setElapsedSec] = useState(0);
 
+  // The reply as it is being written, revealed smoothly.
+  const liveText = (
+    liveStream?.partialText ||
+    (liveStream?.activity || [])
+      .filter((a) => a.kind === "text")
+      .map((a) => a.text)
+      .join("\n")
+  ).trim();
+  const smoothLiveText = useSmoothText(liveText, busy);
+
+  // Esc stops a running turn; the composer gets focus back when a turn ends.
+  useEffect(() => {
+    if (!busy || !onStop) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") void onStop();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [busy, onStop]);
+  const wasBusyRef = useRef(busy);
+  useEffect(() => {
+    if (wasBusyRef.current && !busy) textareaRef.current?.focus({ preventScroll: true });
+    wasBusyRef.current = busy;
+  }, [busy]);
+
   useEffect(() => {
     if (!busy) {
       setElapsedSec(0);
       return;
     }
-    const started = Date.now();
+    // Count from when the turn really started, so a page refresh doesn't reset the timer.
+    const started = Date.parse(liveStream?.startedAt || "") || Date.now();
     const timer = window.setInterval(() => {
       setElapsedSec(Math.floor((Date.now() - started) / 1000));
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [busy]);
+  }, [busy, liveStream?.startedAt]);
 
   const scrollToBottom = (smooth = true) => {
     const el = scrollRef.current;
@@ -378,7 +433,7 @@ export function PlannerSlackChat({
                 const toolEntries = activities.filter((a) => a.kind === "tool" || a.kind === "subagent");
                 const textEntries = activities.filter((a) => a.kind === "text");
                 const latestThinking = thinkingEntries[thinkingEntries.length - 1]?.text || "";
-                const streamedText = (liveStream?.partialText || textEntries.map((t) => t.text).join("\n")).trim();
+                const streamedText = smoothLiveText || textEntries.map((t) => t.text).join("\n").trim();
 
                 return (
                   <article className="slack-msg-in flex flex-col gap-2.5">
@@ -516,7 +571,7 @@ export function PlannerSlackChat({
                 type="button"
                 onClick={() => void onStop()}
                 aria-label="Stop generating"
-                title="Stop / interrupt current response"
+                title="Stop (Esc)"
                 className="inline-flex h-8 items-center gap-1.5 rounded-xl bg-rose-500/90 px-3 text-xs font-semibold text-white shadow-sm transition hover:bg-rose-500"
               >
                 <Square className="h-3 w-3 fill-current" aria-hidden="true" />

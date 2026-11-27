@@ -7,7 +7,8 @@ import { isTrustedAuthor, sanitizeUntrustedText } from "./untrusted-text.mjs";
 import { invokeAgent } from "./drivers/index.mjs";
 import { syncPipelinesWithTrackedItems, updateIssuePipeline } from "./drivers/stream-tracker.mjs";
 import { runCmd } from "./exec.mjs";
-import { extractFinalJson, runGateA, runGateB } from "./gates.mjs";
+import { extractFailureSummary, extractFinalJson, runGateA, runGateB } from "./gates.mjs";
+import { runInSandbox } from "./drivers/sandbox.mjs";
 import { LessonsAndEvalsStore } from "./lessons.mjs";
 import {
   commentOnIssue,
@@ -570,7 +571,7 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
               : "";
           let ciFailureNote = "";
           if (ci.state === "FAILURE") {
-            const ciLogs = await fetchFailedRunLogs(repoConfig.owner, repoConfig.name, pr.headRefOid);
+            const ciLogs = await ciFailureExcerpt(repoConfig, pr.headRefOid);
             ciFailureNote = `\n\n## GitHub Actions CI Failures\nAlso fix these failing CI checks in the same pass:\n${ci.failedChecks.join("\n")}${ciLogs ? `\n\n${ciLogs}` : ""}`;
           }
           const priorFeedbackNote = saved?.lastShepherdFeedback
@@ -892,7 +893,7 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
             );
           }
         } else if (ci.state === "FAILURE") {
-          const ciLogs = await fetchFailedRunLogs(repoConfig.owner, repoConfig.name, pr.headRefOid);
+          const ciLogs = await ciFailureExcerpt(repoConfig, pr.headRefOid);
           if (ci.failedChecks.length > 0) {
             lessonsStore?.addLesson(repoFull, {
               source: "ci_failure",
@@ -900,9 +901,25 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
               issueNumber,
             });
           }
+          // Reproduce first: run the failing test files named in the CI log, in this worktree.
+          const repro = await reproduceCiFailure({ config, repoConfig, wt, ciLogs });
+          if (!repro.reproduced && !/```/.test(ciLogs)) {
+            // Nothing to go on (no CI log, no local failure): ask a human now instead of guessing 3 times.
+            const reason = `Factory PR #${pr.number}: CI failed (${ci.failedChecks.join(", ") || "checks failing"}) but no job log is available and the failure does not reproduce locally${repro.command ? ` (\`${repro.command}\` passes)` : ""}. Marking \`${config.labels.blocked}\` for human review.`;
+            await editIssueLabels(repoConfig.owner, repoConfig.name, issueNumber, { add: [config.labels.blocked], remove: [config.labels.inProgress] }).catch(() => {});
+            await commentOnIssue(repoConfig.owner, repoConfig.name, issueNumber, reason).catch(() => {});
+            state.upsertItem(repoFull, issueNumber, { stage: "blocked", shepherdRetries: retries, reason });
+            outcomes.push({ pr: pr.number, issue: issueNumber, action: "ci_unreproducible" });
+            continue;
+          }
           const failureDetails = [
             `Failed checks:\n${ci.failedChecks.join("\n")}`,
-            ciLogs ? `\n${ciLogs}` : "",
+            ciLogs ? `\n## CI failure (from the job logs)\n${ciLogs}` : "",
+            repro.command
+              ? repro.reproduced
+                ? `\n## Reproduced locally\n\`${repro.command}\` fails here too:\n\`\`\`\n${repro.summary}\n\`\`\`\nMake this command pass; it is re-run before your fix is pushed.`
+                : `\n## Local reproduction\n\`${repro.command}\` passes here, so the failure may depend on the CI environment; fix the cause shown in the CI log.`
+              : "",
           ].join("\n");
           const prompt = renderPrompt("fixer", {
             ISSUE_NUMBER: issueNumber,
@@ -925,6 +942,15 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
           if (res.rateLimited) {
             outcomes.push({ pr: pr.number, issue: issueNumber, action: "rate_limited" });
             continue;
+          }
+          if (repro.reproduced) {
+            // The fix must make the reproduced failure pass before anything else is checked or pushed.
+            const recheck = await reproduceCiFailure({ config, repoConfig, wt, ciLogs, files: repro.files });
+            if (recheck.reproduced) {
+              state.upsertItem(repoFull, issueNumber, { shepherdRetries: retries, lastCiRepro: recheck.summary.slice(-1500) });
+              outcomes.push({ pr: pr.number, issue: issueNumber, action: "ci_fix_still_failing" });
+              continue;
+            }
           }
           updateIssuePipeline(repoFull, issueNumber, {
             phase: "pr_gate_b",
@@ -1220,7 +1246,8 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
 
   for (const item of repoItems) {
     if (
-      (item.stage === "pr_open" || item.stage === "ready_for_review") &&
+      // Blocked PRs too: when the owner merges or closes one, it must stop counting as open work.
+      (item.stage === "pr_open" || item.stage === "ready_for_review" || item.stage === "blocked") &&
       item.prNumber &&
       !openPrNumbers.has(item.prNumber)
     ) {
@@ -1235,6 +1262,8 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
         item.stage = "merged";
         item.mergedAt = mergedAt;
       } else if (pr?.state === "CLOSED") {
+        state.upsertItem(repoFull, item.issueNumber, { stage: "pr_closed", closedAt: pr.closedAt || new Date().toISOString() });
+        logger.info("shepherd_pr_closed_unmerged", { repo: repoFull, issue: item.issueNumber, pr: item.prNumber });
         updateAttempt(state, repoFull, item.issueNumber, (a) => {
           if (a.outcome === "pr_open") Object.assign(a, { outcome: "closed_unmerged", closedAt: pr.closedAt || new Date().toISOString() });
         });
@@ -1509,4 +1538,41 @@ async function checkPostMergeQuality({ repoConfig, state, logger }) {
   lastPostMergeCheck.set(repoFull, Date.now());
   const updates = applyPostMergeSignals(state, repoFull, await listRecentlyMergedPrs(repoConfig.owner, repoConfig.name));
   if (updates.length > 0) logger.info("eval_post_merge_signals", { repo: repoFull, updates: updates.length });
+}
+
+/** CI failure excerpts for a commit, with the test-failure summary pulled out of long job logs. */
+async function ciFailureExcerpt(repoConfig, headSha) {
+  return fetchFailedRunLogs(repoConfig.owner, repoConfig.name, headSha, { extract: (text) => extractFailureSummary(text, 6000) });
+}
+
+const TEST_FILE_RE = /\b((?:packages|apps|src|services|workers|lib|test|tests)\/[\w./-]+\.(?:test|spec)\.[cm]?[jt]sx?)\b/g;
+
+/** Test files named on failure lines of a CI log (FAIL / × / AssertionError lines). */
+export function failingTestFilesFromLog(text) {
+  const files = new Set();
+  for (const line of String(text || "").split("\n")) {
+    if (!/^\s*(?:FAIL|×|✗|✖)\s|AssertionError|\bError:/.test(line)) continue;
+    for (const m of line.matchAll(TEST_FILE_RE)) files.add(m[1]);
+  }
+  return [...files].slice(0, 5);
+}
+
+/**
+ * Run the failing test files from the CI log in the PR worktree (repo `ciReproCmd`, else
+ * `evalVerifyCmd`, else `vp test {files}`). Reproduced = the command fails here too.
+ */
+export async function reproduceCiFailure({ config, repoConfig, wt, ciLogs, files = null, runner = runInSandbox }) {
+  const targets = files || failingTestFilesFromLog(ciLogs);
+  if (targets.length === 0) return { reproduced: false, command: "", files: [], summary: "" };
+  const quoted = targets.map((f) => `'${f.replace(/'/g, "'\\''")}'`).join(" ");
+  const command = String(repoConfig.ciReproCmd || repoConfig.evalVerifyCmd || "vp test {files}").replaceAll("{files}", quoted);
+  const res = await runner({
+    runtime: config.runtime,
+    worktreePath: wt.worktreePath,
+    baseRepoPath: wt.basePath,
+    shellCmd: [repoConfig.installCmd ? `(${repoConfig.installCmd})` : "", command].filter(Boolean).join(" && "),
+    timeoutMs: (Number(repoConfig.ciReproTimeoutMin) || 20) * 60_000,
+  });
+  const reproduced = res.code !== 0;
+  return { reproduced, command, files: targets, summary: reproduced ? extractFailureSummary(`${res.stdout || ""}\n${res.stderr || ""}`, 4000) : "" };
 }

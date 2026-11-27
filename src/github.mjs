@@ -631,6 +631,23 @@ export async function mergePullRequest(owner, name, prNumber, { method = "squash
   await runCmdOrThrow("gh", args, { timeoutMs: 60_000 });
 }
 
+/** One issue with the fields needed to update it in place. */
+export async function fetchIssueForUpdate(owner, name, issueNumber) {
+  const { stdout } = await ghRead(
+    ["issue", "view", String(issueNumber), "-R", `${owner}/${name}`, "--json", "number,title,body,state,url"],
+    { timeoutMs: 30_000 }
+  );
+  return JSON.parse(stdout || "null");
+}
+
+/** Replace an issue's body (sent on stdin, so long bodies never hit argv limits). */
+export async function editIssueBody(owner, name, issueNumber, body) {
+  await runCmdOrThrow("gh", ["issue", "edit", String(issueNumber), "-R", `${owner}/${name}`, "--body-file", "-"], {
+    input: body,
+    timeoutMs: 30_000,
+  });
+}
+
 /** Issues whose body carries a factory marker (e.g. `factory-plan:<id>`), any state. */
 export async function findIssuesByMarker(owner, name, marker) {
   const { stdout } = await ghRead(
@@ -770,7 +787,21 @@ export async function fetchRecentDeployRuns(owner, name, branch = "main") {
     }));
 }
 
-export async function fetchFailedRunLogs(owner, name, headSha) {
+const IGNORED_CI_JOBS = /^check free hosted runner$/i;
+
+/** CI job logs without ANSI colour codes and per-line timestamps. */
+export function cleanCiLog(text) {
+  return String(text || "")
+    .replace(/\x1b\[[0-9;]*[A-Za-z]/g, "")
+    .replace(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z /gm, "");
+}
+
+/**
+ * Failure excerpts for a commit's failed CI jobs, read job by job. `gh run view --log-failed`
+ * gives up on the first failed job without a log (such as a runner probe that never started),
+ * which hid the real failure; here such jobs are skipped and said to have no log.
+ */
+export async function fetchFailedRunLogs(owner, name, headSha, { extract = (text) => text.slice(-4000) } = {}) {
   if (!headSha) return "";
   try {
     const { stdout } = await runCmdOrThrow(
@@ -778,20 +809,24 @@ export async function fetchFailedRunLogs(owner, name, headSha) {
       ["api", `repos/${owner}/${name}/actions/runs?head_sha=${encodeURIComponent(headSha)}&per_page=10`],
       { timeoutMs: 30_000 }
     );
-    const parsed = JSON.parse(stdout || "{}");
-    const failed = (parsed.workflow_runs ?? []).filter(
+    const failedRuns = (JSON.parse(stdout || "{}").workflow_runs ?? []).filter(
       (r) => r.status === "completed" && !["success", "neutral", "skipped"].includes(String(r.conclusion))
     );
     const chunks = [];
-    for (const run of failed.slice(0, 2)) {
-      const logRes = await runCmd(
-        "gh",
-        ["run", "view", String(run.id), "-R", `${owner}/${name}`, "--log-failed"],
-        { timeoutMs: 30_000 }
+    for (const run of failedRuns.slice(0, 3)) {
+      const jobsRes = await runCmdOrThrow("gh", ["api", `repos/${owner}/${name}/actions/runs/${run.id}/jobs?per_page=50`], { timeoutMs: 30_000 });
+      const jobs = (JSON.parse(jobsRes.stdout || "{}").jobs ?? []).filter(
+        (j) => ["failure", "timed_out"].includes(String(j.conclusion)) && !IGNORED_CI_JOBS.test(String(j.name || ""))
       );
-      const excerpt = (logRes.stdout || logRes.stderr || "").trim().slice(-2500);
-      if (excerpt) {
-        chunks.push(`### Failed Workflow: ${run.name} (${run.html_url})\n\`\`\`\n${excerpt}\n\`\`\``);
+      for (const job of jobs.slice(0, 3)) {
+        const step = (job.steps || []).find((st) => st.conclusion === "failure")?.name;
+        const header = `### Failed job: ${job.name}${step ? ` (step: ${step})` : ""} — ${job.html_url || ""}`;
+        const logRes = await runCmd("gh", ["api", "--allow-escape-sequences", `repos/${owner}/${name}/actions/jobs/${job.id}/logs`], {
+          timeoutMs: 120_000,
+          maxCaptureBytes: 8 * 1024 * 1024,
+        });
+        const log = logRes.code === 0 ? cleanCiLog(logRes.stdout) : "";
+        chunks.push(log.trim() ? `${header}\n\`\`\`\n${extract(log)}\n\`\`\`` : `${header}\n(No log is available for this job.)`);
       }
     }
     return chunks.join("\n\n");

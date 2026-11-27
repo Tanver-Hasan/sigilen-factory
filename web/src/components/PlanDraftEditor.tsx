@@ -1,10 +1,10 @@
 import { useAutoAnimate } from "@formkit/auto-animate/react";
 import { useState } from "react";
 
-type Subtask = { id?: string; title: string; labels?: string[]; depends_on?: string[]; body?: string };
+type Subtask = { id?: string; title: string; labels?: string[]; depends_on?: string[]; body?: string; existing_issue?: number | null };
 type Issue = { subtask: string | null; message: string };
 type Draft = {
-  epic: { title: string; body?: string; labels?: string[] };
+  epic: { title: string; body?: string; labels?: string[]; existing_issue?: number | null };
   subtasks: Subtask[];
   lint?: { errors?: Issue[]; warnings?: Issue[]; waves?: string[][] } | null;
   review?: { driver?: string; verdict?: string; issues?: Array<{ subtask?: string; problem?: string; fix?: string }>; revised?: boolean } | null;
@@ -17,11 +17,14 @@ export function PlanDraftEditor({
   disabled,
   onSaved,
   onRegenerate,
+  published = null,
 }: {
   draft: Draft;
   disabled: boolean;
   onSaved: (draft: Draft) => void;
   onRegenerate: (instruction: string) => void;
+  /** After publishing: the GitHub issue for each subtask. */
+  published?: { subtasks?: Array<{ id: string | null; number: number | null; url: string; title?: string }> } | null;
 }) {
   const [editing, setEditing] = useState<number | null>(null);
   const [form, setForm] = useState<Subtask | null>(null);
@@ -60,6 +63,17 @@ export function PlanDraftEditor({
 
   return (
     <div className="w-full basis-full space-y-2 rounded-xl border border-white/[0.07] bg-surface-1 p-2.5 text-[11px]">
+      {(() => {
+        const updates = draft.subtasks.filter((st) => st.existing_issue).length;
+        const creates = draft.subtasks.length - updates;
+        return (
+          <div className="text-[12px] font-semibold text-slate-200">
+            On approval: {creates} new issue{creates === 1 ? "" : "s"}
+            {updates > 0 ? `, ${updates} existing issue${updates === 1 ? "" : "s"} updated` : ""}
+            {draft.epic.existing_issue ? ` · epic: updates #${draft.epic.existing_issue}` : " · new epic"}
+          </div>
+        );
+      })()}
       <div className="flex flex-wrap items-center gap-2">
         <span className={`rounded px-1.5 py-0.5 font-semibold ${(lint.errors?.length ?? 0) > 0 ? "bg-rose-500/15 text-rose-200" : "bg-emerald-500/15 text-emerald-200"}`}>
           Checks: {(lint.errors?.length ?? 0) > 0 ? `${lint.errors!.length} problem(s)` : "passed"}
@@ -93,6 +107,16 @@ export function PlanDraftEditor({
                 />
                 <input
                   className="w-full rounded bg-black/30 px-2 py-1 text-slate-200"
+                  placeholder="Update existing issue # (leave empty to open a new issue)"
+                  inputMode="numeric"
+                  value={form.existing_issue ?? ""}
+                  onChange={(e) => {
+                    const n = Number(e.target.value.replace(/^#/, "").trim());
+                    setForm({ ...form, existing_issue: e.target.value.trim() && Number.isInteger(n) && n > 0 ? n : null });
+                  }}
+                />
+                <input
+                  className="w-full rounded bg-black/30 px-2 py-1 text-slate-200"
                   placeholder="depends on (e.g. S1, S2)"
                   value={(form.depends_on || []).join(", ")}
                   onChange={(e) => setForm({ ...form, depends_on: e.target.value.split(",").map((d) => d.trim()).filter(Boolean) })}
@@ -113,6 +137,13 @@ export function PlanDraftEditor({
                   <div className="font-semibold text-white">
                     {st.id} · {st.title}
                     {(st.depends_on?.length ?? 0) > 0 && <span className="ml-1 font-normal text-slate-400">(after {st.depends_on!.join(", ")})</span>}
+                    {st.existing_issue ? (
+                      <span className="ml-1.5 rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[11px] font-semibold text-amber-200">
+                        Updates #{st.existing_issue}
+                      </span>
+                    ) : (
+                      <span className="ml-1.5 rounded border border-white/10 bg-white/[0.04] px-1.5 py-0.5 text-[11px] font-normal text-slate-400">New issue</span>
+                    )}
                   </div>
                   <div className="flex shrink-0 gap-1 text-slate-300">
                     <button type="button" disabled={disabled || saving} title="Move up" onClick={() => move(idx, -1)}>↑</button>
@@ -126,6 +157,20 @@ export function PlanDraftEditor({
                     </button>
                   </div>
                 </div>
+                {(() => {
+                  const pub = published?.subtasks?.find((p) => p.id === st.id || p.title === st.title);
+                  return pub?.url ? (
+                    <a href={pub.url} target="_blank" rel="noreferrer" className="mt-0.5 inline-block font-mono text-[11px] font-semibold text-emerald-300 hover:underline">
+                      Published as #{pub.number} ↗
+                    </a>
+                  ) : null;
+                })()}
+                {st.body && (
+                  <details className="mt-1.5">
+                    <summary className="cursor-pointer text-[11px] text-slate-400 hover:text-slate-200">View full issue spec &amp; acceptance criteria</summary>
+                    <div className="mt-1.5 whitespace-pre-wrap rounded-lg bg-surface-1 p-2.5 text-[11px] leading-relaxed text-slate-300">{st.body}</div>
+                  </details>
+                )}
                 {issuesFor(st.id, lint.errors).map((i, k) => <div key={`e${k}`} className="text-rose-200">• {i.message}</div>)}
                 {issuesFor(st.id, lint.warnings).map((i, k) => <div key={`w${k}`} className="text-amber-200">• {i.message}</div>)}
                 {(review?.issues || []).filter((i) => i.subtask === st.id).map((i, k) => (

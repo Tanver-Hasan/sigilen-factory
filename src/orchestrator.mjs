@@ -410,7 +410,7 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
           issue,
           readinessWarnings: readiness.warnings,
           state,
-          logger,
+          logger: log,
         }).catch((err) => ({
           clarified: false,
           needsApproval: false,
@@ -1023,6 +1023,30 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
   }
 }
 
+/** Stages where an issue's PR is still open or its merge is not yet deployed. */
+export const OPEN_PR_STAGES = new Set(["pr_open", "ready_for_review", "merged", "monitoring_deploy"]);
+
+export function openPrWorkItems(state, repoFull) {
+  // A blocked issue whose PR is still open is still open work: it waits for a human, and new
+  // issues should not pile up behind it.
+  return (state?.listItems?.() || []).filter(
+    (it) =>
+      it.repo === repoFull &&
+      (OPEN_PR_STAGES.has(it.stage) || (it.stage === "blocked" && it.prNumber && !it.mergedAt && !it.closedAt))
+  );
+}
+
+/**
+ * How many issues may have an open or undeployed PR before new work waits. FACTORY_MAX_OPEN_PRS
+ * (0 = no limit); FACTORY_WAIT_FOR_PR_DEPLOY=true means 1; otherwise the configured concurrency.
+ */
+export function resolveWipLimit(concurrency) {
+  const raw = process.env.FACTORY_MAX_OPEN_PRS;
+  if (raw !== undefined && String(raw).trim() !== "") return Math.max(0, Math.floor(Number(raw)) || 0);
+  if (process.env.FACTORY_WAIT_FOR_PR_DEPLOY === "true") return 1;
+  return Math.max(1, Number(concurrency) || 1);
+}
+
 /**
  * Reorder the implementer chain by this repo's eval history (good outcomes, Wilson lower bound),
  * so the CLI that actually ships for this tier goes first. FACTORY_EVAL_ROUTING=false disables.
@@ -1466,15 +1490,19 @@ export async function runFactoryPass({
     "devin_review_pending",
     "devin_review_comments",
   ]);
-  const pendingPrs = shepherdOutcomes.filter((o) => blockingActions.has(o.action));
+  void blockingActions;
   const deployedIssues = shepherdOutcomes.filter((outcome) => outcome.action === "deployed");
-  if (waitForPrDeploy && pendingPrs.length > 0 && deployedIssues.length === 0) {
-    logger.info("factory_waiting_on_pr_deploy", {
-      repo: `${repoConfig.owner}/${repoConfig.name}`,
-      epic: epicNumber ?? null,
-      pending: pendingPrs.map((p) => ({ pr: p.pr, issue: p.issue, action: p.action })),
-    });
-    return { shepherdOutcomes, results: [] };
+  // Work-in-progress limit: issues whose PR is open, in review, or merged but not yet deployed
+  // take up room. New issues start only while there is room, so open PRs get merged and deployed
+  // before more work piles up behind them (FACTORY_MAX_OPEN_PRS; fixes for failed deploys bypass it).
+  const repoFullForWip = `${repoConfig.owner}/${repoConfig.name}`;
+  const openPrItems = openPrWorkItems(state, repoFullForWip);
+  const wipLimit = resolveWipLimit(concurrency);
+  const wipRoom = wipLimit === 0 ? Infinity : wipLimit - openPrItems.length;
+  if (!bypassDeployWait && wipRoom <= 0) {
+    const open = openPrItems.map((it) => ({ issue: it.issueNumber, pr: it.prNumber ?? null, stage: it.stage }));
+    logger.info("factory_waiting_on_open_prs", { repo: repoFullForWip, limit: wipLimit, open });
+    return { shepherdOutcomes, results: [], waitingOnOpenPrs: open, wipLimit };
   }
   if (deployedIssues.length > 0) {
     logger.info("factory_refill_after_deploy", {
@@ -1484,7 +1512,7 @@ export async function runFactoryPass({
   }
 
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
-  const maxParallel = Math.max(1, Number(concurrency) || 1);
+  const maxParallel = Math.max(1, Math.min(Number(concurrency) || 1, bypassDeployWait ? Infinity : wipRoom));
   let activeEpicNumber = epicNumber ?? null;
   const triedEpics = new Set(activeEpicNumber ? [activeEpicNumber] : []);
   const claimedIssueNumbers = new Set();

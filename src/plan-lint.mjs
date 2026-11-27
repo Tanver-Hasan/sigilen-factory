@@ -75,6 +75,18 @@ export function lintPlan(plan, { basePath = null, readiness = null } = {}) {
   for (const s of subtasks) {
     for (const dep of s.depends_on || []) if (!ids.includes(dep)) err(s.id, `Depends on unknown subtask ${dep}.`);
   }
+  // Existing issues to update must be real issue numbers, each used once.
+  const seenIssues = new Map();
+  const checkExisting = (owner, value) => {
+    if (value === undefined || value === null || value === "") return;
+    const n = Number(value);
+    if (!Number.isInteger(n) || n <= 0) return err(owner, `existing_issue must be an issue number (got ${JSON.stringify(value)}).`);
+    if (seenIssues.has(n)) return err(owner, `Issue #${n} is also updated by ${seenIssues.get(n) || "the epic"}.`);
+    seenIssues.set(n, owner);
+  };
+  checkExisting(null, plan?.epic?.existing_issue);
+  for (const s of subtasks) checkExisting(s.id, s.existing_issue);
+
   const closure = dependsClosure(subtasks);
   for (const [id, deps] of closure) if (deps.has("__cycle__") || deps.has(id)) err(id, "Dependency cycle.");
 

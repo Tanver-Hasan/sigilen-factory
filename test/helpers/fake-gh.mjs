@@ -8,6 +8,14 @@ const args = process.argv.slice(2);
 const fixture = JSON.parse(fs.readFileSync(process.env.FAKE_GH_FIXTURE, "utf8"));
 fs.appendFileSync(process.env.FAKE_GH_LOG, JSON.stringify(args) + "\\n");
 const out = (value) => process.stdout.write(typeof value === "string" ? value : JSON.stringify(value));
+const apiPath = args[0] === "api" ? args.find((a) => a.startsWith("repos/")) || "" : "";
+if (/actions\\/runs\\?head_sha=/.test(apiPath)) { out({ workflow_runs: fixture.ciRuns || [] }); process.exit(0); }
+if (/actions\\/runs\\/\\d+\\/jobs/.test(apiPath)) { out({ jobs: (fixture.ciJobs || {})[apiPath.match(/runs\\/(\\d+)\\/jobs/)[1]] || [] }); process.exit(0); }
+if (/actions\\/jobs\\/\\d+\\/logs/.test(apiPath)) {
+  const log = (fixture.jobLogs || {})[apiPath.match(/jobs\\/(\\d+)\\/logs/)[1]];
+  if (log === undefined) { process.stderr.write("log not found"); process.exit(1); }
+  out(log); process.exit(0);
+}
 if (args[0] === "pr" && args[1] === "list") out(fixture.prList || []);
 else if (args[0] === "api" && args[1] === "graphql") {
   const query = (args.find((a) => a.startsWith("query=")) || "");
@@ -23,7 +31,13 @@ else if (args[0] === "api" && /actions\\/runs/.test(args[1] || "")) out({ workfl
 else if (args[0] === "run" && args[1] === "view") out(fixture.runLog || "");
 else if (args[0] === "issue" && args[1] === "create") out("https://github.com/o/r/issues/999\\n");
 else if (args[0] === "pr" && args[1] === "create") out((fixture.createdPrUrl || "https://github.com/o/r/pull/77") + "\\n");
-else if (args[0] === "issue" && args[1] === "view") out({ comments: fixture.issueComments || [] });
+else if (args[0] === "issue" && args[1] === "view") {
+  const fields = args[args.indexOf("--json") + 1] || "";
+  out(/state/.test(fields) ? (fixture.issues || {})[args[2]] || null : { comments: fixture.issueComments || [] });
+}
+else if (args[0] === "issue" && args[1] === "edit" && args.includes("--body-file")) {
+  fs.appendFileSync(process.env.FAKE_GH_LOG, JSON.stringify(["__body__", args[2], fs.readFileSync(0, "utf8")]) + "\\n");
+}
 else if (args[0] === "issue" && args[1] === "list") out(fixture.issueList || []);
 `;
 

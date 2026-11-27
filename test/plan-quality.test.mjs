@@ -93,3 +93,45 @@ test("publishing is resumable: issues already created for this plan are reused, 
     fakeGh.restore();
   }
 });
+
+test("plans update existing issues in place (plan section + labels, title kept) instead of duplicating them", async () => {
+  const { mergePlanSection } = await import("../src/planner.mjs");
+  const fakeGh = installFakeGh({
+    issues: {
+      41: { number: 41, title: "Owner's title", body: "Owner's description.", state: "OPEN", url: "https://github.com/o/r/issues/41" },
+      42: { number: 42, title: "Old", body: "x", state: "CLOSED", url: "https://github.com/o/r/issues/42" },
+      50: { number: 50, title: "Existing epic", body: "Epic notes.", state: "OPEN", url: "https://github.com/o/r/issues/50" },
+    },
+  });
+  try {
+    const created = await publishPlanToGitHub({
+      repoConfig: { owner: "o", name: "r" },
+      plan: {
+        planId: "p2",
+        epic: { title: "E", existing_issue: 50 },
+        subtasks: [
+          { ...good("S1", ["src/a.ts"]), existing_issue: 41 },
+          { ...good("S2", ["src/b.ts"], ["S1"]), existing_issue: 42 },
+          good("S3", ["src/c.ts"], ["S1"]),
+        ],
+      },
+    });
+    const calls = fakeGh.calls();
+    const creates = calls.filter((c) => c[0] === "issue" && c[1] === "create");
+    assert.equal(creates.length, 1, "only S3 is a new issue; the epic and S1 are reused");
+    assert.ok(creates[0].join(" ").includes("- #41"), "S3's dependency points at the reused issue");
+    assert.equal(created.epic.number, 50);
+    assert.deepEqual(created.updated.sort(), [41, 50]);
+    assert.deepEqual(created.skipped, [{ id: "S2", number: 42, reason: "issue is closed" }]);
+    const body41 = calls.find((c) => c[0] === "__body__" && c[1] === "41")[2];
+    assert.match(body41, /^Owner's description\./, "the owner's text is kept first");
+    assert.match(body41, /<!-- factory-plan:p2:S1 -->\n## Plan \(Research & Plan\)/);
+    assert.ok(!calls.some((c) => c[0] === "issue" && c[1] === "edit" && c.includes("--title")), "titles are never changed");
+    assert.ok(calls.some((c) => c[0] === "issue" && c[1] === "edit" && c[2] === "41" && c.includes("--add-label")));
+    const twice = mergePlanSection(mergePlanSection("Notes", { planId: "a", key: "S1", text: "v1" }), { planId: "b", key: "S1", text: "v2" });
+    assert.equal((twice.match(/## Plan \(Research & Plan\)/g) || []).length, 1, "re-publishing replaces the section");
+    assert.match(twice, /v2/);
+  } finally {
+    fakeGh.restore();
+  }
+});

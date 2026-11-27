@@ -68,6 +68,9 @@ export function runCmd(command, args = [], options = {}) {
       env,
       shell,
       stdio: ["pipe", "pipe", "pipe"],
+      // Own process group (POSIX), so stop and timeout end the whole tree: agent CLIs start helpers
+      // (tools, MCP servers) that would otherwise keep running and hold the output pipe open.
+      detached: process.platform !== "win32",
     });
 
     const stdoutCapture = createOutputCapture(maxCaptureBytes);
@@ -85,19 +88,25 @@ export function runCmd(command, args = [], options = {}) {
       }
     };
 
-    const killChild = () => {
-      try {
-        child.kill("SIGTERM");
-        setTimeout(() => {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // already exited
-          }
-        }, 5000).unref();
-      } catch {
-        // already exited
+    const killTree = (sig) => {
+      if (process.platform === "win32") {
+        if (child.pid) spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" }).on("error", () => {});
+        return;
       }
+      try {
+        process.kill(-child.pid, sig);
+      } catch {
+        try {
+          child.kill(sig);
+        } catch {
+          // already exited
+        }
+      }
+    };
+
+    const killChild = () => {
+      killTree("SIGTERM");
+      setTimeout(() => killTree("SIGKILL"), 5000).unref();
     };
 
     const onAbort = () => {

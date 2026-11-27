@@ -38,3 +38,15 @@ test("runCmd returns small output byte-for-byte", async () => {
   });
   assert.equal(res.stdout, "héllo ✓");
 });
+
+test("stopping a command ends its whole process tree, so the run finishes promptly", async () => {
+  const { runCmd } = await import("../src/exec.mjs");
+  const controller = new AbortController();
+  const started = Date.now();
+  // The shell starts a long-running helper that inherits stdout, like a CLI starting an MCP server.
+  const pending = runCmd("sh", ["-c", "sleep 30 & sleep 30; echo never"], { signal: controller.signal, timeoutMs: 60_000 });
+  setTimeout(() => controller.abort(), 300);
+  const res = await pending;
+  assert.equal(res.aborted, true);
+  assert.ok(Date.now() - started < 4000, `finished in ${Date.now() - started}ms instead of waiting for the helper`);
+});

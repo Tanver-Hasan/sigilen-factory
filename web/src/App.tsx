@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useAutoAnimate } from "@formkit/auto-animate/react";
 import { flushSync } from "react-dom";
+import { ConversationList } from "./components/ConversationList";
 import { EvalQualityPanel } from "./components/EvalQualityPanel";
 import { PlanDraftEditor } from "./components/PlanDraftEditor";
 import { LeadTimePanel } from "./components/LeadTimePanel";
@@ -144,6 +145,7 @@ interface LiveWorker {
 
 interface StatusPayload {
   executionMode: string;
+  wip?: { limit: number; repo?: string; open: Array<{ issue: number; pr: number | null; stage: string; title: string }> };
   mergePolicy: string;
   focus?: { repo: string; epic: number | null; focusIssues: number[] };
   cron?: { enabled: boolean; direct: boolean; schedule: string; repo: string; epic: string };
@@ -727,7 +729,7 @@ export function App() {
         setPlannerPublished(data.published || data.created || null);
         flash(
           data.created?.epic?.number
-            ? `Approved & published Epic #${data.created.epic.number} with ${data.created.subtasks?.length ?? 0} subtasks`
+            ? `Published epic #${data.created.epic.number}: ${(data.created.subtasks?.length ?? 0) - (data.created.updated?.filter((n: number) => n !== data.created.epic.number).length ?? 0)} new, ${data.created.updated?.filter((n: number) => n !== data.created.epic.number).length ?? 0} updated${data.created.skipped?.length ? `, ${data.created.skipped.length} skipped (closed or missing)` : ""}`
             : "Plan published to GitHub"
         );
         // Refresh epics/status in background so the button unblocks immediately
@@ -1100,8 +1102,10 @@ export function App() {
     if (logIssueFilter !== "all" && String(l.issue ?? "") !== logIssueFilter) return false;
     return true;
   });
-  const trackedItems = [...(status?.items || [])].sort((a, b) =>
-    String(b.updatedAt || "").localeCompare(String(a.updatedAt || ""))
+  // Items that need you (blocked / waiting for approval) first, then most recently updated.
+  const needsYou = (stage: string) => stage === "blocked" || stage === "needs_owner_approval";
+  const trackedItems = [...(status?.items || [])].sort(
+    (a, b) => Number(needsYou(b.stage)) - Number(needsYou(a.stage)) || String(b.updatedAt || "").localeCompare(String(a.updatedAt || ""))
   );
   const isRunning = Boolean(status?.activeRun || liveWorkers.length > 0 || livePipelines.length > 0);
   const epicPct = plan?.epic?.progress?.percentCompleted ?? 0;
@@ -1517,6 +1521,65 @@ export function App() {
           {/* Top KPI Strip + Active Execution Pipelines (Build view only) */}
           {view === "backlog" && (
             <>
+              {status?.wip && status.wip.limit > 0 && status.wip.open.length >= status.wip.limit && (
+                <div role="status" className="rounded-2xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-[12px] text-amber-100">
+                  <div className="font-semibold">
+                    New work is waiting: {status.wip.open.length} PR{status.wip.open.length === 1 ? " is" : "s are"} still open or not yet
+                    deployed (limit {status.wip.limit}).
+                  </div>
+                  <div className="mt-1 flex flex-wrap gap-1.5">
+                    {status.wip.open.map((it) => (
+                      <a
+                        key={it.issue}
+                        href={it.pr && status?.wip?.repo ? `https://github.com/${status.wip.repo}/pull/${it.pr}` : undefined}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="rounded-md border border-amber-500/30 bg-black/20 px-2 py-0.5 font-mono text-[11px] text-amber-200 hover:text-white"
+                        title={it.title}
+                      >
+                        #{it.issue}
+                        {it.pr ? ` · PR #${it.pr}` : ""} · {it.stage.replaceAll("_", " ")}
+                      </a>
+                    ))}
+                  </div>
+                  {(() => {
+                    const blocked = status.wip.open.filter((it) => it.stage === "blocked");
+                    return blocked.length > 0 ? (
+                      <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                        <span className="text-[11px] text-amber-200/90">Blocked after fix attempts:</span>
+                        {blocked.map((it) => (
+                          <button
+                            key={`retry-${it.issue}`}
+                            type="button"
+                            className="btn"
+                            disabled={approvingIssue === it.issue}
+                            onClick={() => void handleApprove(it.issue, true)}
+                            title="Reset the fixer's attempts and work on this PR now"
+                          >
+                            Retry #{it.issue}
+                            {it.pr ? ` (PR #${it.pr})` : ""}
+                          </button>
+                        ))}
+                        {blocked.length > 1 && (
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={approvingIssue !== null}
+                            onClick={async () => {
+                              for (const [idx, it] of blocked.entries()) await handleApprove(it.issue, idx === blocked.length - 1);
+                            }}
+                          >
+                            Retry all {blocked.length}
+                          </button>
+                        )}
+                      </div>
+                    ) : null;
+                  })()}
+                  <div className="mt-1 text-[11px] text-amber-200/80">
+                    Merge or close them, retry the blocked ones (or raise FACTORY_MAX_OPEN_PRS) and the factory picks up the next issue.
+                  </div>
+                </div>
+              )}
               <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
                 {/* Multi-Epic Progress Card */}
                 <div className="panel-surface-interactive squircle rounded-2xl p-4">
@@ -1745,35 +1808,34 @@ export function App() {
                               <span className="min-w-0 truncate">{p.currentStep}</span>
                             </div>
 
-                            <div className="mt-3.5">
-                              <ol className="flex gap-1" aria-label="Pipeline progress">
-                                {stages.map((st, idx) => {
-                                  const state = idx < curIdx ? "done" : idx === curIdx ? "active" : "todo";
-                                  return (
-                                    <li
-                                      key={st.id}
-                                      title={st.label.replace(/^\d+\.\s*/, "")}
-                                      className={`h-1.5 flex-1 rounded-full transition-colors ${
-                                        state === "done" ? "bg-emerald-500/70" : state === "active" ? "active-gate-glow bg-emerald-300" : "bg-white/[0.08]"
-                                      }`}
-                                    >
-                                      <span className="sr-only">
-                                        {st.label.replace(/^\d+\.\s*/, "")}: {state === "done" ? "done" : state === "active" ? "in progress" : "not started"}
+                            {/* Every step by name, the current one highlighted; labels wrap instead of being cut off. */}
+                            <ol className="mt-3.5 flex flex-wrap gap-1.5" aria-label="Pipeline progress">
+                              {stages.map((st, idx) => {
+                                const isDone = idx < curIdx;
+                                const isActive = idx === curIdx;
+                                const cls = isActive
+                                  ? "active-gate-glow border-emerald-400/70 bg-emerald-500/20 text-emerald-100"
+                                  : isDone
+                                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300/90"
+                                    : "border-white/[0.07] bg-white/[0.02] text-slate-500";
+                                return (
+                                  <li
+                                    key={st.id}
+                                    aria-current={isActive ? "step" : undefined}
+                                    className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border px-2 py-1 text-[11px] font-semibold tracking-tight transition ${cls}`}
+                                  >
+                                    {isActive && (
+                                      <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
+                                        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                                        <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-300" />
                                       </span>
-                                    </li>
-                                  );
-                                })}
-                              </ol>
-                              <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px]">
-                                <span className="font-semibold text-emerald-200">
-                                  {curIdx >= 0 ? stages[curIdx].label.replace(/^\d+\.\s*/, "") : "Queued"}
-                                </span>
-                                <span className="truncate text-slate-500">
-                                  {curIdx >= 0 ? `Step ${curIdx + 1} of ${stages.length}` : `${stages.length} steps`}
-                                  {curIdx >= 0 && curIdx < stages.length - 1 ? ` · next: ${stages[curIdx + 1].label.replace(/^\d+\.\s*/, "")}` : ""}
-                                </span>
-                              </div>
-                            </div>
+                                    )}
+                                    {isDone && <span aria-hidden="true">✓</span>}
+                                    <span>{st.label}</span>
+                                  </li>
+                                );
+                              })}
+                            </ol>
 
                             {(p.reworkNote || (p.gateBDefects && p.gateBDefects.length > 0)) && (
                               <div className="mt-3 rounded-xl border border-amber-500/35 bg-amber-500/[0.08] p-3 text-xs">
@@ -2201,9 +2263,10 @@ export function App() {
                                       type="button"
                                       disabled={approvingIssue === it.issueNumber}
                                       onClick={() => void handleApprove(it.issueNumber, false)}
+                                      title={it.prNumber && it.stage === "blocked" ? "Reset the fixer's attempts; it works on the PR again on the next pass" : undefined}
                                       className="min-h-8 rounded-lg border border-white/15 bg-surface-3 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-surface-4 disabled:opacity-50"
                                     >
-                                      Approve &amp; Queue
+                                      {it.prNumber && it.stage === "blocked" ? "Retry on next pass" : "Approve & Queue"}
                                     </button>
                                     <button
                                       type="button"
@@ -2211,8 +2274,16 @@ export function App() {
                                       onClick={() => void handleApprove(it.issueNumber, true)}
                                       className="min-h-8 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
                                     >
-                                      Approve &amp; Run ({runDriver === "auto" ? "Auto" : runDriver})
+                                      {it.prNumber && it.stage === "blocked"
+                                        ? `Retry fixing PR #${it.prNumber} now`
+                                        : `Approve & Run (${runDriver === "auto" ? "Auto" : runDriver})`}
                                     </button>
+                                    {it.prNumber && it.stage === "blocked" && (
+                                      <p className="basis-full text-[11px] text-slate-400">
+                                        The PR fixer stopped after its fix attempts. Retrying resets them and works on PR #{it.prNumber} again
+                                        (it now reads the CI job logs and reproduces failures first). Instructions above are passed to it.
+                                      </p>
+                                    )}
                                   </>
                                 )}
                               </div>
@@ -2660,7 +2731,7 @@ export function App() {
                 <div className="mb-2 flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
                   {(() => {
                     const current = plannerThreads.find((t) => t.active);
-                    const btn = "btn";
+                    const btn = "btn lg:hidden";
                     return (
                       <div className="flex flex-wrap items-center gap-1.5">
                         <select
@@ -2668,7 +2739,7 @@ export function App() {
                           value={current?.id || ""}
                           disabled={plannerBusy || plannerThreads.length < 2}
                           onChange={(e) => void plannerThreadAction(`/api/planner/threads/${e.target.value}/open`, "POST")}
-                          className="select-control max-w-[18rem] truncate"
+                          className="select-control max-w-[18rem] truncate lg:hidden"
                         >
                           {plannerThreads.length === 0 && <option value="">New conversation</option>}
                           {plannerThreads.map((t) => (
@@ -2727,6 +2798,19 @@ export function App() {
                 </div>
               )}
               {plannerWorkspaceTab === "chat" && (
+                <div className="lg:grid lg:grid-cols-[15rem_minmax(0,1fr)] lg:gap-3">
+                  <ConversationList
+                    threads={plannerThreads}
+                    busy={plannerBusy}
+                    onNew={() => void plannerThreadAction("/api/planner/threads", "POST", { repo })}
+                    onOpen={(id) => void plannerThreadAction(`/api/planner/threads/${id}/open`, "POST")}
+                    onRename={(id, title) => void plannerThreadAction(`/api/planner/threads/${id}`, "PATCH", { title })}
+                    onDelete={(id, title) => {
+                      if (window.confirm(`Delete "${title}"? This cannot be undone.`)) {
+                        void plannerThreadAction(`/api/planner/threads/${id}`, "DELETE");
+                      }
+                    }}
+                  />
                 <PlannerSlackChat
                   repo={repo}
                   messages={plannerMessages}
@@ -2759,6 +2843,7 @@ export function App() {
                   draftSubtaskCount={plannerDraft?.subtasks?.length ?? 0}
                   onOpenDraftTab={() => setPlannerWorkspaceTab("plan")}
                 />
+                </div>
               )}
 
               {/* TAB 2: Full-Width Draft Plan Review & Human Approval Gate */}
@@ -2835,50 +2920,13 @@ export function App() {
 
                       <div className="factory-scroll flex-1 overflow-y-auto p-4 text-xs">
                         {plannerPreviewTab === "subtasks" && (
-                          <ul className="space-y-2.5" role="list">
-                            {(plannerDraft.subtasks || []).map((st, idx) => {
-                              const pub = plannerPublished?.subtasks?.find((p) => p.id === st.id || p.title === st.title);
-                              return (
-                                <li
-                                  key={`${st.id || idx}-${st.title}`}
-                                  className="rounded-xl border border-white/[0.08] bg-surface-2/90 p-3"
-                                >
-                                  <div className="flex items-start justify-between gap-2">
-                                    <div className="font-semibold text-slate-100">
-                                      <span className="mr-1.5 font-mono text-violet-300">{st.id || `S${idx + 1}`}</span>
-                                      {st.title}
-                                    </div>
-                                    {pub?.url && (
-                                      <a
-                                        href={pub.url}
-                                        target="_blank"
-                                        rel="noreferrer"
-                                        className="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] font-semibold text-emerald-300 hover:underline"
-                                      >
-                                        #{pub.number}
-                                        <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                                      </a>
-                                    )}
-                                  </div>
-                                  {st.depends_on && st.depends_on.length > 0 && (
-                                    <div className="mt-1 font-mono text-[11px] text-amber-300">
-                                      Depends on: {st.depends_on.join(", ")}
-                                    </div>
-                                  )}
-                                  {st.body && (
-                                    <details className="mt-2">
-                                      <summary className="cursor-pointer text-[11px] text-slate-400 hover:text-slate-200">
-                                        View full issue spec &amp; acceptance criteria
-                                      </summary>
-                                      <div className="mt-2 whitespace-pre-wrap rounded-lg bg-surface-1 p-2.5 text-[11px] text-slate-300">
-                                        {st.body}
-                                      </div>
-                                    </details>
-                                  )}
-                                </li>
-                              );
-                            })}
-                          </ul>
+                          <PlanDraftEditor
+                            draft={plannerDraft as never}
+                            disabled={plannerBusy || plannerPublishing || Boolean(plannerPublished?.epic)}
+                            onSaved={(draft) => setPlannerDraft(draft as never)}
+                            onRegenerate={(instruction) => void sendPlannerMessage(instruction)}
+                            published={plannerPublished as never}
+                          />
                         )}
                         {plannerPreviewTab === "intent" && (
                           <div className="whitespace-pre-wrap rounded-xl border border-white/[0.07] bg-surface-1 p-3.5 text-[11px] leading-relaxed text-slate-300">
@@ -2906,12 +2954,9 @@ export function App() {
                             <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
                           </a>
                         ) : (
-                          <PlanDraftEditor
-                            draft={plannerDraft as never}
-                            disabled={plannerBusy || plannerPublishing}
-                            onSaved={(draft) => setPlannerDraft(draft as never)}
-                            onRegenerate={(instruction) => void sendPlannerMessage(instruction)}
-                          />
+                          <span className="text-[11px] text-slate-400">
+                            Edit subtasks above, or ask in chat for bigger changes.
+                          </span>
                         )}
                         <button
                           type="button"

@@ -21,13 +21,15 @@ function withFakeGh(script) {
 test("fetchFailedRunLogs attaches the failed workflow log excerpt for CI fixers", async () => {
   const restore = withFakeGh(`
 if [ "$1" = "api" ]; then
-  echo '{"workflow_runs":[{"id":42,"name":"Verify","status":"completed","conclusion":"failure","html_url":"https://example.test/runs/42"}]}'
-elif [ "$1" = "run" ] && [ "$2" = "view" ]; then
-  echo "FAIL packages/api/src/auth.test.ts > rejects expired tokens"
+  case "$*" in
+    *"/jobs/"*"/logs"*) echo "FAIL packages/api/src/auth.test.ts > rejects expired tokens" ;;
+    *"/runs/42/jobs"*) echo '{"jobs":[{"id":420,"name":"Verify / Checks","conclusion":"failure","html_url":"https://example.test/job/420","steps":[{"name":"Test","conclusion":"failure"}]}]}' ;;
+    *) echo '{"workflow_runs":[{"id":42,"name":"Verify","status":"completed","conclusion":"failure","html_url":"https://example.test/runs/42"}]}' ;;
+  esac
 fi`);
   try {
     const logs = await fetchFailedRunLogs("o", "r", "abc123");
-    assert.match(logs, /Failed Workflow: Verify/);
+    assert.match(logs, /Failed job: Verify \/ Checks \(step: Test\)/);
     assert.match(logs, /rejects expired tokens/);
   } finally {
     restore();

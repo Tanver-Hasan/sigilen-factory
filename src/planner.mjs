@@ -4,7 +4,7 @@ import { renderPrompt } from "./config.mjs";
 import { invokeAgent } from "./drivers/index.mjs";
 import { plannerGuidance, recordPublishedPlan } from "./evals.mjs";
 import { extractFinalJson } from "./gates.mjs";
-import { createIssue, fetchRepoIssuesSnapshot, findIssuesByMarker, linkSubIssue } from "./github.mjs";
+import { createIssue, editIssueBody, editIssueLabels, fetchIssueForUpdate, fetchRepoIssuesSnapshot, findIssuesByMarker, linkSubIssue } from "./github.mjs";
 import { LessonsAndEvalsStore } from "./lessons.mjs";
 import { lintPlan } from "./plan-lint.mjs";
 import { sanitizeUntrustedText } from "./untrusted-text.mjs";
@@ -339,11 +339,22 @@ export async function publishPlanToGitHub({ repoConfig, plan, driver = "claude",
     .filter(Boolean)
     .join("");
 
-  created.epic = existing.get("epic") || await createIssue(repoConfig.owner, repoConfig.name, {
-    title: plan.epic.title,
-    body: epicBody,
-    labels: epicLabels,
-  });
+  created.updated = [];
+  created.skipped = [];
+  if (existing.get("epic")) {
+    created.epic = existing.get("epic");
+  } else if (plan.epic.existing_issue) {
+    const target = await updateIssueWithPlan(repoConfig, plan.epic.existing_issue, { planId, key: "epic", text: epicBody, labels: epicLabels });
+    if (target.skipped) throw new Error(`Cannot use #${plan.epic.existing_issue} as the epic: ${target.reason}.`);
+    created.epic = { number: target.number, url: target.url };
+    created.updated.push(target.number);
+  } else {
+    created.epic = await createIssue(repoConfig.owner, repoConfig.name, {
+      title: plan.epic.title,
+      body: epicBody,
+      labels: epicLabels,
+    });
+  }
   onProgress?.(created);
 
   const idToIssueNum = new Map();
@@ -365,6 +376,21 @@ export async function publishPlanToGitHub({ repoConfig, plan, driver = "claude",
     body += `\n\n${marker(key)}`;
 
     const reused = existing.get(key);
+    const labelsForIssue = Array.isArray(st.labels) ? st.labels : ["enhancement", "priority:P2"];
+    if (!reused && st.existing_issue) {
+      const target = await updateIssueWithPlan(repoConfig, st.existing_issue, { planId, key, text: body, labels: labelsForIssue });
+      if (target.skipped) {
+        created.skipped.push({ id: st.id || null, number: Number(st.existing_issue), reason: target.reason });
+        logger?.warn("planner_update_skipped", { issue: st.existing_issue, reason: target.reason });
+        continue;
+      }
+      if (st.id) idToIssueNum.set(st.id, target.number);
+      await linkSubIssue(repoConfig.owner, repoConfig.name, created.epic.number, target.number).catch(() => {});
+      created.updated.push(target.number);
+      created.subtasks.push({ id: st.id || null, number: target.number, title: target.title, url: target.url, updated: true });
+      onProgress?.(created);
+      continue;
+    }
     const issue = reused || await createIssue(repoConfig.owner, repoConfig.name, {
       title: st.title,
       body,
@@ -486,6 +512,7 @@ export async function runPlannerChatTurn({
     '  ]',
     '}',
     "```",
+    "4b. **Reuse open issues instead of duplicating them:** when an open issue in the GitHub snapshot already covers a subtask (or the epic), add `\"existing_issue\": <number>` to that subtask (or to `epic`). On approval the factory adds your plan to that issue, keeping its title and the owner's description, and links it to the epic, instead of opening a new issue. Say in your reply which issues you are reusing and why.",
     "5. If the owner is only asking research questions or exploring options, respond in crisp Markdown WITHOUT needing to emit the JSON block yet.",
     githubContext,
     groundingContext,
@@ -794,4 +821,23 @@ export async function refinePlan({ plan, basePath, plannerDriver, config, state,
     }
   }
   return { plan: current, lint, review };
+}
+
+const PLAN_SECTION_RE = /<!-- factory-plan:[^\s]+ -->\n## Plan \(Research & Plan\)[\s\S]*?<!-- \/factory-plan -->/;
+
+/** Add (or refresh) the plan section of an issue body; the owner's own text above it is kept. */
+export function mergePlanSection(originalBody, { planId, key, text }) {
+  const section = `<!-- factory-plan:${planId}:${key} -->\n## Plan (Research & Plan)\n\n${String(text).replace(/<!-- factory-plan:[^\s]+ -->/g, "").trim()}\n<!-- /factory-plan -->`;
+  const body = String(originalBody || "");
+  return PLAN_SECTION_RE.test(body) ? body.replace(PLAN_SECTION_RE, section) : `${body.trim()}\n\n${section}`.trim();
+}
+
+/** Update an open issue in place: plan section in the body and extra labels; its title is kept. */
+async function updateIssueWithPlan(repoConfig, issueNumber, { planId, key, text, labels = [] }) {
+  const current = await fetchIssueForUpdate(repoConfig.owner, repoConfig.name, issueNumber).catch(() => null);
+  if (!current?.number) return { skipped: true, reason: "issue not found" };
+  if (String(current.state).toUpperCase() !== "OPEN") return { skipped: true, reason: "issue is closed" };
+  await editIssueBody(repoConfig.owner, repoConfig.name, current.number, mergePlanSection(current.body, { planId, key, text }));
+  if (labels.length > 0) await editIssueLabels(repoConfig.owner, repoConfig.name, current.number, { add: labels }).catch(() => {});
+  return { number: current.number, url: current.url, title: current.title };
 }
