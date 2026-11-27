@@ -396,6 +396,23 @@ export function App() {
   const [shellBusy, setShellBusy] = useState(false);
   const [approvalNotes, setApprovalNotes] = useState<Record<number, string>>({});
   const [approvingIssue, setApprovingIssue] = useState<number | null>(null);
+  const [mergeDraft, setMergeDraft] = useState<{ issue: number; reason: string; busy?: boolean } | null>(null);
+  const [dialog, setDialog] = useState<{
+    title: string;
+    message?: string;
+    input?: string;
+    confirmLabel?: string;
+    danger?: boolean;
+    resolve: (value: string | boolean | null) => void;
+  } | null>(null);
+  const closeDialog = (value: string | boolean | null) => {
+    dialog?.resolve(value);
+    setDialog(null);
+  };
+  const confirmDialog = (title: string, opts: { message?: string; confirmLabel?: string; danger?: boolean } = {}) =>
+    new Promise<boolean>((resolve) => setDialog({ title, ...opts, resolve: (v) => resolve(v === true) }));
+  const promptDialog = (title: string, initial: string, opts: { message?: string; confirmLabel?: string } = {}) =>
+    new Promise<string | null>((resolve) => setDialog({ title, input: initial, ...opts, resolve: (v) => resolve(typeof v === "string" ? v : null) }));
   const [probingDrivers, setProbingDrivers] = useState(false);
   const [oauthSessions, setOauthSessions] = useState<
     Record<
@@ -657,7 +674,7 @@ export function App() {
 
   // One handler for both maintain buttons; filing issues on GitHub asks first.
   const runMaintainCheck = async (autoCreateIssues: boolean) => {
-    if (autoCreateIssues && !window.confirm("Run the production checks and open GitHub issues for any breach found?")) return;
+    if (autoCreateIssues && !(await confirmDialog("Run the production checks?", { message: "GitHub issues are opened for any breach found.", confirmLabel: "Run checks" }))) return;
     setMaintainBusy(true);
     try {
       const res = await fetch("/api/maintain/check", {
@@ -918,7 +935,7 @@ export function App() {
         .map((it: { issue: number; pr: number | null; stage: string }) => `#${it.issue}${it.pr ? ` (PR #${it.pr})` : ""}: ${String(it.stage).replaceAll("_", " ")}`)
         .join("\n");
       // The owner asked explicitly: explain the wait and let them start the next issue anyway.
-      if (window.confirm(`New work is waiting: ${data.open?.length ?? 0} PRs are open or not yet deployed (limit ${data.limit}).\n\n${list}\n\nStart the next issue anyway?`)) {
+      if (await confirmDialog("Start the next issue anyway?", { message: `New work is waiting: ${data.open?.length ?? 0} PRs are open or not yet deployed (limit ${data.limit}).\n\n${list}\n\nStart the next issue anyway?`, confirmLabel: "Start anyway" })) {
         await handleRunNext(true);
       } else {
         flash("Not started: waiting for open PRs (see the banner on the Build view)");
@@ -2323,28 +2340,54 @@ export function App() {
                             </div>
                           )}
 
+                          {mergeDraft?.issue === it.issueNumber && it.prNumber && (
+                            <form
+                              className="mt-3 rounded-lg border border-emerald-500/30 bg-emerald-500/[0.06] p-3"
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                setMergeDraft({ ...mergeDraft, busy: true });
+                                void fetch(`/api/issues/${it.issueNumber}/merge-anyway`, {
+                                  method: "POST",
+                                  headers: { "content-type": "application/json" },
+                                  body: JSON.stringify({ repo: it.repo, reason: mergeDraft.reason }),
+                                })
+                                  .then(async (res) => {
+                                    const data = await res.json().catch(() => ({}));
+                                    flash(res.ok ? `Merged PR #${it.prNumber}${data.followUp ? `; findings tracked in #${data.followUp}` : ""}` : data.error || "Merge failed");
+                                    setMergeDraft(res.ok ? null : { ...mergeDraft, busy: false });
+                                  })
+                                  .then(() => loadPlanAndStatus());
+                              }}
+                            >
+                              <label htmlFor={`merge-reason-${it.issueNumber}`} className="block text-xs font-semibold text-emerald-100">
+                                Merge PR #{it.prNumber} anyway
+                              </label>
+                              <p className="mt-0.5 text-[11px] text-slate-400">
+                                Open review threads get this reason and are resolved, the findings go into a follow-up issue, and branch protection still applies.
+                              </p>
+                              <textarea
+                                id={`merge-reason-${it.issueNumber}`}
+                                value={mergeDraft.reason}
+                                onChange={(e) => setMergeDraft({ ...mergeDraft, reason: e.target.value })}
+                                rows={2}
+                                className="mt-2 w-full rounded-md border border-white/10 bg-surface-2 px-2 py-1.5 text-xs text-slate-100"
+                              />
+                              <div className="mt-2 flex justify-end gap-2">
+                                <button type="button" className="btn" onClick={() => setMergeDraft(null)} disabled={mergeDraft.busy}>
+                                  Cancel
+                                </button>
+                                <button type="submit" className="btn btn-primary" disabled={mergeDraft.busy || !mergeDraft.reason.trim()}>
+                                  {mergeDraft.busy ? "Merging…" : `Merge PR #${it.prNumber}`}
+                                </button>
+                              </div>
+                            </form>
+                          )}
                           {!it.deferred && !["deployed", "completed"].includes(it.stage) && (
                             <div className="mt-3 flex justify-end gap-2">
                               {it.prNumber && ["blocked", "needs_owner_approval", "pr_open", "ready_for_review"].includes(it.stage) && (
                                 <button
                                   type="button"
-                                  onClick={() => {
-                                    const reason = window.prompt(
-                                      `Merge PR #${it.prNumber} anyway?\n\nOpen review threads get this reason and are resolved, the findings go into a follow-up issue, and branch protection still applies.`,
-                                      "Accepted as open questions; tracked in a follow-up issue."
-                                    );
-                                    if (reason === null) return;
-                                    void fetch(`/api/issues/${it.issueNumber}/merge-anyway`, {
-                                      method: "POST",
-                                      headers: { "content-type": "application/json" },
-                                      body: JSON.stringify({ repo: it.repo, reason }),
-                                    })
-                                      .then(async (res) => {
-                                        const data = await res.json().catch(() => ({}));
-                                        flash(res.ok ? `Merged PR #${it.prNumber}${data.followUp ? `; findings tracked in #${data.followUp}` : ""}` : data.error || "Merge failed");
-                                      })
-                                      .then(() => loadPlanAndStatus());
-                                  }}
+                                  onClick={() => setMergeDraft({ issue: it.issueNumber, reason: "Accepted as open questions; tracked in a follow-up issue." })}
                                   className="inline-flex min-h-8 items-center rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-1 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/20"
                                   title="Merge this PR despite open review findings"
                                 >
@@ -2610,7 +2653,7 @@ export function App() {
                     <button
                       type="button"
                       onClick={async () => {
-                        if (!window.confirm("Clear the recent log buffer for everyone viewing this factory?")) return;
+                        if (!(await confirmDialog("Clear the log buffer?", { message: "This clears the recent logs for everyone viewing this factory.", confirmLabel: "Clear logs", danger: true }))) return;
                         await fetch("/api/logs/clear", { method: "POST" });
                         await loadLogs();
                       }}
@@ -2915,8 +2958,8 @@ export function App() {
                             <button
                               type="button"
                               className={btn}
-                              onClick={() => {
-                                const title = window.prompt("Rename conversation", current.title);
+                              onClick={async () => {
+                                const title = await promptDialog("Rename conversation", current.title, { confirmLabel: "Rename" });
                                 if (title?.trim()) void plannerThreadAction(`/api/planner/threads/${current.id}`, "PATCH", { title });
                               }}
                             >
@@ -2926,8 +2969,8 @@ export function App() {
                               type="button"
                               className={`${btn} btn-danger`}
                               disabled={plannerBusy}
-                              onClick={() => {
-                                if (window.confirm(`Delete "${current.title}"? This cannot be undone.`)) {
+                              onClick={async () => {
+                                if (await confirmDialog(`Delete "${current.title}"?`, { message: "This cannot be undone.", confirmLabel: "Delete", danger: true })) {
                                   void plannerThreadAction(`/api/planner/threads/${current.id}`, "DELETE");
                                 }
                               }}
@@ -2962,8 +3005,8 @@ export function App() {
                     onNew={() => void plannerThreadAction("/api/planner/threads", "POST", { repo })}
                     onOpen={(id) => void plannerThreadAction(`/api/planner/threads/${id}/open`, "POST")}
                     onRename={(id, title) => void plannerThreadAction(`/api/planner/threads/${id}`, "PATCH", { title })}
-                    onDelete={(id, title) => {
-                      if (window.confirm(`Delete "${title}"? This cannot be undone.`)) {
+                    onDelete={async (id, title) => {
+                      if (await confirmDialog(`Delete "${title}"?`, { message: "This cannot be undone.", confirmLabel: "Delete", danger: true })) {
                         void plannerThreadAction(`/api/planner/threads/${id}`, "DELETE");
                       }
                     }}
@@ -4465,6 +4508,50 @@ export function App() {
           })}
         </div>
       </nav>
+      {dialog && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="app-dialog-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+          onKeyDown={(e) => e.key === "Escape" && closeDialog(null)}
+        >
+          <form
+            className="w-full max-w-md rounded-xl border border-white/10 bg-surface-1 p-4 shadow-2xl"
+            onSubmit={(e) => {
+              e.preventDefault();
+              closeDialog(dialog.input !== undefined ? dialog.input : true);
+            }}
+          >
+            <h2 id="app-dialog-title" className="text-sm font-semibold text-white">
+              {dialog.title}
+            </h2>
+            {dialog.message && <p className="mt-1.5 whitespace-pre-line text-xs text-slate-300">{dialog.message}</p>}
+            {dialog.input !== undefined && (
+              <input
+                autoFocus
+                aria-label={dialog.title}
+                value={dialog.input}
+                onChange={(e) => setDialog({ ...dialog, input: e.target.value })}
+                className="mt-3 w-full rounded-md border border-white/10 bg-surface-2 px-2 py-1.5 text-sm text-slate-100"
+              />
+            )}
+            <div className="mt-4 flex justify-end gap-2">
+              <button type="button" className="btn" onClick={() => closeDialog(null)}>
+                Cancel
+              </button>
+              <button
+                type="submit"
+                autoFocus={dialog.input === undefined}
+                disabled={dialog.input !== undefined && !dialog.input.trim()}
+                className={`btn ${dialog.danger ? "btn-danger" : "btn-primary"}`}
+              >
+                {dialog.confirmLabel || "OK"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }
