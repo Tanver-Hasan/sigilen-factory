@@ -138,9 +138,7 @@ export async function fetchEpicWithSubIssues(owner, name, epicNumber) {
  * Fetch open issues matching a label (used when running across a repo queue instead of one Epic).
  */
 export async function fetchSingleIssue(owner, name, issueNumber) {
-  const { stdout } = await ghRead(
-    "gh",
-    [
+  const { stdout } = await ghRead([
       "issue",
       "view",
       String(issueNumber),
@@ -163,9 +161,7 @@ export async function fetchSingleIssue(owner, name, issueNumber) {
 }
 
 export async function fetchOpenIssuesByLabel(owner, name, label) {
-  const { stdout } = await ghRead(
-    "gh",
-    [
+  const { stdout } = await ghRead([
       "issue",
       "list",
       "-R",

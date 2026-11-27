@@ -873,8 +873,25 @@ app.post("/api/run", async (c) => {
     epic?: number | string | null;
     maxSubtasks?: number;
     driver?: string;
+    ignoreWipLimit?: boolean;
   };
   const repoKey = body.repo || process.env.FACTORY_REPO || "VerifyX";
+  // Say why nothing would start (open PRs fill the limit), so the owner can decide to start anyway.
+  if (!body.ignoreWipLimit) {
+    const wipRepo = getRepoConfig(config, repoKey);
+    const open = openPrWorkItems(getSharedStateStore(), `${wipRepo.owner}/${wipRepo.name}`);
+    const limit = resolveWipLimit(config.runtime.concurrency || 2);
+    if (limit > 0 && open.length >= limit) {
+      return c.json(
+        {
+          error: "waiting_on_open_prs",
+          limit,
+          open: open.map((it: Record<string, any>) => ({ issue: it.issueNumber, pr: it.prNumber ?? null, stage: it.stage })),
+        },
+        409
+      );
+    }
+  }
   const epicNum = body.epic != null && body.epic !== "" ? Number.parseInt(String(body.epic), 10) : null;
   const maxSubtasks = Number.isFinite(Number(body.maxSubtasks))
     ? Math.max(1, Number(body.maxSubtasks))
@@ -923,6 +940,7 @@ app.post("/api/run", async (c) => {
         requireQueuedLabel: false,
         maxSubtasks,
         concurrency: 1,
+        ignoreWipLimit: Boolean(body.ignoreWipLimit),
         state,
         logger,
       });

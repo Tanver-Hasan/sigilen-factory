@@ -1390,7 +1390,7 @@ export async function runRollingWorkerPool({
  * @param {{
  *   config: any, repoConfig: any, epicNumber?: number | null, requireQueuedLabel?: boolean,
  *   maxSubtasks?: number, concurrency?: number, autoAdvanceEpic?: boolean, bypassDeployWait?: boolean,
- *   targetIssueNumber?: number | null, onEpicAdvance?: ((epicNumber: number, title: string) => void) | null,
+ *   targetIssueNumber?: number | null, ignoreWipLimit?: boolean, onEpicAdvance?: ((epicNumber: number, title: string) => void) | null,
  *   state: any, logger: any
  * }} params
  */
@@ -1404,6 +1404,7 @@ export async function runFactoryPass({
   autoAdvanceEpic = process.env.FACTORY_AUTO_ADVANCE_EPIC !== "false",
   bypassDeployWait = false,
   targetIssueNumber = null,
+  ignoreWipLimit = false,
   onEpicAdvance = null,
   state,
   logger,
@@ -1568,7 +1569,7 @@ export async function runFactoryPass({
   // before more work piles up behind them (FACTORY_MAX_OPEN_PRS; fixes for failed deploys bypass it).
   const repoFullForWip = `${repoConfig.owner}/${repoConfig.name}`;
   const openPrItems = openPrWorkItems(state, repoFullForWip);
-  const wipLimit = resolveWipLimit(concurrency);
+  const wipLimit = ignoreWipLimit ? 0 : resolveWipLimit(config?.runtime?.concurrency || concurrency);
   const wipRoom = wipLimit === 0 ? Infinity : wipLimit - openPrItems.length;
   if (!bypassDeployWait && wipRoom <= 0) {
     const open = openPrItems.map((it) => ({ issue: it.issueNumber, pr: it.prNumber ?? null, stage: it.stage }));

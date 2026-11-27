@@ -68,3 +68,31 @@ test("no new issue is picked up while open or undeployed PRs fill the work-in-pr
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Run Next's one-issue pass uses the factory's limit, and an explicit 'start anyway' skips it", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vf-wip2-"));
+  const fake = installFakeGh({ prList: [], deployRuns: [] });
+  const state = new StateStore(path.join(dir, "state.json"));
+  const silent = { info() {}, warn() {}, error() {}, debug() {}, child() { return silent; } };
+  const config = {
+    labels: { queued: "factory:queued", inProgress: "factory:in-progress", readyForReview: "factory:ready-for-review", blocked: "factory:blocked", needsApproval: "needs-owner-approval" },
+    mergePolicy: { mode: "manual" },
+    budgets: { maxFixRetries: 1, maxSubtasksPerRun: 1 },
+    runtime: { stateFile: path.join(dir, "state.json"), concurrency: 2, implementerDriver: "claude", implementerFailover: "", models: {} },
+  };
+  const pass = (extra) =>
+    withEnv({ FACTORY_MAX_OPEN_PRS: undefined, FACTORY_WAIT_FOR_PR_DEPLOY: undefined }, () =>
+      runFactoryPass({ config, repoConfig: { owner: "o", name: "r", defaultBranch: "main", requiredCiChecks: [] }, epicNumber: null, concurrency: 1, state, logger: silent, ...extra })
+    );
+  try {
+    state.upsertItem("o/r", 1, { repo: "o/r", stage: "blocked", prNumber: 101 });
+    assert.equal((await pass({})).waitingOnOpenPrs, undefined, "1 open PR, limit 2: room for one more even in a one-issue pass");
+    state.upsertItem("o/r", 2, { repo: "o/r", stage: "pr_open", prNumber: 102 });
+    assert.equal((await pass({})).waitingOnOpenPrs?.length, 2, "2 open PRs fill the limit");
+    assert.equal((await pass({ ignoreWipLimit: true })).waitingOnOpenPrs, undefined, "start anyway");
+  } finally {
+    state.close();
+    fake.restore();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

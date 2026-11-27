@@ -905,13 +905,25 @@ export function App() {
     }
   };
 
-  const handleRunNext = async () => {
+  const handleRunNext = async (ignoreWipLimit = false) => {
     const res = await fetch("/api/run", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ repo, epic: epic || null, maxSubtasks: 1, driver: runDriver }),
+      body: JSON.stringify({ repo, epic: epic || null, maxSubtasks: 1, driver: runDriver, ignoreWipLimit }),
     });
     const data = await res.json().catch(() => ({}));
+    if (res.status === 409 && data.error === "waiting_on_open_prs") {
+      const list = (data.open || [])
+        .map((it: { issue: number; pr: number | null; stage: string }) => `#${it.issue}${it.pr ? ` (PR #${it.pr})` : ""}: ${String(it.stage).replaceAll("_", " ")}`)
+        .join("\n");
+      // The owner asked explicitly: explain the wait and let them start the next issue anyway.
+      if (window.confirm(`New work is waiting: ${data.open?.length ?? 0} PRs are open or not yet deployed (limit ${data.limit}).\n\n${list}\n\nStart the next issue anyway?`)) {
+        await handleRunNext(true);
+      } else {
+        flash("Not started: waiting for open PRs (see the banner on the Build view)");
+      }
+      return;
+    }
     flash(res.ok ? `Started pass on ${repo}${epic ? ` #${epic}` : ""} (${runDriver})` : data.error || "Failed to start");
     await loadLiveStatus();
     void Promise.all([loadPlanAndStatus(), loadLogs()]);
@@ -1257,7 +1269,7 @@ export function App() {
             </button>
             <button
               type="button"
-              onClick={handleRunNext}
+              onClick={() => void handleRunNext()}
               disabled={slotsFull}
               className="inline-flex min-h-9 items-center gap-1 rounded-lg bg-gradient-to-r from-blue-600 to-indigo-600 px-3 py-1 text-xs font-semibold text-white shadow-sm ring-1 ring-white/15 disabled:opacity-45"
             >
@@ -1384,7 +1396,7 @@ export function App() {
               </button>
               <button
                 type="button"
-                onClick={handleRunNext}
+                onClick={() => void handleRunNext()}
                 disabled={slotsFull}
                 className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-gradient-to-r from-blue-600 to-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-[0_4px_16px_rgba(37,99,235,0.35)] ring-1 ring-white/15 transition hover:from-blue-500 hover:to-indigo-500 disabled:opacity-45"
               >

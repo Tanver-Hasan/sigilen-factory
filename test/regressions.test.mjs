@@ -78,3 +78,21 @@ test("the prompt's example JSON is never taken as the agent's answer", async () 
   assert.deepEqual(extractFinalJson(`${real}\n${template}`), { status: "completed", summary: "Added the endpoint" }, "a later echo does not hide the real answer");
   assert.equal(extractFinalJson('```json\n{"verdict": "PASS | FAIL", "summary": "x"}\n```'), null, "verifier template too");
 });
+
+test("GitHub reads used by Run Next and the coordinator call gh correctly (no-epic queue, single issue)", async () => {
+  const { fetchOpenIssuesByLabel, fetchSingleIssue } = await import("../src/github.mjs");
+  const restore = withFakeGh(`
+if [ "$1" = "issue" ] && [ "$2" = "list" ]; then
+  echo '[{"number":7,"title":"Queued","state":"OPEN","body":"b","labels":[{"name":"factory:queued"}]}]'
+elif [ "$1" = "issue" ] && [ "$2" = "view" ]; then
+  echo '{"number":7,"title":"Queued","state":"OPEN","body":"b","labels":[]}'
+fi`);
+  try {
+    const queued = await fetchOpenIssuesByLabel("o", "r", "factory:queued");
+    assert.equal(queued[0].number, 7);
+    const one = await fetchSingleIssue("o", "r", 7);
+    assert.equal(one?.number ?? one?.issue?.number, 7);
+  } finally {
+    restore();
+  }
+});
