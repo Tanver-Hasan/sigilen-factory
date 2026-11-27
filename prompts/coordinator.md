@@ -1,0 +1,32 @@
+# Coordinator — can these issues be built on main today?
+
+You coordinate the factory's queue for **{{REPO}}**. This checkout is the latest `{{BRANCH}}` ({{MAIN_SHA}}),
+read-only. For each queued issue below, decide **before anyone starts building it** whether it can be implemented
+on this code as it is now. Read the code; do not guess.
+
+For each issue decide:
+- `ready`: true when everything it builds on already exists on this branch.
+- `depends_on`: open issues (from the list below) that must land first because this issue builds on what they add
+  (a feature, table, flag, API, migration). Only real build dependencies, not mere topic overlap.
+- `missing_prerequisites`: work that must land first but that no open issue covers (title + body with files and
+  acceptance criteria). Keep it to what is truly missing.
+- `needs_decision`: a question only the owner can answer (a product or contract decision that blocks building);
+  empty when the issue is clear enough.
+- `notes`: one short sentence explaining the decision.
+
+## Queued issues to check
+{{ISSUES}}
+
+## All open issues (number — title)
+{{OPEN_ISSUES}}
+
+## Required Final Output
+End with one fenced JSON block:
+
+```json
+{
+  "issues": [
+    { "number": 1094, "ready": false, "depends_on": [1090], "missing_prerequisites": [], "needs_decision": "", "notes": "Builds on organizations from #1090, which is not on main." }
+  ]
+}
+```

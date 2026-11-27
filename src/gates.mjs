@@ -22,6 +22,33 @@ import {
  * Extract the last JSON block from model output (prefers fenced ```json ... ``` blocks).
  * Fails closed (returns null) if no valid JSON object is found.
  */
+// Criteria only a deployed system can show: live measurements, production metrics, real tenants.
+const POST_DEPLOY_HINT = /\b(measur\w*|latency|p\d{2}|throughput|in production|production (?:traffic|metrics|tenants?|data)|after (?:deploy\w*|release|rollout)|post-deploy\w*|live (?:traffic|tenants?|environment|users?|system)|real (?:tenants?|users?|traffic)|dashboards?|monitor\w*|staging|canary|load[- ]test\w*|benchmark\w*)\b/i;
+// Stricter: a measurement on a live system (safe to treat as after-deploy even if a verifier said FAIL).
+const LIVE_MEASUREMENT = /\b(measur\w+|benchmark\w*|load[- ]test\w*)\b/i;
+const LIVE_CONTEXT = /\b(production|tenants?|regions?|before and after|live|real|deployed|staging|canary)\b/i;
+
+export function isPostDeployCriterion(text) {
+  return POST_DEPLOY_HINT.test(String(text || ""));
+}
+
+export function isLiveMeasurementCriterion(text) {
+  const t = String(text || "");
+  return LIVE_MEASUREMENT.test(t) && LIVE_CONTEXT.test(t);
+}
+
+/**
+ * Criterion status: PASS, FAIL, or DEFERRED ("after deploy") for checks only a deployed system can show.
+ * DEFERRED is accepted only for such criteria (so code deliverables cannot be deferred), and a live
+ * measurement a verifier marked FAIL becomes DEFERRED, because no code change can produce it.
+ */
+export function criterionStatus(c) {
+  const st = String(c?.status || "").toUpperCase();
+  if (st === "PASS") return "PASS";
+  if (st === "DEFERRED") return isPostDeployCriterion(c?.criterion) ? "DEFERRED" : "FAIL";
+  return isLiveMeasurementCriterion(c?.criterion) ? "DEFERRED" : "FAIL";
+}
+
 /**
  * The example JSON from a prompt (echoed by a CLI, or copied by a model) is not an answer:
  * enum placeholders like "completed | already_completed | blocked" or the template's own wording.
@@ -88,10 +115,14 @@ export function validateVerifierVerdict(parsed) {
     };
   }
 
-  const criteria = Array.isArray(parsed.criteria) ? parsed.criteria : [];
+  const criteria = (Array.isArray(parsed.criteria) ? parsed.criteria : []).map((c) => {
+    const status = criterionStatus(c);
+    const wasDeferredByRule = status === "DEFERRED" && String(c?.status || "").toUpperCase() !== "DEFERRED";
+    return { ...c, status, ...(wasDeferredByRule ? { evidence: `After deploy (needs a live system): ${String(c?.evidence || "").trim()}`.trim() } : {}) };
+  });
   const defects = Array.isArray(parsed.defects) ? parsed.defects : [];
 
-  const hasFailedCriterion = criteria.some((c) => String(c?.status).toUpperCase() !== "PASS");
+  const hasFailedCriterion = criteria.some((c) => c.status === "FAIL");
   const hasSeriousDefect = defects.some((d) =>
     ["blocker", "major"].includes(String(d?.severity).toLowerCase())
   );
@@ -122,6 +153,7 @@ export function validateVerifierVerdict(parsed) {
     summary: summaryText,
     criteria,
     defects: normalizedDefects,
+    deferred: criteria.filter((c) => c.status === "DEFERRED").map((c) => ({ criterion: String(c.criterion || ""), evidence: String(c.evidence || "") })),
   };
 }
 
@@ -864,6 +896,9 @@ export function formatVerifierMarkdown(verdict, driver, model) {
     rows
       ? `| Acceptance Criterion | Status | Evidence |\n|---|---|---|\n${rows}`
       : "_No structured criteria table returned._",
+    (verdict?.deferred?.length ?? 0) > 0
+      ? `\n**After deploy** (needs a live system, not a code change; tracked as a post-deploy check):\n${verdict.deferred.map((d) => `- ${d.criterion}`).join("\n")}`
+      : "",
   ].join("\n");
 }
 

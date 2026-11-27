@@ -72,6 +72,50 @@ test("a PR whose only problem is merge conflicts is rebuilt on the latest main a
   }
 });
 
+test("a retried PR that conflicts and also fails CI is rebuilt on main instead of patched again", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vf-rebuild2-"));
+  const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, stdio: "pipe" }).toString();
+  git(tmp, "init", "-q", "--bare", "-b", "main", "origin.git");
+  const seed = path.join(tmp, "seed");
+  git(tmp, "clone", "-q", path.join(tmp, "origin.git"), seed);
+  fs.mkdirSync(path.join(seed, "src"));
+  fs.writeFileSync(path.join(seed, "src/a.ts"), "export const a = 1;\n");
+  git(seed, "add", "-A"); git(seed, "commit", "-q", "-m", "base"); git(seed, "push", "-q", "origin", "HEAD:main");
+  git(seed, "checkout", "-q", "-b", "factory/issue-301-x");
+  fs.writeFileSync(path.join(seed, "src/a.ts"), "export const a = 2;\n");
+  git(seed, "commit", "-q", "-am", "pr"); git(seed, "push", "-q", "origin", "factory/issue-301-x");
+  git(seed, "checkout", "-q", "main");
+  fs.writeFileSync(path.join(seed, "src/a.ts"), "export const a = 3;\n");
+  git(seed, "commit", "-q", "-am", "main"); git(seed, "push", "-q", "origin", "main");
+  git(tmp, "clone", "-q", path.join(tmp, "origin.git"), path.join(tmp, "r"));
+  const fake = installFakeGh({
+    prList: [{ number: 31, title: "X (#301)", headRefName: "factory/issue-301-x", url: "", labels: [] }],
+    prs: {
+      31: {
+        number: 31, url: "u", state: "OPEN", mergeable: "CONFLICTING", mergeStateStatus: "DIRTY", headRefName: "factory/issue-301-x", headRefOid: "sha31",
+        mergedAt: null, additions: 1, deletions: 1, changedFiles: 1, files: { nodes: [{ path: "src/a.ts" }] },
+        commits: { nodes: [{ commit: { statusCheckRollup: { state: "FAILURE", contexts: { nodes: [{ __typename: "CheckRun", name: "Verify / Checks", conclusion: "FAILURE", status: "COMPLETED" }] } } } }] },
+        reviewThreads: { nodes: [] }, reviews: { nodes: [] }, comments: { nodes: [] },
+      },
+    },
+  });
+  const state = new StateStore(path.join(tmp, "state.json"));
+  try {
+    state.upsertItem("o/r", 301, { repo: "o/r", stage: "pr_open", prNumber: 31, retriedByOwner: true, shepherdRetries: 0, verifierPassed: true, branch: "factory/issue-301-x", changedFiles: ["src/a.ts"], labels: [], devinReview: { headOid: "sha31", cleared: true } });
+    const outcomes = await shepherdOpenPrs({
+      config: { labels: { queued: "factory:queued", inProgress: "factory:in-progress", readyForReview: "factory:ready-for-review", blocked: "factory:blocked", needsApproval: "needs-owner-approval" }, mergePolicy: { mode: "manual" }, budgets: { maxFixRetries: 3 }, runtime: { stateFile: path.join(tmp, "state.json"), reposDir: tmp, worktreesDir: path.join(tmp, "wt") } },
+      repoConfig: { owner: "o", name: "r", defaultBranch: "main", requiredCiChecks: ["Verify / Checks"] },
+      state,
+      logger: silent,
+    });
+    assert.ok(outcomes.some((o) => o.pr === 31 && o.action === "rebuilt_on_main"), JSON.stringify(outcomes));
+  } finally {
+    state.close();
+    fake.restore();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test("review findings from recent PRs become Gate B's checklist", () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vf-checklist-"));
   try {

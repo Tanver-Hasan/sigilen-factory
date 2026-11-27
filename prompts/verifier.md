@@ -50,6 +50,13 @@ same kinds of mistakes and report any you find as defects, so they are fixed bef
    - If the feature changes user-visible behavior, verify the corresponding UI/console surfaces were updated (or clearly inapplicable).
 4. Look for subtle bugs, race conditions, missing error handling, or edge cases.
 
+## After-Deploy Criteria
+Some acceptance criteria can only be shown by a deployed system: live latency or throughput measurements, production
+metrics or dashboards, behaviour with real tenants or traffic. No code change can satisfy them before merge. Mark
+those `DEFERRED` (not `FAIL`) and say in `evidence` what to measure after deploy; they do not fail the verdict and
+become a post-deploy check. Never use `DEFERRED` for anything checkable in this repository (code, tests, docs,
+threat model, UI); those are `PASS` or `FAIL`.
+
 ## Required Final Output
 End your response with a single fenced JSON block matching this exact schema (no trailing commentary after it):
 
@@ -60,7 +67,7 @@ End your response with a single fenced JSON block matching this exact schema (no
   "criteria": [
     {
       "criterion": "Text of acceptance criterion",
-      "status": "PASS | FAIL",
+      "status": "PASS | FAIL | DEFERRED",
       "evidence": "path/to/file.ts:line or reason it failed"
     }
   ],

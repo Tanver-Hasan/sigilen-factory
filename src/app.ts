@@ -50,6 +50,7 @@ import { getLiveAgentsSnapshot, syncPipelinesWithTrackedItems } from "./drivers/
 import { closeIssue, commentOnIssue, editIssueLabels, fetchOpenEpics } from "./github.mjs";
 import { LessonsAndEvalsStore } from "./lessons.mjs";
 import { rulesSummary } from "./project-rules.mjs";
+import { coordinateQueue, coordinatorStatus } from "./coordinator.mjs";
 import { learnRules, openRulesPr } from "./rule-learning.mjs";
 import { ruleStoreFor } from "./rule-store.mjs";
 import { clearRecentLogs, createLogger, getIssueLogs, getRecentLogs } from "./logger.mjs";
@@ -650,6 +651,10 @@ app.get("/api/status", async (c) => {
     executionMode: config.runtime.executionMode,
     mergePolicy: config.mergePolicy.mode,
     directorModel: process.env.FLUE_DIRECTOR_MODEL || "factory-cli/auto",
+    coordinator: (() => {
+      const repoCfg = getRepoConfig(config, focus.repo || "VerifyX");
+      return { running: coordinatorRunning, ...(coordinatorStatus(config.runtime.stateFile, `${repoCfg.owner}/${repoCfg.name}`) || {}) };
+    })(),
     rules: (() => {
       try {
         return rulesSummary({ repoConfig: getRepoConfig(config, focus.repo || "VerifyX"), stateFile: config.runtime.stateFile });
@@ -1009,6 +1014,8 @@ async function submitOwnerApproval({
   state.upsertItem(repoFull, issueNumber, {
     stage: prevItem?.prNumber ? "pr_open" : "approved",
     shepherdRetries: 0,
+    // A retried PR that still conflicts is rebuilt on the latest main rather than patched again.
+    retriedByOwner: Boolean(prevItem?.prNumber),
     reason: "",
   });
   logger.info("owner_approval_submitted", { repo: repoFull, issue: issueNumber, triggerRun });
@@ -2741,6 +2748,28 @@ if (process.env.FACTORY_MAINTAIN_CRON_ENABLED !== "false") {
 }
 
 // Daily self-learning lessons consolidation cron (cleans noise, merges near-duplicates, decays stale rules)
+// Coordinator: check queued issues against the latest main before they are claimed (dependencies, gaps,
+// owner questions), so issues are not picked up only to be blocked half way.
+let coordinatorRunning = false;
+async function runCoordinator(reason: string) {
+  if (coordinatorRunning) return { started: false, reason: "already running" };
+  coordinatorRunning = true;
+  const config = loadConfig();
+  const repoConfig = getRepoConfig(config, getFocusTarget().repo);
+  void coordinateQueue({ config, repoConfig, state: getSharedStateStore(), logger: logger.child({ purpose: "coordinator", reason }) })
+    .catch((err) => logger.warn("coordinator_failed", { error: err instanceof Error ? err.message : String(err) }))
+    .finally(() => {
+      coordinatorRunning = false;
+    });
+  return { started: true };
+}
+if (process.env.FACTORY_COORDINATOR !== "false") {
+  new Cron(process.env.FACTORY_COORDINATOR_SCHEDULE || "*/30 * * * *", { protect: true }, () => {
+    void runCoordinator("schedule");
+  });
+}
+app.post("/api/coordinator/run", async (c) => c.json(await runCoordinator("manual"), 202));
+
 // Nightly: distil the day's findings into proposed rules (needs a few new findings; see FACTORY_RULE_LEARNING_MIN_FINDINGS).
 if (process.env.FACTORY_RULE_LEARNING_CRON !== "false") {
   new Cron(process.env.FACTORY_RULE_LEARNING_SCHEDULE || "30 3 * * *", { protect: true }, () => {

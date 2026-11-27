@@ -1006,6 +1006,9 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
       formatGateASummary(gateA),
       "",
       formatVerifierMarkdown(gateB.verdict, gateB.driver, gateB.model),
+      (gateB.verdict?.deferred?.length ?? 0) > 0
+        ? `\n### After deploy\nThese need a live system, so they are checked after this change deploys (the factory opens a post-deploy issue):\n${gateB.verdict.deferred.map((d) => `- [ ] ${d.criterion}`).join("\n")}`
+        : null,
     ]
       .filter((l) => l !== null && l !== undefined)
       .join("\n");
@@ -1035,6 +1038,7 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
     state.markStage(repoFull, issue.number, "prReadyAt");
     state.upsertItem(repoFull, issue.number, {
       stage: "pr_open",
+      deferredChecks: gateB.verdict?.deferred || [],
       draftPr: false,
       prNumber: pr.number,
       prUrl: pr.url,

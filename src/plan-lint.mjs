@@ -105,6 +105,11 @@ export function lintPlan(plan, { basePath = null, readiness = null } = {}) {
     const body = String(s.body || "");
     const criteria = (body.match(/^\s*[-*]\s*\[ \]\s+\S/gm) || []).length;
     if (!/acceptance criteria/i.test(body) || criteria < 2) err(s.id, "Needs an Acceptance criteria section with at least 2 testable `- [ ]` items.");
+    for (const line of body.split("\n").filter((l) => /^\s*- \[ \]/.test(l))) {
+      if (/\b(measur\w+|benchmark\w*|load[- ]test\w*)\b/i.test(line) && /\b(production|tenants?|regions?|before and after|live|real|deployed|staging|canary)\b/i.test(line)) {
+        warn(s.id, `"${line.replace(/^\s*- \[ \]\s*/, "").slice(0, 80)}" needs a live system; put it under an "After deploy" heading, not the acceptance criteria.`);
+      }
+    }
     const files = extractPlanFiles(body);
     filesById.set(s.id, files.map((f) => f.path));
     if (files.length === 0) err(s.id, "Names no files: list the exact files to change in backticks (mark new ones with (new)).");

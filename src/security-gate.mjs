@@ -327,7 +327,8 @@ export function combineSecurityVerdicts(reviews = []) {
     for (const c of criteria) {
       const key = String(c?.criterion || "").trim().toLowerCase();
       if (!key) continue;
-      const status = String(c?.status || "FAIL").toUpperCase() === "PASS" ? "PASS" : "FAIL";
+      const raw = String(c?.status || "FAIL").toUpperCase();
+      const status = raw === "PASS" || raw === "DEFERRED" ? raw : "FAIL";
       const evidence = `[${tag}] ${String(c?.evidence || "").trim()}`.trim();
       const prev = criteriaMap.get(key);
       if (!prev) {
@@ -335,7 +336,7 @@ export function combineSecurityVerdicts(reviews = []) {
       } else {
         criteriaMap.set(key, {
           criterion: prev.criterion,
-          status: prev.status === "PASS" && status === "PASS" ? "PASS" : "FAIL",
+          status: prev.status === "FAIL" || status === "FAIL" ? "FAIL" : prev.status === "DEFERRED" || status === "DEFERRED" ? "DEFERRED" : "PASS",
           evidence: `${prev.evidence}; ${evidence}`,
         });
       }
@@ -378,7 +379,7 @@ export function combineSecurityVerdicts(reviews = []) {
 
   const allPassed =
     reviewerSummaries.every((r) => r.passed) &&
-    ![...criteriaMap.values()].some((c) => c.status !== "PASS") &&
+    ![...criteriaMap.values()].some((c) => c.status === "FAIL") &&
     !mergedDefects.some((d) => ["blocker", "major"].includes(String(d?.severity || "").toLowerCase()));
 
   const breakdown = reviewerSummaries.map((r) => `${r.driver}/${r.model}: ${r.verdict}`).join(", ");
@@ -392,6 +393,7 @@ export function combineSecurityVerdicts(reviews = []) {
       ? `Combined ${reviewerSummaries.length}-LLM Security Verdict (${breakdown}). ${failNotes}`
       : `Combined ${reviewerSummaries.length}-LLM Security Verdict (${breakdown}).`,
     criteria: [...criteriaMap.values()],
+    deferred: [...criteriaMap.values()].filter((c) => c.status === "DEFERRED").map((c) => ({ criterion: String(c.criterion || ""), evidence: String(c.evidence || "") })),
     defects: mergedDefects,
     reviewers: reviewerSummaries,
   };

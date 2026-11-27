@@ -229,6 +229,7 @@ export async function tryResolveThreatModelConflict({
   worktreePath,
   baseBranch = "main",
   logger,
+  generatedFiles = [],
 }) {
   const fetchRes = await runCmd(
     "git",
@@ -264,10 +265,37 @@ export async function tryResolveThreatModelConflict({
     cwd: worktreePath,
     timeoutMs: 15_000,
   });
-  const conflictedFiles = unmergedRes.stdout
+  let conflictedFiles = unmergedRes.stdout
     .split(/\r?\n/)
     .map((f) => f.trim())
     .filter(Boolean);
+
+  // Generated files (e.g. a migrations bundle) conflict whenever both sides regenerate them: take main's
+  // version, re-run the repo's generator on the merged sources, and stage the result. No model involved.
+  const generators = new Map((generatedFiles || []).filter((g) => g?.path && g?.command).map((g) => [g.path, g.command]));
+  const generatedConflicts = conflictedFiles.filter((f) => generators.has(f));
+  const remaining = conflictedFiles.filter((f) => !generators.has(f));
+  if (generatedConflicts.length > 0 && remaining.every((f) => ALLOWED_CONFLICT_FILES.has(f))) {
+    for (const file of generatedConflicts) {
+      await runCmd("git", ["checkout", "--theirs", "--", file], { cwd: worktreePath });
+      const gen = await runCmd("bash", ["-c", generators.get(file)], { cwd: worktreePath, timeoutMs: 5 * 60_000 });
+      if (gen.code !== 0) {
+        await runCmd("git", ["merge", "--abort"], { cwd: worktreePath });
+        return { resolved: false, reason: `generator_failed:${file}:${String(gen.stderr || gen.stdout).slice(0, 200)}`, conflictedFiles };
+      }
+      await runCmd("git", ["add", "--", file], { cwd: worktreePath });
+    }
+    logger?.info?.("generated_files_regenerated", { files: generatedConflicts });
+    if (remaining.length === 0) {
+      const commitRes = await runCmd("git", ["commit", "--no-verify", "-m", `chore: merge origin/${baseBranch}; regenerate ${generatedConflicts.join(", ")}`], { cwd: worktreePath });
+      if (commitRes.code !== 0) {
+        await runCmd("git", ["merge", "--abort"], { cwd: worktreePath });
+        return { resolved: false, reason: "commit_failed", conflictedFiles };
+      }
+      return { resolved: true, method: "regenerated_generated_files", files: generatedConflicts };
+    }
+    conflictedFiles = remaining;
+  }
 
   if (
     conflictedFiles.length === 0 ||

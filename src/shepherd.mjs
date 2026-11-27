@@ -1,4 +1,6 @@
 import { runCmdOrThrow } from "./exec.mjs";
+import { currentMainSha, reproduceOnMain } from "./main-worktree.mjs";
+import { runDuePostDeployChecks } from "./post-deploy-checks.mjs";
 import { postBugbotStatus, projectRules } from "./project-rules.mjs";
 import path from "node:path";
 import { sendFactoryAlert } from "./alerts.mjs";
@@ -419,6 +421,7 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
           worktreePath: wt.worktreePath,
           baseBranch: repoConfig.defaultBranch || "main",
           logger: prLogger,
+          generatedFiles: repoConfig.generatedFiles || [],
         });
         if (conflictRes.resolved) {
           const pushRes = await runCmd("git", [...gitAuthArgs(), "push", "--no-verify", "origin", pr.headRefName], {
@@ -483,9 +486,14 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
       const retries = (saved?.shepherdRetries ?? 0) + 1;
       // A PR whose only problem is merge conflicts is rebuilt on the latest main once patching the
       // conflicts has failed (FACTORY_CONFLICT_REBUILD_AFTER attempts, default 1), not blocked after 3.
-      const onlyConflicts = pr.mergeable === "CONFLICTING" && ci.state !== "FAILURE" && totalUnresolvedFeedback === 0;
+      const conflicted = pr.mergeable === "CONFLICTING";
+      const onlyConflicts = conflicted && ci.state !== "FAILURE" && totalUnresolvedFeedback === 0;
       const rebuildAfter = Math.max(0, Number(process.env.FACTORY_CONFLICT_REBUILD_AFTER ?? 1));
-      if (onlyConflicts && ((saved?.conflictAttempts ?? 0) >= rebuildAfter || retries > config.budgets.maxFixRetries)) {
+      // Still conflicting after the deterministic resolver (threat model, generated files): rebuild on the latest
+      // main instead of patching a stale branch, once an attempt has failed, or straight away when the owner
+      // asked for a retry. Conflicts plus CI failures or review findings qualify too.
+      const failedAttempts = onlyConflicts ? (saved?.conflictAttempts ?? 0) : (saved?.shepherdRetries ?? 0);
+      if (conflicted && (saved?.retriedByOwner || failedAttempts >= rebuildAfter || retries > config.budgets.maxFixRetries)) {
         await rebuildPrOnFreshMain({ config, repoConfig, state, repoFull, issueNumber, pr, logger: prLogger });
         outcomes.push({ pr: pr.number, issue: issueNumber, action: "rebuilt_on_main" });
         continue;
@@ -921,8 +929,34 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
               issueNumber,
             });
           }
+          // A CI failure already known to happen on main: wait for main to change instead of fixing it here.
+          if (saved?.ciFailsOnMainSha) {
+            const mainSha = await currentMainSha(config, repoConfig).catch(() => "");
+            if (mainSha && mainSha === saved.ciFailsOnMainSha) {
+              outcomes.push({ pr: pr.number, issue: issueNumber, action: "ci_fails_on_main" });
+              continue;
+            }
+          }
           // Reproduce first: run the failing test files named in the CI log, in this worktree.
           const repro = await reproduceCiFailure({ config, repoConfig, wt, ciLogs });
+          if (repro.reproduced) {
+            // Does the same test fail on the latest main? Then this change did not cause it.
+            const onMain = await reproduceOnMain({ config, repoConfig, files: repro.files, reproduce: reproduceCiFailure }).catch(() => null);
+            if (onMain?.reproduced) {
+              if (saved?.ciFailsOnMainSha !== onMain.sha) {
+                const base = repoConfig.defaultBranch || "main";
+                await commentOnIssue(
+                  repoConfig.owner,
+                  repoConfig.name,
+                  issueNumber,
+                  `CI on PR #${pr.number} fails in \`${repro.command}\`, and the same test also fails on the latest \`${base}\` (${onMain.sha.slice(0, 9)}), so this change did not cause it. The factory is not spending fix attempts on it and checks again when \`${base}\` changes.`
+                ).catch(() => {});
+                state.upsertItem(repoFull, issueNumber, { ciFailsOnMainSha: onMain.sha });
+              }
+              outcomes.push({ pr: pr.number, issue: issueNumber, action: "ci_fails_on_main" });
+              continue;
+            }
+          }
           if (!repro.reproduced && !/```/.test(ciLogs)) {
             // Nothing to go on (no CI log, no local failure): ask a human now instead of guessing 3 times.
             const reason = `Factory PR #${pr.number}: CI failed (${ci.failedChecks.join(", ") || "checks failing"}) but no job log is available and the failure does not reproduce locally${repro.command ? ` (\`${repro.command}\` passes)` : ""}. Marking \`${config.labels.blocked}\` for human review.`;
@@ -1528,6 +1562,16 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
         ).catch(() => {});
         state.upsertItem(repoFull, item.issueNumber, { stage: "deployed" });
         state.markStage(repoFull, item.issueNumber, "deployedAt");
+        // After-deploy criteria: measured automatically once enough post-deploy traffic exists.
+        let autoAt = null;
+        if ((item.deferredChecks || []).length > 0 && process.env.FACTORY_POST_DEPLOY_CHECKS !== "false") {
+          const delayMin = Number(repoConfig.postDeploy?.delayMin) || 30;
+          autoAt = new Date(Date.now() + delayMin * 60_000).toISOString();
+          state.upsertItem(repoFull, item.issueNumber, {
+            postDeployCheck: { status: "pending", deployedAt: new Date().toISOString(), dueAt: autoAt },
+          });
+        }
+        await openPostDeployCheck({ config, repoConfig, state, item, logger, autoAt }).catch(() => {});
         updateIssuePipeline(repoFull, item.issueNumber, {
           phase: "deployed",
           currentStep: `PR #${item.prNumber} deployed and verified`,
@@ -1544,6 +1588,9 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
   }
 
   syncPipelinesWithTrackedItems(state.listItems?.() || []);
+  await runDuePostDeployChecks({ config, repoConfig, state, logger }).catch((err) =>
+    logger.warn("post_deploy_checks_failed", { error: err instanceof Error ? err.message : String(err) })
+  );
   await checkPostMergeQuality({ config, repoConfig, state, logger }).catch((err) =>
     logger.warn("eval_post_merge_check_failed", { repo: repoFull, error: err instanceof Error ? err.message : String(err) })
   );
@@ -1634,4 +1681,32 @@ async function rebuildPrOnFreshMain({ config, repoConfig, state, repoFull, issue
   }).catch(() => {});
   await commentOnIssue(repoConfig.owner, repoConfig.name, issueNumber, note).catch(() => {});
   logger?.info("shepherd_rebuild_on_main", { repo: repoFull, issue: issueNumber, closedPr: pr.number });
+}
+
+/**
+ * After-deploy acceptance criteria (live measurements and the like) become one issue for the owner once
+ * the change is live; it carries needs-owner-approval so the factory does not try to implement it.
+ */
+export async function openPostDeployCheck({ config, repoConfig, state, item, logger = null, autoAt = null }) {
+  const checks = Array.isArray(item?.deferredChecks) ? item.deferredChecks.filter((c) => c?.criterion) : [];
+  if (checks.length === 0 || item.postDeployIssue) return null;
+  const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+  const first = checks[0].criterion.replace(/\s+/g, " ").slice(0, 90);
+  const created = await createIssue(repoConfig.owner, repoConfig.name, {
+    title: `Post-deploy check for #${item.issueNumber}: ${first}${checks.length > 1 ? ` (+${checks.length - 1})` : ""}`,
+    body: [
+      `PR #${item.prNumber} for #${item.issueNumber} is deployed. These acceptance criteria need the live system, so the factory could not check them before merge:`,
+      "",
+      ...checks.map((c) => `- [ ] ${c.criterion}${c.evidence ? `\n  - ${c.evidence.replace(/\s+/g, " ").slice(0, 300)}` : ""}`),
+      "",
+      autoAt
+        ? `The factory measures these automatically after ${new Date(autoAt).toUTCString()} and posts the results here; this issue closes itself if they all pass. Anything it cannot measure (for example a missing test tenant) is left for you.`
+        : "Measure or verify them, note the results here, and close this issue.",
+    ].join("\n"),
+    labels: [config.labels.needsApproval],
+  });
+  state.upsertItem(repoFull, item.issueNumber, { postDeployIssue: created.number });
+  await commentOnIssue(repoConfig.owner, repoConfig.name, item.issueNumber, `Opened #${created.number} for the after-deploy checks (they need the live system).`).catch(() => {});
+  logger?.info?.("post_deploy_check_opened", { issue: item.issueNumber, followUp: created.number });
+  return created;
 }

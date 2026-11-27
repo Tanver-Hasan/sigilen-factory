@@ -120,6 +120,39 @@
       ],
       "requiredCiChecks": [
         "Verify / Checks"
+      ],
+      "postDeploy": {
+        "delayMin": 30,
+        "maxRequests": 60,
+        "testTenants": {
+          "apac": ""
+        },
+        "probes": [
+          {
+            "name": "/token (client credentials) on the APAC test tenant",
+            "tenant": "apac",
+            "url": "https://{tenant}.verifyx.tanver.xyz/token",
+            "method": "POST",
+            "requests": 20,
+            "auth": {
+              "grant": "client_credentials",
+              "clientIdEnv": "FACTORY_POSTDEPLOY_APAC_CLIENT_ID",
+              "clientSecretEnv": "FACTORY_POSTDEPLOY_APAC_CLIENT_SECRET"
+            }
+          }
+        ],
+        "cloudflare": {
+          "accountId": "",
+          "scripts": [
+            "verifyx-customer-auth"
+          ]
+        }
+      },
+      "generatedFiles": [
+        {
+          "path": "packages/control-plane/src/lib/tenant-migrations.generated.ts",
+          "command": "node scripts/generate-tenant-migrations.mjs"
+        }
       ]
     },
     "verifyx-agentd": {

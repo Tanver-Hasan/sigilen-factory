@@ -155,6 +155,7 @@ interface LiveWorker {
 interface StatusPayload {
   executionMode: string;
   rulesPending?: number;
+  coordinator?: { running?: boolean; checked?: number; waiting?: number; needDecision?: number; lastRun?: { at: string; checked: number; declared: number; created: number; decisions: number; error?: string } | null } | null;
   rules?: { projectRules: number; semgrepRules: number; pending: number; approved: number } | null;
   wip?: { limit: number; repo?: string; open: Array<{ issue: number; pr: number | null; stage: string; title: string }> };
   mergePolicy: string;
@@ -1613,6 +1614,27 @@ export function App() {
                   <div className="mt-1 text-[11px] text-amber-200/80">
                     Merge or close them, retry the blocked ones (or raise FACTORY_MAX_OPEN_PRS) and the factory picks up the next issue.
                   </div>
+                </div>
+              )}
+              {status?.coordinator && (
+                <div className="flex flex-wrap items-center gap-2 rounded-xl border border-white/[0.07] bg-surface-1 px-3.5 py-2 text-[12px] text-slate-300" role="status">
+                  <span className="font-semibold text-slate-200">Coordinator</span>
+                  <span className="text-slate-400">
+                    {status.coordinator.running
+                      ? "checking queued issues against main…"
+                      : status.coordinator.lastRun
+                        ? `last run ${new Date(status.coordinator.lastRun.at).toLocaleTimeString()}: ${status.coordinator.lastRun.checked} checked, ${status.coordinator.lastRun.declared} dependencies declared, ${status.coordinator.lastRun.created} prerequisites opened, ${status.coordinator.lastRun.decisions} questions for you${status.coordinator.lastRun.error ? ` (${status.coordinator.lastRun.error})` : ""}`
+                        : "not run yet"}
+                  </span>
+                  <span className="text-slate-500">· {status.coordinator.waiting ?? 0} waiting on prerequisites · {status.coordinator.needDecision ?? 0} need a decision</span>
+                  <button
+                    type="button"
+                    className="btn ml-auto"
+                    disabled={Boolean(status.coordinator.running)}
+                    onClick={() => void fetch("/api/coordinator/run", { method: "POST" }).then(() => flash("Coordinator started"))}
+                  >
+                    Check queue now
+                  </button>
                 </div>
               )}
               <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">

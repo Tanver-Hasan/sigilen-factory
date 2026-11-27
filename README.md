@@ -197,6 +197,42 @@ Set a **read-only** Cloudflare token (`CLOUDFLARE_READONLY_API_TOKEN` + `CLOUDFL
 - **Self-heal:** issues already blocked only because an open issue has not landed are converted to waiting the same
   way, once each.
 
+## Coordinator and autonomous PR decisions
+
+- **Coordinator** (every 30 minutes, `FACTORY_COORDINATOR_SCHEDULE`, or "Check queue now" on the Build view): a
+  read-only model on your CLIs checks up to 5 queued issues at a time against the latest `main` before anyone
+  claims them. Hidden dependencies are declared in the issue (`Depends on #N`, so the scheduler builds the
+  prerequisite first), missing prerequisites get their own issues, and product questions are raised as
+  `needs-owner-approval` up front. Issues are re-checked when `main` changes or after a day.
+- **Generated files** (`generatedFiles` per repo, e.g. VerifyX's tenant migrations bundle) are never hand-merged:
+  on a conflict the factory takes `main`'s version and re-runs the generator.
+- **Stale conflicted PRs are rebuilt** on the latest `main` once a patch attempt has failed, or straight away when
+  you retry one, even when they also fail CI or have review findings.
+- **CI failures that also happen on `main`** are recognised (the failing test is re-run on the latest `main`): the
+  factory says so on the issue and waits for `main` to change instead of spending fix attempts.
+
+## After-deploy acceptance criteria
+
+Some criteria can only be shown by a deployed system (for example "measured `/token` latency by region before and
+after for a new APAC tenant"). Gate B marks them **after deploy** instead of failing the change: they are listed in
+the PR under "After deploy", and once the change is deployed the factory opens one "Post-deploy check" issue for
+the owner (labelled `needs-owner-approval`, so the factory does not try to implement it). Only criteria a live
+system can show qualify; code, tests, docs and threat-model criteria still pass or fail, and real defects still go
+back to the fixer. Plan checks warn when a planned criterion needs a live system.
+
+**Measured automatically.** `postDeploy.delayMin` (default 30) minutes after the deploy, the factory measures the live
+system and a model judges each after-deploy criterion against the numbers (PASS / FAIL / INCONCLUSIVE). Results are
+posted on the post-deploy issue, which closes itself when everything passes. Configure per repo in
+`config/repos.json` → `postDeploy`:
+- `probes`: HTTPS requests to time (sequential, at most `maxRequests`), optionally with a client-credentials grant
+  whose secrets come from the environment (for example the `/token` endpoint of a test tenant);
+- `testTenants`: names of tenants the probes may use (for example `apac`);
+- `cloudflare`: account id and Worker scripts for before/after Worker timings per Cloudflare location, using a
+  read-only token in `FACTORY_CF_ANALYTICS_TOKEN`.
+Probes are read-only and timed from the factory host; regional numbers come from Cloudflare's analytics. Anything not
+configured is reported as missing, and that part stays on the issue for you. `FACTORY_POST_DEPLOY_CHECKS=false`
+turns it off.
+
 ## Rule checks (Semgrep)
 
 Gate A runs [Semgrep Community Edition](https://semgrep.dev) (LGPL-2.1, pinned in the worker image) on the
