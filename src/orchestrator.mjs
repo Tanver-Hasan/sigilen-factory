@@ -1234,6 +1234,13 @@ async function markBlocked(config, repoConfig, issueNumber, state, detail, baseS
     issueNumber,
     `### Factory Blocked\n\n${detail}\n\n_Worktree cleaned up; continuing with remaining unblocked subtasks._`
   );
+  if (config?.runtime?.stateFile) {
+    new LessonsAndEvalsStore(path.join(path.dirname(config.runtime.stateFile), "lessons.json")).addLesson(repoFull, {
+      source: "blocked",
+      rule: `Issue #${issueNumber} was blocked: ${String(detail || "").replace(/\s+/g, " ").slice(0, 300)}`,
+      issueNumber,
+    });
+  }
   state.upsertItem(repoFull, issueNumber, {
     stage: "blocked",
     reason: String(detail || "").slice(0, 4000),

@@ -1,4 +1,5 @@
 import { projectRules } from "./project-rules.mjs";
+import { recordRuleActivity, semgrepRuleIdsFromOutput, suppressedRuleIds } from "./rule-store.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { FACTORY_ROOT, renderPrompt } from "./config.mjs";
@@ -431,6 +432,9 @@ export async function runGateA({
           });
         }
       }
+      if (name === "semgrep-rules" && !passed) {
+        recordRuleActivity(config?.runtime?.stateFile, repoFull, "semgrep", semgrepRuleIdsFromOutput(out));
+      }
       if (name !== "install" || !passed) {
         results.push({
           name,
@@ -799,6 +803,13 @@ export async function runGateB({
   }
 
   const verdict = validateVerifierVerdict(parsed);
+  recordRuleActivity(
+    config?.runtime?.stateFile,
+    repoFull,
+    "gate_b",
+    (verdict.defects || []).map((d) => String(d?.rule || "").trim()).filter(Boolean)
+  );
+  recordRuleActivity(config?.runtime?.stateFile, repoFull, "suppressed", suppressedRuleIds(diffSummary?.diff), { dedupeKey: `${repoFull}#${issue.number}` });
   if (secReview.elevated) {
     auditLog.record({
       event: "gate_b_sec_verdict",

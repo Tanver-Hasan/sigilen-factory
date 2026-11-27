@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { FACTORY_ROOT } from "./config.mjs";
 import { LessonsAndEvalsStore } from "./lessons.mjs";
+import { approvedRulesMarkdown, ruleStoreFor } from "./rule-store.mjs";
 
 const clean = (text) =>
   String(text || "")
@@ -21,7 +22,19 @@ export function projectRules({ repoConfig, stateFile = null, worktreePath = null
   const curated = repoConfig?.name ? path.join(FACTORY_ROOT, "rules", "review", `${repoConfig.name}.md`) : null;
   if (curated && fs.existsSync(curated)) parts.push(fs.readFileSync(curated, "utf8").trim());
   const inRepo = worktreePath ? path.join(worktreePath, ".factory", "review-rules.md") : null;
-  if (inRepo && fs.existsSync(inRepo)) parts.push(fs.readFileSync(inRepo, "utf8").trim());
+  const repoText = inRepo && fs.existsSync(inRepo) ? fs.readFileSync(inRepo, "utf8").trim() : "";
+  if (repoText) parts.push(repoText);
+  if (stateFile && repoConfig?.owner) {
+    try {
+      const approved = approvedRulesMarkdown(ruleStoreFor(stateFile), `${repoConfig.owner}/${repoConfig.name}`)
+        .split("\n")
+        .filter((line) => !repoText || !line.startsWith("- **") || !repoText.includes(line.slice(4, line.indexOf("**", 4))))
+        .join("\n");
+      if (approved.includes("- **")) parts.push(approved);
+    } catch {
+      // no learned rules yet
+    }
+  }
   const learned = learnedRules(repoConfig, stateFile);
   if (learned) parts.push(learned);
   const text = parts.join("\n\n").trim();

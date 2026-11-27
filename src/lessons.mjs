@@ -99,6 +99,10 @@ export class LessonsAndEvalsStore {
     fs.renameSync(tmp, this.filePath);
   }
 
+  /**
+   * @param {string} repoFull
+   * @param {{ source?: string, rule: string, issueNumber?: number | null, packages?: string[] }} lesson
+   */
   addLesson(repoFull, { source, rule, issueNumber = null, packages = [] }) {
     const cleanRule = sanitizeLessonRule(rule);
     if (!cleanRule || cleanRule.length < 12) return null;

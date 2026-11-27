@@ -213,6 +213,15 @@ project rules, combined from three sources:
 - **The repo's own:** `.factory/review-rules.md` in the target repo, if present.
 - **Learned automatically:** findings from PR reviews, CI failures and Gate B that recur (seen at least twice)
   are added as rules on the next run.
+- **Learned, distilled and approved (Mission Control → Rules):** every night (`FACTORY_RULE_LEARNING_SCHEDULE`,
+  default 03:30), or on "Learn now", a model on your CLIs reads the new findings (PR reviews, CI failures with the
+  failing assertion, Gate A/B defects, reverts, follow-up fixes, blocked PRs, your Mission Control instructions)
+  and proposes a few general rules, each with why, bad/good examples, paths and severity. Where the mistake is a
+  code pattern it also drafts a Semgrep rule, kept only if it flags the bad example, passes the good one and
+  stays quiet on today's code. You approve, edit or reject; approved rules reach every agent immediately, and
+  "Open PR" commits them to the repo (`.factory/review-rules.md`, `.factory/semgrep/learned.yml`). The Rules
+  view also shows how often each rule fired (Semgrep hits, Gate B citations, `nosemgrep` silencing) and flags
+  noisy ones to retire.
 
 Gate B treats a change that breaks a rule as a defect, so it goes back to the fixer before the PR opens.
 Rules that can be checked mechanically belong in Semgrep (`rules/semgrep/`), above.

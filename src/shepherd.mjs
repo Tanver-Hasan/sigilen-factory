@@ -506,6 +506,7 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
           remove: [config.labels.inProgress],
         });
         await commentOnIssue(repoConfig.owner, repoConfig.name, issueNumber, blockReason);
+        lessonsStore?.addLesson(repoFull, { source: "blocked", rule: blockReason, issueNumber });
         state.upsertItem(repoFull, issueNumber, {
           stage: "blocked",
           shepherdRetries: retries,
@@ -911,7 +912,10 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
           if (ci.failedChecks.length > 0) {
             lessonsStore?.addLesson(repoFull, {
               source: "ci_failure",
-              rule: `CI failed on PR #${pr.number} after Gate A (${ci.failedChecks.join(", ")})`,
+              rule: `CI failed on PR #${pr.number} after Gate A (${ci.failedChecks.join(", ")})${(() => {
+                const line = String(ciLogs || "").split("\n").find((l) => /AssertionError|^\s*FAIL\s|error TS\d+|Error:/.test(l));
+                return line ? `: ${line.trim().slice(0, 240)}` : "";
+              })()}`,
               issueNumber,
             });
           }
@@ -1530,7 +1534,7 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
   }
 
   syncPipelinesWithTrackedItems(state.listItems?.() || []);
-  await checkPostMergeQuality({ repoConfig, state, logger }).catch((err) =>
+  await checkPostMergeQuality({ config, repoConfig, state, logger }).catch((err) =>
     logger.warn("eval_post_merge_check_failed", { repo: repoFull, error: err instanceof Error ? err.message : String(err) })
   );
   return outcomes;
@@ -1547,13 +1551,21 @@ function recordMergeOutcome(state, repoFull, issueNumber, mergedAt) {
 const lastPostMergeCheck = new Map();
 
 /** Every few hours: mark reverted attempts and follow-up fixes from recently merged PRs. */
-async function checkPostMergeQuality({ repoConfig, state, logger }) {
+async function checkPostMergeQuality({ config, repoConfig, state, logger }) {
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const everyMs = (Number(process.env.FACTORY_POST_MERGE_CHECK_HOURS) || 6) * 3_600_000;
   if (Date.now() - (lastPostMergeCheck.get(repoFull) || 0) < everyMs) return;
   lastPostMergeCheck.set(repoFull, Date.now());
-  const updates = applyPostMergeSignals(state, repoFull, await listRecentlyMergedPrs(repoConfig.owner, repoConfig.name));
+  const mergedPrs = await listRecentlyMergedPrs(repoConfig.owner, repoConfig.name);
+  const updates = applyPostMergeSignals(state, repoFull, mergedPrs);
   if (updates.length > 0) logger.info("eval_post_merge_signals", { repo: repoFull, updates: updates.length });
+  // Reverts and follow-up fixes are lessons too: what had to be undone or patched after merging.
+  const lessons = config?.runtime?.stateFile ? new LessonsAndEvalsStore(path.join(path.dirname(config.runtime.stateFile), "lessons.json")) : null;
+  const titleOf = (n) => mergedPrs.find((p) => p.number === n)?.title || "";
+  for (const u of updates) {
+    if (u.reverted) lessons?.addLesson(repoFull, { source: "revert", rule: `The change for #${u.issueNumber} was reverted by PR #${u.revertedBy}: ${titleOf(u.revertedBy)}`.slice(0, 400), issueNumber: u.issueNumber });
+    for (const n of u.followUpPrs || []) lessons?.addLesson(repoFull, { source: "follow_up", rule: `The change for #${u.issueNumber} needed follow-up fix PR #${n}: ${titleOf(n)}`.slice(0, 400), issueNumber: u.issueNumber });
+  }
 }
 
 /** CI failure excerpts for a commit, with the test-failure summary pulled out of long job logs. */

@@ -70,7 +70,8 @@ End your response with a single fenced JSON block matching this exact schema (no
       "file": "path/to/file.ts",
       "line": 42,
       "issue": "Clear description of the defect",
-      "required_fix": "Exact concrete change required"
+      "required_fix": "Exact concrete change required",
+      "rule": "Title of the project rule it breaks, if any (else empty)"
     }
   ]
 }

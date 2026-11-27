@@ -49,6 +49,8 @@ import {
 import { getLiveAgentsSnapshot, syncPipelinesWithTrackedItems } from "./drivers/stream-tracker.mjs";
 import { closeIssue, commentOnIssue, editIssueLabels, fetchOpenEpics } from "./github.mjs";
 import { LessonsAndEvalsStore } from "./lessons.mjs";
+import { learnRules, openRulesPr } from "./rule-learning.mjs";
+import { ruleStoreFor } from "./rule-store.mjs";
 import { clearRecentLogs, createLogger, getIssueLogs, getRecentLogs } from "./logger.mjs";
 import { loadControlBands, runMaintainCheck } from "./maintain.mjs";
 import {
@@ -647,6 +649,14 @@ app.get("/api/status", async (c) => {
     executionMode: config.runtime.executionMode,
     mergePolicy: config.mergePolicy.mode,
     directorModel: process.env.FLUE_DIRECTOR_MODEL || "factory-cli/auto",
+    rulesPending: (() => {
+      try {
+        const repoCfg = getRepoConfig(config, focus.repo || "VerifyX");
+        return ruleStoreFor(config.runtime.stateFile).list(`${repoCfg.owner}/${repoCfg.name}`).filter((p: { status: string }) => p.status === "pending").length;
+      } catch {
+        return 0;
+      }
+    })(),
     // Work-in-progress limit: new issues wait while this many PRs are open or awaiting deploy.
     wip: (() => {
       const repoCfg = getRepoConfig(config, focus.repo || "VerifyX");
@@ -737,6 +747,57 @@ app.get("/api/logs", (c) => {
 app.get("/api/pipelines/:issue/logs", (c) =>
   c.json({ logs: getIssueLogs(c.req.param("issue"), Number(c.req.query("limit")) || 400) })
 );
+
+// Learned rules: proposals from recent findings, approval, and a PR that commits them to the repo.
+const ruleLearning: { running: boolean; lastRunAt: string | null; lastResult: unknown } = { running: false, lastRunAt: null, lastResult: null };
+
+async function runRuleLearning(repoKey: string, reason: string) {
+  if (ruleLearning.running) return { started: false, reason: "a learning run is already in progress" };
+  const config = loadConfig();
+  const repoConfig = getRepoConfig(config, repoKey);
+  ruleLearning.running = true;
+  ruleLearning.lastRunAt = new Date().toISOString();
+  void learnRules({ config, repoConfig, state: getSharedStateStore(), logger: logger.child({ purpose: "rule_learning", reason }) })
+    .then((result) => {
+      ruleLearning.lastResult = result;
+    })
+    .catch((err) => {
+      ruleLearning.lastResult = { error: err instanceof Error ? err.message : String(err) };
+    })
+    .finally(() => {
+      ruleLearning.running = false;
+    });
+  return { started: true };
+}
+
+app.get("/api/rules", (c) => {
+  const config = loadConfig();
+  const repoConfig = getRepoConfig(config, c.req.query("repo") || getFocusTarget().repo);
+  const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+  const store = ruleStoreFor(config.runtime.stateFile);
+  return c.json({ repo: repoFull, proposals: store.list(repoFull), stats: store.stats(repoFull), learning: ruleLearning, since: store.cursor(repoFull) });
+});
+
+app.post("/api/rules/learn", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { repo?: string };
+  return c.json(await runRuleLearning(body.repo || getFocusTarget().repo, "manual"), 202);
+});
+
+app.post("/api/rules/pr", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { repo?: string };
+  const config = loadConfig();
+  try {
+    return c.json(await openRulesPr({ config, repoConfig: getRepoConfig(config, body.repo || getFocusTarget().repo) }));
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+  }
+});
+
+app.post("/api/rules/:id", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { status?: string; title?: string; rule?: string; paths?: string[]; severity?: string };
+  const updated = ruleStoreFor(loadConfig().runtime.stateFile).decide(c.req.param("id"), body as never);
+  return updated ? c.json(updated) : c.json({ error: "Unknown rule or status" }, 400);
+});
 
 app.post("/api/logs/clear", (c) => {
   clearRecentLogs();
@@ -924,6 +985,14 @@ async function submitOwnerApproval({
     : "### Owner Approval (via Mission Control)\n\nApproved to proceed.";
 
   await commentOnIssue(repoConfig.owner, repoConfig.name, issueNumber, body);
+  // The owner's instructions are a learning signal too (what the factory got wrong, how to do it).
+  if (comment.trim() && config.runtime.stateFile) {
+    new LessonsAndEvalsStore(path.join(path.dirname(config.runtime.stateFile), "lessons.json")).addLesson(`${repoConfig.owner}/${repoConfig.name}`, {
+      source: "owner_instruction",
+      rule: `Owner on #${issueNumber}: ${comment.trim().replace(/\s+/g, " ").slice(0, 400)}`,
+      issueNumber,
+    });
+  }
   await editIssueLabels(repoConfig.owner, repoConfig.name, issueNumber, {
     remove: [config.labels.needsApproval, config.labels.blocked],
   });
@@ -2664,6 +2733,13 @@ if (process.env.FACTORY_MAINTAIN_CRON_ENABLED !== "false") {
 }
 
 // Daily self-learning lessons consolidation cron (cleans noise, merges near-duplicates, decays stale rules)
+// Nightly: distil the day's findings into proposed rules (needs a few new findings; see FACTORY_RULE_LEARNING_MIN_FINDINGS).
+if (process.env.FACTORY_RULE_LEARNING_CRON !== "false") {
+  new Cron(process.env.FACTORY_RULE_LEARNING_SCHEDULE || "30 3 * * *", { protect: true }, () => {
+    void runRuleLearning(getFocusTarget().repo, "nightly").catch(() => {});
+  });
+}
+
 if (process.env.FACTORY_LESSONS_CONSOLIDATE_CRON !== "false") {
   new Cron(
     process.env.FACTORY_LESSONS_CONSOLIDATE_SCHEDULE || "0 3 * * *",

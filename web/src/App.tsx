@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import { useAutoAnimate } from "@formkit/auto-animate/react";
 import { flushSync } from "react-dom";
 import { ConversationList } from "./components/ConversationList";
+import { RulesView } from "./components/RulesView";
 import { EvalQualityPanel } from "./components/EvalQualityPanel";
 import { PlanDraftEditor } from "./components/PlanDraftEditor";
 import { LeadTimePanel } from "./components/LeadTimePanel";
@@ -24,6 +25,7 @@ import {
   Trash2,
   Workflow,
   Wrench,
+  BookCheck,
   X,
 } from "lucide-react";
 import { SdlcLiveDiagram } from "./components/SdlcLiveDiagram";
@@ -32,7 +34,7 @@ import { ReadableDetails } from "./components/ReadableDetails";
 import { SecurityCenterView } from "./components/SecurityCenterView";
 import { getModelContextWindow } from "./components/model-meta";
 
-type ViewId = "overview" | "backlog" | "agents" | "planner" | "sdlc" | "security" | "subscriptions" | "shell" | "capabilities";
+type ViewId = "overview" | "backlog" | "agents" | "planner" | "sdlc" | "security" | "subscriptions" | "shell" | "capabilities" | "rules";
 
 interface EpicSummary {
   number: number;
@@ -145,6 +147,7 @@ interface LiveWorker {
 
 interface StatusPayload {
   executionMode: string;
+  rulesPending?: number;
   wip?: { limit: number; repo?: string; open: Array<{ issue: number; pr: number | null; stage: string; title: string }> };
   mergePolicy: string;
   focus?: { repo: string; epic: number | null; focusIssues: number[] };
@@ -1113,6 +1116,7 @@ export function App() {
     { id: "subscriptions", label: "Subscriptions", icon: Cpu, count: Object.keys(status?.models || {}).length || 4 },
     { id: "shell", label: "Agent Shell", icon: Terminal, count: shellMessages.length },
     { id: "capabilities", label: "Skills & MCP", icon: Wrench, count: (status?.skills?.length ?? 0) + (status?.mcp?.length ?? 0) },
+    { id: "rules", label: "Rules", icon: BookCheck, count: status?.rulesPending ?? 0 },
   ] as const;
   const logIssues = Array.from(
     new Set(logs.map((l) => (l.issue != null ? String(l.issue) : null)).filter((x): x is string => Boolean(x)))
@@ -3727,6 +3731,7 @@ export function App() {
           )}
 
           {/* VIEW 8: SKILLS & MCP SERVERS */}
+          {view === "rules" && <RulesView repo={repo} />}
           {view === "capabilities" && (
             <div className="grid grid-cols-1 gap-5 xl:grid-cols-2">
               <section className="panel-surface squircle rounded-2xl p-5">
