@@ -172,6 +172,16 @@ export function extractFailureSummary(rawOutput, maxChars = 5000) {
   return `${summaryBlock}\n\n${tailBlock}`.slice(0, maxChars);
 }
 
+export function isInfraGateFailure(text = "") {
+  const s = String(text || "");
+  return (
+    /\b(?:SIGKILL|SIGTERM|ENOMEM|EAGAIN|ECONNRESET|ETIMEDOUT|EAI_AGAIN)\b/i.test(s) ||
+    /failed to create new OS thread|JavaScript heap out of memory|fatal error: runtime: out of memory|pthread_create failed|Killed\s*$/im.test(
+      s
+    )
+  );
+}
+
 /**
  * Gate A: Deterministic local checks mirroring `.github/workflows/verify.yml`
  * (or repo-specific checks for agentd/playground/www). Zero LLM tokens spent.
@@ -186,6 +196,8 @@ export async function runGateA({
   logger,
   cycle = 1,
   sandboxRunner = runInSandbox,
+  extraEnv = null,
+  _lowConcurrencyRetry = false,
 }) {
   const results = [];
 
@@ -392,6 +404,7 @@ export async function runGateA({
     baseRepoPath,
     shellCmd: scriptLines.join("\n"),
     readOnly: false,
+    extraEnv,
     timeoutMs: 25 * 60 * 1000,
     onStdoutLine: handleBatchLine,
   });
@@ -418,6 +431,37 @@ export async function runGateA({
         failed.output = extractFailureSummary(`${failed.output}\n${batchRes.stderr}`, 5000);
       }
     }
+
+    // Self-healing infra classifier: if Gate A died from OOM/SIGTERM/EAGAIN/thread-limit,
+    // automatically retry once at workspace_concurrency=1 without burning Fixer LLM tokens!
+    const failedStep = results.find((r) => !r.passed);
+    if (
+      !_lowConcurrencyRetry &&
+      isInfraGateFailure(`${failedStep?.output || ""}\n${batchRes.stderr || ""}`)
+    ) {
+      logger?.warn("gate_a_infra_auto_retry", {
+        issue: issue.number,
+        check: failedStep?.name || activeCheckName || "gate-a-batch",
+      });
+      return runGateA({
+        config,
+        repoConfig,
+        issue,
+        worktreePath,
+        baseRepoPath,
+        changedFiles,
+        logger,
+        cycle,
+        sandboxRunner,
+        extraEnv: {
+          npm_config_workspace_concurrency: "1",
+          VITEST_MAX_WORKERS: "1",
+          GOMAXPROCS: "2",
+        },
+        _lowConcurrencyRetry: true,
+      });
+    }
+
     return { passed: false, results };
   }
 

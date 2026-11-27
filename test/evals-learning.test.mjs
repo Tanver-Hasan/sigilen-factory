@@ -4,12 +4,13 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { selectDistributedDrivers } from "../src/drivers/index.mjs";
-import { extractFailureSummary } from "../src/gates.mjs";
+import { extractFailureSummary, isInfraGateFailure } from "../src/gates.mjs";
 import {
   extractLessonMetadata,
   LessonsAndEvalsStore,
   sanitizeLessonRule,
 } from "../src/lessons.mjs";
+import { selectAutoUnblockCandidates } from "../src/orchestrator.mjs";
 
 test("sanitizeLessonRule strips ANSI codes and reviewer tags", () => {
   const cleaned = sanitizeLessonRule(
@@ -124,5 +125,29 @@ test("extractFailureSummary strips ANSI codes, ignores JSON logs, and surfaces f
   assert.match(out, /vp test packages\/management\/src\/route-gates\.test\.ts/);
   assert.match(out, /listClientNames is not a function/);
   assert.equal(out.includes('"event":"noise"'), false);
+});
+
+test("isInfraGateFailure detects OOM/SIGTERM/thread crashes and ignores normal test failures", () => {
+  assert.equal(isInfraGateFailure("fatal error: runtime: out of memory"), true);
+  assert.equal(isInfraGateFailure("failed to create new OS thread (EAGAIN)"), true);
+  assert.equal(isInfraGateFailure("AssertionError: expected 200 to equal 500"), false);
+});
+
+test("selectAutoUnblockCandidates retries once when main advances and skips gate-integrity blocks", () => {
+  const fakeState = {
+    listItems: () => [
+      { repo: "Tanver-Hasan/VerifyX", issueNumber: 1144, stage: "blocked", reason: "affected-test failed", blockedBaseSha: "aaa111", autoUnblockCount: 0 },
+      { repo: "Tanver-Hasan/VerifyX", issueNumber: 1162, stage: "blocked", reason: "gate-integrity: Forbidden gate/config files", blockedBaseSha: "aaa111", autoUnblockCount: 0 },
+      { repo: "Tanver-Hasan/VerifyX", issueNumber: 1150, stage: "blocked", reason: "affected-test failed", blockedBaseSha: "aaa111", autoUnblockCount: 1 },
+    ],
+  };
+
+  const hits = selectAutoUnblockCandidates({
+    repoFull: "Tanver-Hasan/VerifyX",
+    state: fakeState,
+    currentMainSha: "bbb222",
+  });
+  assert.deepEqual(hits.map((h) => h.item.issueNumber), [1144]);
+  assert.equal(hits[0].trigger, "main_advanced");
 });
 

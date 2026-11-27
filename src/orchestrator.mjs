@@ -37,6 +37,7 @@ import {
   extractFinalJson,
   formatGateASummary,
   formatVerifierMarkdown,
+  isInfraGateFailure,
   runGateA,
   runGateB,
 } from "./gates.mjs";
@@ -555,11 +556,16 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
           currentStep: `Gate A failed (${failedStep?.name || "check"}) — fixer retry ${fixAttempt}`,
         });
 
+        const priorAttempts = Array.isArray(state.getItem(repoFull, issue.number)?.priorFixAttempts)
+          ? [...state.getItem(repoFull, issue.number).priorFixAttempts]
+          : [];
         const fixPrompt = renderPrompt("fixer", {
           ISSUE_NUMBER: issue.number,
           ISSUE_TITLE: issue.title,
           FAILURE_STAGE: `Gate A (${failedStep?.name || "checks"})`,
           FAILURE_DETAILS: failedStep?.output || "Unknown Gate A failure",
+          PREVIOUS_ATTEMPTS:
+            priorAttempts.length > 0 ? priorAttempts.join("\n") : "(none — first attempt)",
           ISSUE_BODY: issue.body || "",
         });
 
@@ -590,6 +596,19 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
           state.upsertItem(repoFull, issue.number, { stage: "paused_rate_limit" });
           return { status: "rate_limited", issue: issue.number };
         }
+
+        const parsedFix = extractFinalJson(fixRes.stdout || "");
+        const fixSummary = String(
+          parsedFix?.summary || (fixRes.stdout || "").trim().slice(-240) || "Attempted fix"
+        )
+          .replace(/\s+/g, " ")
+          .slice(0, 260);
+        priorAttempts.push(
+          `- [Gate A ${failedStep?.name || "check"} · attempt ${fixAttempt + 1} (${fixRes.driver || "fixer"})]: ${fixSummary}`
+        );
+        state.upsertItem(repoFull, issue.number, {
+          priorFixAttempts: priorAttempts.slice(-5),
+        });
       }
 
       if (!gateAPassed) {
@@ -707,11 +726,16 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
         gateBDefects: defectHighlights,
       });
 
+      const priorReworkAttempts = Array.isArray(state.getItem(repoFull, issue.number)?.priorFixAttempts)
+        ? [...state.getItem(repoFull, issue.number).priorFixAttempts]
+        : [];
       const reworkPrompt = renderPrompt("fixer", {
         ISSUE_NUMBER: issue.number,
         ISSUE_TITLE: issue.title,
         FAILURE_STAGE: "Gate B (Independent Verifier)",
         FAILURE_DETAILS: JSON.stringify(gateB.verdict, null, 2),
+        PREVIOUS_ATTEMPTS:
+          priorReworkAttempts.length > 0 ? priorReworkAttempts.join("\n") : "(none — first attempt)",
         ISSUE_BODY: issue.body || "",
       });
 
@@ -742,6 +766,19 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
         state.upsertItem(repoFull, issue.number, { stage: "paused_rate_limit" });
         return { status: "rate_limited", issue: issue.number };
       }
+
+      const parsedRework = extractFinalJson(reworkRes.stdout || "");
+      const reworkSummary = String(
+        parsedRework?.summary || (reworkRes.stdout || "").trim().slice(-240) || "Attempted rework"
+      )
+        .replace(/\s+/g, " ")
+        .slice(0, 260);
+      priorReworkAttempts.push(
+        `- [Gate B rework · cycle ${verifyCycle} (${reworkRes.driver || "fixer"})]: ${reworkSummary}`
+      );
+      state.upsertItem(repoFull, issue.number, {
+        priorFixAttempts: priorReworkAttempts.slice(-5),
+      });
     }
 
     // Both Gate A and Gate B passed -> commit, push, open PR!
@@ -811,7 +848,42 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
   }
 }
 
-async function markBlocked(config, repoConfig, issueNumber, state, detail) {
+/**
+ * Self-healing blocked-item selector:
+ * Automatically re-queues at most ONCE (`autoUnblockCount < 1`) when new commits land on
+ * `main` (e.g. a broken shared test stub was fixed) OR after 2h for transient infra blocks,
+ * while never auto-unblocking policy/approval blocks (`gate-integrity`, `needs_owner_approval`).
+ */
+export function selectAutoUnblockCandidates({
+  repoFull,
+  state,
+  currentMainSha = "",
+  nowMs = Date.now(),
+  maxAutoUnblocks = 1,
+}) {
+  const out = [];
+  for (const item of state?.listItems?.() || []) {
+    if (repoFull && item.repo !== repoFull) continue;
+    if (item.stage !== "blocked" || item.deferred) continue;
+    if ((item.autoUnblockCount || 0) >= maxAutoUnblocks) continue;
+    const reason = String(item.reason || "");
+    if (/gate-integrity|Forbidden gate\/config|needs_owner_approval/i.test(reason)) continue;
+
+    const mainAdvanced =
+      Boolean(currentMainSha) &&
+      Boolean(item.blockedBaseSha) &&
+      currentMainSha !== item.blockedBaseSha;
+    const updatedMs = Date.parse(item.updatedAt || "") || 0;
+    const transientCooled = isInfraGateFailure(reason) && updatedMs > 0 && nowMs - updatedMs >= 2 * 60 * 60 * 1000;
+
+    if (mainAdvanced || transientCooled) {
+      out.push({ item, trigger: mainAdvanced ? "main_advanced" : "transient_infra_retry" });
+    }
+  }
+  return out;
+}
+
+async function markBlocked(config, repoConfig, issueNumber, state, detail, baseSha = "") {
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const item = state.getItem(repoFull, issueNumber);
   await editIssueLabels(repoConfig.owner, repoConfig.name, issueNumber, {
@@ -824,7 +896,12 @@ async function markBlocked(config, repoConfig, issueNumber, state, detail) {
     issueNumber,
     `### Factory Blocked\n\n${detail}\n\n_Worktree cleaned up; continuing with remaining unblocked subtasks._`
   );
-  state.upsertItem(repoFull, issueNumber, { stage: "blocked", reason: String(detail || "").slice(0, 4000) });
+  state.upsertItem(repoFull, issueNumber, {
+    stage: "blocked",
+    reason: String(detail || "").slice(0, 4000),
+    blockedBaseSha: baseSha || item?.blockedBaseSha || "",
+    autoUnblockCount: item?.autoUnblockCount || 0,
+  });
   try {
     const lessonsStore = new LessonsAndEvalsStore(
       path.join(path.dirname(config.runtime.stateFile), "lessons.json")
@@ -1008,6 +1085,42 @@ export async function runFactoryPass({
 
   const shepherdOutcomes = await shepherdOpenPrs({ config, repoConfig, state, logger });
   syncPipelinesWithTrackedItems(state.listItems?.() || []);
+
+  // Self-healing watchdog: auto-unblock eligible blocked items once after main advances or transient infra cooldown
+  if (process.env.FACTORY_SELF_HEAL_BLOCKED !== "false") {
+    try {
+      const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+      const baseRepoDir = path.join(config.runtime.reposDir, repoConfig.name);
+      let currentMainSha = "";
+      if (config.runtime.reposDir) {
+        const { runCmd } = await import("./exec.mjs");
+        const shaRes = await runCmd(
+          "git",
+          ["rev-parse", `origin/${repoConfig.defaultBranch || "main"}`],
+          { cwd: baseRepoDir, timeoutMs: 10_000 }
+        ).catch(() => null);
+        if (shaRes?.code === 0) currentMainSha = String(shaRes.stdout || "").trim();
+      }
+      const unblockList = selectAutoUnblockCandidates({ repoFull, state, currentMainSha });
+      for (const { item, trigger } of unblockList) {
+        await editIssueLabels(repoConfig.owner, repoConfig.name, item.issueNumber, {
+          remove: [config.labels.blocked],
+        }).catch(() => {});
+        state.upsertItem(repoFull, item.issueNumber, {
+          stage: "implementing",
+          autoUnblockCount: (item.autoUnblockCount || 0) + 1,
+          reason: "",
+        });
+        logger.info("self_heal_auto_unblock_blocked_item", {
+          repo: repoFull,
+          issue: item.issueNumber,
+          trigger,
+        });
+      }
+    } catch {
+      // Non-fatal self-heal sweep
+    }
+  }
 
   // If a code/config deploy failure auto-filed a P0 remediation issue, immediately auto-start fixing it
   const deployFixOutcome = shepherdOutcomes.find(

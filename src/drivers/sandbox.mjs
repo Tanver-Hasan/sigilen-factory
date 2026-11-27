@@ -112,6 +112,7 @@ export async function runInSandbox({
   stdin = null,
   readOnly = false,
   allowGithubCli = false,
+  extraEnv = null,
   timeoutMs = 35 * 60 * 1000,
   shellCmd = null,
   onStdoutLine = null,
@@ -121,7 +122,7 @@ export async function runInSandbox({
   if (runtime.executionMode !== "docker") {
     // In local/K8s Pod mode, avoid leaking Flue Director's ANTHROPIC_API_KEY into Claude Code CLI
     // unless WORKER_ANTHROPIC_API_KEY was explicitly set.
-    const childEnv = { ...process.env };
+    const childEnv = { ...process.env, ...(extraEnv && typeof extraEnv === "object" ? extraEnv : {}) };
     if (childEnv.WORKER_ANTHROPIC_API_KEY) {
       childEnv.ANTHROPIC_API_KEY = childEnv.WORKER_ANTHROPIC_API_KEY;
     } else if (command === "claude") {
@@ -211,6 +212,9 @@ export async function runInSandbox({
     "npm_config_workspace_concurrency=2",
     "-e",
     "VITEST_MAX_WORKERS=2",
+    ...(extraEnv && typeof extraEnv === "object"
+      ? Object.entries(extraEnv).flatMap(([k, v]) => ["-e", `${k}=${v}`])
+      : []),
     "-e",
     "XDG_CACHE_HOME=/cache/xdg",
     "-e",
