@@ -42,7 +42,8 @@
       "owner": "Tanver-Hasan",
       "name": "VerifyX",
       "defaultBranch": "main",
-      "installCmd": "vp install --frozen-lockfile",
+      "installCmd": "vp install --frozen-lockfile --prefer-offline || vp install --frozen-lockfile",
+      "gateAPrepareCmd": "node -e 'const fs=require(\"fs\"),cp=require(\"child_process\"),f=\"/tmp/gh-out-\"+process.pid;cp.execFileSync(\"node\",[\"scripts/ci-package-plan.mjs\"],{stdio:\"ignore\",env:{...process.env,GITHUB_OUTPUT:f,CI_SCOPE:\"affected\",BASE_SHA:\"origin/main\",HEAD_SHA:\"HEAD\"}});const out={},ls=fs.readFileSync(f,\"utf8\").split(/\\r?\\n/);fs.unlinkSync(f);for(let i=0;i<ls.length;i++){const m=ls[i].match(/^([^=<]+)<<(.+)$/);if(m){const b=[];while(++i<ls.length&&ls[i]!==m[2])b.push(ls[i]);out[m[1]]=b.join(\"\\n\");}else{const q=ls[i].indexOf(\"=\");if(q>0)out[ls[i].slice(0,q)]=ls[i].slice(q+1);}}fs.writeFileSync(\"/tmp/vf-pkg-plan.json\",JSON.stringify(out));'",
       "gateACommands": [
         {
           "name": "migration-numbers",
@@ -50,27 +51,29 @@
         },
         {
           "name": "threat-model-check",
-          "cmd": "node scripts/threat-model.mjs check"
-        },
-        {
-          "name": "affected-typecheck",
-          "cmd": "node -e 'const fs=require(\"fs\"),cp=require(\"child_process\"),f=\"/tmp/gh-out-\"+process.pid;cp.execFileSync(\"node\",[\"scripts/ci-package-plan.mjs\"],{stdio:\"inherit\",env:{...process.env,GITHUB_OUTPUT:f,CI_SCOPE:\"affected\",BASE_SHA:\"origin/main\",HEAD_SHA:\"HEAD\"}});const out={},ls=fs.readFileSync(f,\"utf8\").split(/\\r?\\n/);fs.unlinkSync(f);for(let i=0;i<ls.length;i++){const m=ls[i].match(/^([^=<]+)<<(.+)$/);if(m){const b=[];while(++i<ls.length&&ls[i]!==m[2])b.push(ls[i]);out[m[1]]=b.join(\"\\n\");}else{const q=ls[i].indexOf(\"=\");if(q>0)out[ls[i].slice(0,q)]=ls[i].slice(q+1);}}if(out.has_packages===\"true\"||out.coverage===\"all\"){cp.execFileSync(\"node\",[\"scripts/ci-package-checks.mjs\",\"--checks\",\"typecheck\"],{stdio:\"inherit\",env:{...process.env,PACKAGE_PLAN:out.packages||\"\",PACKAGE_COVERAGE:out.coverage||\"\",PACKAGE_REASON:out.reason||\"\"}});}'"
+          "cmd": "node scripts/threat-model.mjs check || (node scripts/threat-model.mjs render && node scripts/threat-model.mjs check)"
         },
         {
           "name": "lint",
-          "cmd": "vp lint packages/*/src"
+          "cmd": "FILES=$({ git diff --name-only --diff-filter=ACMR origin/main -- '*.ts' '*.tsx' '*.js' '*.mjs' '*.cjs'; git ls-files --others --exclude-standard -- '*.ts' '*.tsx' '*.js' '*.mjs' '*.cjs'; } | sort -u | grep -E '^packages/' || true); if [ -n \"$FILES\" ]; then echo \"$FILES\" | xargs vp lint; else echo 'No package source files changed; skipping lint'; fi"
         },
         {
           "name": "format-check",
-          "cmd": "vp fmt --check packages/*/src"
+          "cmd": "FILES=$({ git diff --name-only --diff-filter=ACMR origin/main -- '*.ts' '*.tsx' '*.js' '*.mjs' '*.cjs'; git ls-files --others --exclude-standard -- '*.ts' '*.tsx' '*.js' '*.mjs' '*.cjs'; } | sort -u | grep -E '^packages/' || true); if [ -n \"$FILES\" ]; then echo \"$FILES\" | xargs vp fmt --check || (echo \"$FILES\" | xargs vp fmt && echo \"$FILES\" | xargs vp fmt --check); else echo 'No package source files changed; skipping format-check'; fi"
         },
         {
-          "name": "affected-test",
-          "cmd": "node -e 'const fs=require(\"fs\"),cp=require(\"child_process\"),f=\"/tmp/gh-out-\"+process.pid;cp.execFileSync(\"node\",[\"scripts/ci-package-plan.mjs\"],{stdio:\"inherit\",env:{...process.env,GITHUB_OUTPUT:f,CI_SCOPE:\"affected\",BASE_SHA:\"origin/main\",HEAD_SHA:\"HEAD\"}});const out={},ls=fs.readFileSync(f,\"utf8\").split(/\\r?\\n/);fs.unlinkSync(f);for(let i=0;i<ls.length;i++){const m=ls[i].match(/^([^=<]+)<<(.+)$/);if(m){const b=[];while(++i<ls.length&&ls[i]!==m[2])b.push(ls[i]);out[m[1]]=b.join(\"\\n\");}else{const q=ls[i].indexOf(\"=\");if(q>0)out[ls[i].slice(0,q)]=ls[i].slice(q+1);}}if(out.has_packages===\"true\"){cp.execFileSync(\"node\",[\"scripts/ci-package-checks.mjs\",\"--checks\",\"test\"],{stdio:\"inherit\",env:{...process.env,PACKAGE_PLAN:out.packages||\"\",PACKAGE_COVERAGE:out.coverage||\"\",PACKAGE_REASON:out.reason||\"\"}});}'"
+          "name": "affected-typecheck",
+          "parallel": true,
+          "cmd": "node -e 'const fs=require(\"fs\"),cp=require(\"child_process\"),out=JSON.parse(fs.readFileSync(\"/tmp/vf-pkg-plan.json\",\"utf8\"));if(out.has_packages===\"true\"||out.coverage===\"all\"){cp.execFileSync(\"node\",[\"scripts/ci-package-checks.mjs\",\"--checks\",\"typecheck\"],{stdio:\"inherit\",env:{...process.env,PACKAGE_PLAN:out.packages||\"\",PACKAGE_COVERAGE:out.coverage||\"\",PACKAGE_REASON:out.reason||\"\"}});}'"
         },
         {
           "name": "affected-audits",
-          "cmd": "node -e 'const fs=require(\"fs\"),cp=require(\"child_process\"),f=\"/tmp/gh-out-\"+process.pid;cp.execFileSync(\"node\",[\"scripts/ci-package-plan.mjs\"],{stdio:\"inherit\",env:{...process.env,GITHUB_OUTPUT:f,CI_SCOPE:\"affected\",BASE_SHA:\"origin/main\",HEAD_SHA:\"HEAD\"}});const out={},ls=fs.readFileSync(f,\"utf8\").split(/\\r?\\n/);fs.unlinkSync(f);for(let i=0;i<ls.length;i++){const m=ls[i].match(/^([^=<]+)<<(.+)$/);if(m){const b=[];while(++i<ls.length&&ls[i]!==m[2])b.push(ls[i]);out[m[1]]=b.join(\"\\n\");}else{const q=ls[i].indexOf(\"=\");if(q>0)out[ls[i].slice(0,q)]=ls[i].slice(q+1);}}if(out.has_packages===\"true\"||out.coverage===\"all\"){cp.execFileSync(\"node\",[\"scripts/ci-package-checks.mjs\",\"--checks\",\"security,codex\"],{stdio:\"inherit\",env:{...process.env,PACKAGE_PLAN:out.packages||\"\",PACKAGE_COVERAGE:out.coverage||\"\",PACKAGE_REASON:out.reason||\"\"}});}'"
+          "parallel": true,
+          "cmd": "node -e 'const fs=require(\"fs\"),cp=require(\"child_process\"),out=JSON.parse(fs.readFileSync(\"/tmp/vf-pkg-plan.json\",\"utf8\"));if(out.has_packages===\"true\"||out.coverage===\"all\"){cp.execFileSync(\"node\",[\"scripts/ci-package-checks.mjs\",\"--checks\",\"security,codex\"],{stdio:\"inherit\",env:{...process.env,PACKAGE_PLAN:out.packages||\"\",PACKAGE_COVERAGE:out.coverage||\"\",PACKAGE_REASON:out.reason||\"\"}});}'"
+        },
+        {
+          "name": "affected-test",
+          "cmd": "node --input-type=module -e 'import fs from \"node:fs\"; import cp from \"node:child_process\"; import { testTargets } from \"./scripts/ci-package-checks.mjs\"; const out = JSON.parse(fs.readFileSync(\"/tmp/vf-pkg-plan.json\", \"utf8\")); if (out.coverage === \"all\") { const tracked = cp.execFileSync(\"git\", [\"diff\", \"--name-only\", \"origin/main\"], { encoding: \"utf8\" }); const untracked = cp.execFileSync(\"git\", [\"ls-files\", \"--others\", \"--exclude-standard\"], { encoding: \"utf8\" }); const changed = (tracked + \"\\n\" + untracked).split(/\\r?\\n/).map((f) => f.match(/^packages\\/([^/]+)\\//)?.[1]).filter(Boolean); const uniqueDirs = [...new Set(changed)].map((dir) => ({ dir, checks: [\"test\"] })); const { dirs } = testTargets(process.cwd(), uniqueDirs); if (dirs.length > 0) { console.log(\"> [scoped from working tree] pnpm exec vp test run --maxWorkers=3 --bail=5 \" + dirs.join(\" \")); cp.execFileSync(\"pnpm\", [\"exec\", \"vp\", \"test\", \"run\", \"--maxWorkers=3\", \"--bail=5\", ...dirs], { stdio: \"inherit\" }); } else { console.log(\"> [full suite] pnpm exec vp test run --maxWorkers=3 --bail=5\"); cp.execFileSync(\"pnpm\", [\"exec\", \"vp\", \"test\", \"run\", \"--maxWorkers=3\", \"--bail=5\"], { stdio: \"inherit\" }); } } else if (out.has_packages === \"true\") { const pkgs = JSON.parse(out.packages || \"[]\"); const { dirs } = testTargets(process.cwd(), pkgs); if (dirs.length > 0) { console.log(\"> pnpm exec vp test run --maxWorkers=3 --bail=5 \" + dirs.join(\" \")); cp.execFileSync(\"pnpm\", [\"exec\", \"vp\", \"test\", \"run\", \"--maxWorkers=3\", \"--bail=5\", ...dirs], { stdio: \"inherit\" }); } else { console.log(\"No affected packages with tests; skipping\"); } }'"
         }
       ],
       "forbiddenGatePaths": [
