@@ -8,11 +8,19 @@
   },
   "defaults": {
     "mergePolicy": {
-      "mode": "auto-low-risk",
+      "mode": "auto-verified",
       "mergeMethod": "squash",
       "deleteBranch": true,
-      "lowRiskLabels": ["documentation", "docs", "test", "tests", "chore"],
-      "lowRiskPriorities": ["priority:P3"],
+      "lowRiskLabels": [
+        "documentation",
+        "docs",
+        "test",
+        "tests",
+        "chore"
+      ],
+      "lowRiskPriorities": [
+        "priority:P3"
+      ],
       "requireHumanLabels": [
         "security",
         "priority:P0",
@@ -25,8 +33,8 @@
         "pricing-billing",
         "needs-owner-approval"
       ],
-      "maxAutoMergeFiles": 12,
-      "maxAutoMergeLines": 400
+      "maxAutoMergeFiles": 20,
+      "maxAutoMergeLines": 800
     },
     "budgets": {
       "maxFixRetries": 3,
@@ -35,7 +43,13 @@
       "maxSubtasksPerRun": 5,
       "rateLimitCooldownMin": 20
     },
-    "reviewBots": ["devin-ai-integration", "devin", "cursor", "cursor-bot", "bugbot"]
+    "reviewBots": [
+      "devin-ai-integration",
+      "devin",
+      "cursor",
+      "cursor-bot",
+      "bugbot"
+    ]
   },
   "repos": {
     "VerifyX": {
@@ -101,8 +115,12 @@
         "SECURITY.md",
         "architecture/threat-model/"
       ],
-      "serializePathPrefixes": ["migrations/"],
-      "requiredCiChecks": ["Verify / Checks"]
+      "serializePathPrefixes": [
+        "migrations/"
+      ],
+      "requiredCiChecks": [
+        "Verify / Checks"
+      ]
     },
     "verifyx-agentd": {
       "owner": "Tanver-Hasan",
@@ -127,7 +145,11 @@
           "cmd": "for t in linux/amd64 linux/arm64 windows/amd64; do CGO_ENABLED=0 GOOS=${t%/*} GOARCH=${t#*/} go build ./... || exit 1; done"
         }
       ],
-      "forbiddenGatePaths": [".github/workflows/", "go.mod", "go.sum"],
+      "forbiddenGatePaths": [
+        ".github/workflows/",
+        "go.mod",
+        "go.sum"
+      ],
       "highRiskPathPrefixes": [
         "internal/bridge/",
         "internal/localfile/",
@@ -146,14 +168,39 @@
       "defaultBranch": "main",
       "installCmd": "pnpm install --frozen-lockfile",
       "gateACommands": [
-        { "name": "typecheck", "cmd": "pnpm typecheck" },
-        { "name": "test", "cmd": "pnpm test" },
-        { "name": "lint", "cmd": "pnpm lint" },
-        { "name": "fmt-check", "cmd": "pnpm fmt:check" },
-        { "name": "build", "cmd": "pnpm build" }
+        {
+          "name": "typecheck",
+          "cmd": "pnpm typecheck"
+        },
+        {
+          "name": "test",
+          "cmd": "pnpm test"
+        },
+        {
+          "name": "lint",
+          "cmd": "pnpm lint"
+        },
+        {
+          "name": "fmt-check",
+          "cmd": "pnpm fmt:check"
+        },
+        {
+          "name": "build",
+          "cmd": "pnpm build"
+        }
       ],
-      "forbiddenGatePaths": ["tsconfig.json", "vite.config.ts", ".github/workflows/", "pnpm-lock.yaml"],
-      "highRiskPathPrefixes": ["src/security-headers.ts", "src/worker.ts", "public/_headers", "wrangler.toml"],
+      "forbiddenGatePaths": [
+        "tsconfig.json",
+        "vite.config.ts",
+        ".github/workflows/",
+        "pnpm-lock.yaml"
+      ],
+      "highRiskPathPrefixes": [
+        "src/security-headers.ts",
+        "src/worker.ts",
+        "public/_headers",
+        "wrangler.toml"
+      ],
       "serializePathPrefixes": [],
       "requiredCiChecks": []
     },
@@ -163,14 +210,37 @@
       "defaultBranch": "main",
       "installCmd": "pnpm install --frozen-lockfile",
       "gateACommands": [
-        { "name": "typecheck", "cmd": "pnpm typecheck" },
-        { "name": "test", "cmd": "pnpm test" },
-        { "name": "lint", "cmd": "pnpm lint" },
-        { "name": "fmt-check", "cmd": "pnpm fmt:check" },
-        { "name": "build", "cmd": "pnpm build" }
+        {
+          "name": "typecheck",
+          "cmd": "pnpm typecheck"
+        },
+        {
+          "name": "test",
+          "cmd": "pnpm test"
+        },
+        {
+          "name": "lint",
+          "cmd": "pnpm lint"
+        },
+        {
+          "name": "fmt-check",
+          "cmd": "pnpm fmt:check"
+        },
+        {
+          "name": "build",
+          "cmd": "pnpm build"
+        }
       ],
-      "forbiddenGatePaths": ["tsconfig.json", "vite.config.ts", ".github/workflows/", "pnpm-lock.yaml"],
-      "highRiskPathPrefixes": ["public/_headers", "wrangler.toml"],
+      "forbiddenGatePaths": [
+        "tsconfig.json",
+        "vite.config.ts",
+        ".github/workflows/",
+        "pnpm-lock.yaml"
+      ],
+      "highRiskPathPrefixes": [
+        "public/_headers",
+        "wrangler.toml"
+      ],
       "serializePathPrefixes": [],
       "requiredCiChecks": []
     }

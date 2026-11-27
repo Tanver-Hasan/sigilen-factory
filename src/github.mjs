@@ -676,9 +676,10 @@ export async function editPullRequestBody(owner, name, prNumber, body) {
   });
 }
 
-export async function closePullRequest(owner, name, prNumber, comment = "") {
+export async function closePullRequest(owner, name, prNumber, comment = "", { deleteBranch = false } = {}) {
   const args = ["pr", "close", String(prNumber), "-R", `${owner}/${name}`];
   if (comment) args.push("--comment", comment);
+  if (deleteBranch) args.push("--delete-branch");
   await runCmdOrThrow("gh", args, { timeoutMs: 30_000 });
 }
 

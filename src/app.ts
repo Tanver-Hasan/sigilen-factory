@@ -1033,6 +1033,8 @@ async function refillAfterDeploy(repoKey: string) {
 // one run per repo and never overlap, so PR/CI/deploy changes are handled within seconds.
 const shepherdRunners = new Map<string, ReturnType<typeof createCoalescingRunner>>();
 
+const SLOT_FREEING_ACTIONS = new Set(["deployed", "deploy_skipped", "no_deploy_workflow", "deploy_timeout", "pr_closed", "rebuilt_on_main"]);
+
 function requestShepherd(repoKey: string, reason: string) {
   if (shuttingDown) return;
   const config = loadConfig();
@@ -1075,7 +1077,8 @@ async function runEventShepherd(repoConfig: ReturnType<typeof getRepoConfig>, re
   let deployed = false;
   try {
     const outcomes = await shepherdOpenPrs({ config: loadConfig(), repoConfig, state: getSharedStateStore(), logger });
-    deployed = outcomes.some((outcome) => outcome.action === "deployed");
+    // Any outcome that frees a work-in-progress slot starts the next issue now, not at the next cron tick.
+    deployed = outcomes.some((outcome) => SLOT_FREEING_ACTIONS.has(outcome.action));
     logger.info("event_shepherd_complete", { repo: repoFull, reasons: reasons.slice(0, 5), count: outcomes.length, deployed });
   } finally {
     const idx = activeRuns.findIndex((r) => r.id === runEntry.id);

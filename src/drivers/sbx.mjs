@@ -1,3 +1,4 @@
+import { useGlobalVirtualStore } from "./sandbox.mjs";
 import path from "node:path";
 import { runCmd } from "../exec.mjs";
 
@@ -217,7 +218,7 @@ export async function runInSbx({
   const forward = process.env.FACTORY_SBX_FORWARD_SECRETS === "true";
   const env = {
     ...(extraEnv && typeof extraEnv === "object" ? extraEnv : {}),
-    ...(process.env.FACTORY_PNPM_GLOBAL_VIRTUAL_STORE === "true" ? { pnpm_config_enable_global_virtual_store: "true" } : {}),
+    ...(useGlobalVirtualStore(typeof baseRepoPath === "string" ? baseRepoPath : null) ? { pnpm_config_enable_global_virtual_store: "true" } : {}),
   };
   const before = readOnly ? await snapshotTree(worktreePath) : null;
   const exec = () =>

@@ -21,6 +21,11 @@ Your job is to **fail closed**: approve ONLY if every acceptance criterion is ge
 {{GIT_DIFF}}
 ```
 
+## Problems Reviewers Found in Recent PRs
+PR reviewers (Cursor Bugbot, Devin, humans) raised these on recent PRs in this repo. Check this diff for the
+same kinds of mistakes and report any you find as defects, so they are fixed before the PR opens:
+{{REVIEW_CHECKLIST}}
+
 ## Security Review Layer (Gate B-Sec)
 {{SECURITY_REVIEW_GUIDANCE}}
 

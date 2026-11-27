@@ -11,6 +11,7 @@ import { extractFailureSummary, extractFinalJson, runGateA, runGateB } from "./g
 import { runInSandbox } from "./drivers/sandbox.mjs";
 import { LessonsAndEvalsStore } from "./lessons.mjs";
 import {
+  closePullRequest,
   commentOnIssue,
   createIssue,
   disablePrAutoMerge,
@@ -477,6 +478,16 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
       }
 
       const retries = (saved?.shepherdRetries ?? 0) + 1;
+      // A PR whose only problem is merge conflicts is rebuilt on the latest main once patching the
+      // conflicts has failed (FACTORY_CONFLICT_REBUILD_AFTER attempts, default 1), not blocked after 3.
+      const onlyConflicts = pr.mergeable === "CONFLICTING" && ci.state !== "FAILURE" && totalUnresolvedFeedback === 0;
+      const rebuildAfter = Math.max(0, Number(process.env.FACTORY_CONFLICT_REBUILD_AFTER ?? 1));
+      if (onlyConflicts && ((saved?.conflictAttempts ?? 0) >= rebuildAfter || retries > config.budgets.maxFixRetries)) {
+        await rebuildPrOnFreshMain({ config, repoConfig, state, repoFull, issueNumber, pr, logger: prLogger });
+        outcomes.push({ pr: pr.number, issue: issueNumber, action: "rebuilt_on_main" });
+        continue;
+      }
+      if (onlyConflicts) state.upsertItem(repoFull, issueNumber, { conflictAttempts: (saved?.conflictAttempts ?? 0) + 1 });
       if (retries > config.budgets.maxFixRetries) {
         if (saved?.stage === "blocked") {
           outcomes.push({ pr: pr.number, issue: issueNumber, action: "already_blocked" });
@@ -1263,6 +1274,7 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
         item.mergedAt = mergedAt;
       } else if (pr?.state === "CLOSED") {
         state.upsertItem(repoFull, item.issueNumber, { stage: "pr_closed", closedAt: pr.closedAt || new Date().toISOString() });
+        outcomes.push({ pr: item.prNumber, issue: item.issueNumber, action: "pr_closed" });
         logger.info("shepherd_pr_closed_unmerged", { repo: repoFull, issue: item.issueNumber, pr: item.prNumber });
         updateAttempt(state, repoFull, item.issueNumber, (a) => {
           if (a.outcome === "pr_open") Object.assign(a, { outcome: "closed_unmerged", closedAt: pr.closedAt || new Date().toISOString() });
@@ -1443,11 +1455,11 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
         let canarySummary = "";
         let rollbackDispatched = false;
         if (process.env.FACTORY_POST_DEPLOY_CANARY !== "false") {
-          const canary = await runMaintainCheck({
-            repoConfig,
-            autoCreateIssues: false,
-            logger,
-          }).catch(() => null);
+          // Bounded so a slow probe never keeps the deploy (and its work-in-progress slot) open.
+          const canary = await Promise.race([
+            runMaintainCheck({ repoConfig, autoCreateIssues: false, logger }).catch(() => null),
+            new Promise((resolve) => setTimeout(() => resolve(null), (Number(process.env.FACTORY_POST_DEPLOY_CANARY_TIMEOUT_SEC) || 90) * 1000).unref()),
+          ]);
           if (canary) {
             const lines = canary.reports.map(
               (r) => `- \`${r.service}\`: **${r.verdict}** (${r.durationMs}ms)`
@@ -1575,4 +1587,25 @@ export async function reproduceCiFailure({ config, repoConfig, wt, ciLogs, files
   });
   const reproduced = res.code !== 0;
   return { reproduced, command, files: targets, summary: reproduced ? extractFailureSummary(`${res.stdout || ""}\n${res.stderr || ""}`, 4000) : "" };
+}
+
+/** Close a conflicted PR (deleting its branch) and queue the issue to be rebuilt on the latest main. */
+async function rebuildPrOnFreshMain({ config, repoConfig, state, repoFull, issueNumber, pr, logger }) {
+  const base = repoConfig.defaultBranch || "main";
+  const note = `Closing PR #${pr.number}: it conflicts with \`${base}\` and patching the conflicts did not work. The factory is rebuilding issue #${issueNumber} on the latest \`${base}\` and will open a fresh PR.`;
+  await closePullRequest(repoConfig.owner, repoConfig.name, pr.number, note, { deleteBranch: true }).catch((err) =>
+    logger?.warn("rebuild_close_pr_failed", { pr: pr.number, error: err instanceof Error ? err.message : String(err) })
+  );
+  const saved = state.getItem(repoFull, issueNumber);
+  if (saved?.worktreePath) {
+    await removeIssueWorktree(path.join(config.runtime.reposDir, repoConfig.name), saved.worktreePath, { force: true }).catch(() => {});
+  }
+  state.resetItem(repoFull, issueNumber);
+  state.upsertItem(repoFull, issueNumber, { repo: repoFull, issueNumber, stage: "queued", rebuiltFromPr: pr.number, title: saved?.title || "" });
+  await editIssueLabels(repoConfig.owner, repoConfig.name, issueNumber, {
+    add: [config.labels.queued],
+    remove: [config.labels.inProgress, config.labels.blocked],
+  }).catch(() => {});
+  await commentOnIssue(repoConfig.owner, repoConfig.name, issueNumber, note).catch(() => {});
+  logger?.info("shepherd_rebuild_on_main", { repo: repoFull, issue: issueNumber, closedPr: pr.number });
 }

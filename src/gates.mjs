@@ -1,4 +1,5 @@
 import { renderPrompt } from "./config.mjs";
+import { LessonsAndEvalsStore } from "./lessons.mjs";
 import { invokeAgent } from "./drivers/index.mjs";
 import { runInSandbox } from "./drivers/sandbox.mjs";
 import { updateIssuePipeline, upsertPipelineCheck } from "./drivers/stream-tracker.mjs";
@@ -597,6 +598,7 @@ export async function runGateB({
     CHANGED_FILES: diffSummary.changedFiles.map((f) => `- ${f}`).join("\n") || "(none)",
     GIT_DIFF: diffSummary.diff || "(empty diff)",
     SECURITY_REVIEW_GUIDANCE: secReview.promptSection,
+    REVIEW_CHECKLIST: reviewChecklist(config, repoConfig),
   });
 
   const repoFull = `${repoConfig?.owner || ""}/${repoConfig?.name || ""}`;
@@ -831,4 +833,25 @@ export function formatVerifierMarkdown(verdict, driver, model) {
       ? `| Acceptance Criterion | Status | Evidence |\n|---|---|---|\n${rows}`
       : "_No structured criteria table returned._",
   ].join("\n");
+}
+
+/**
+ * What PR reviewers (Cursor Bugbot, Devin, humans) found on this repo's recent PRs, as a checklist
+ * for Gate B, so the same classes of problems are caught before the PR opens.
+ */
+export function reviewChecklist(config, repoConfig, { limit = 12 } = {}) {
+  try {
+    const stateFile = config?.runtime?.stateFile;
+    if (!stateFile || !repoConfig?.owner) return "(no review history yet)";
+    const store = new LessonsAndEvalsStore(stateFile.replace(/[^/\\]+$/, "lessons.json"));
+    const items = store
+      .listLessons(`${repoConfig.owner}/${repoConfig.name}`)
+      .filter((l) => l.source === "pr_review")
+      .slice(-limit)
+      .map((l) => String(l.rule || "").replace(/<!--[\s\S]*?-->/g, "").replace(/^#+\s*/, "").replace(/\s+/g, " ").trim().slice(0, 220))
+      .filter(Boolean);
+    return items.length ? items.map((r) => `- ${r}`).join("\n") : "(no review history yet)";
+  } catch {
+    return "(no review history yet)";
+  }
 }

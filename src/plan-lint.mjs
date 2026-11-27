@@ -108,7 +108,9 @@ export function lintPlan(plan, { basePath = null, readiness = null } = {}) {
     const files = extractPlanFiles(body);
     filesById.set(s.id, files.map((f) => f.path));
     if (files.length === 0) err(s.id, "Names no files: list the exact files to change in backticks (mark new ones with (new)).");
-    if (files.length > 15) warn(s.id, `Touches ${files.length} files; consider splitting it.`);
+    // Small subtasks ship much faster (shorter gates and reviews, fewer conflicts).
+    if (files.length > 20) err(s.id, `Touches ${files.length} files; split it into smaller subtasks (at most ~20 files each).`);
+    else if (files.length > 12) warn(s.id, `Touches ${files.length} files; consider splitting it.`);
     if (basePath) {
       for (const f of files) {
         if (!f.isNew && !fs.existsSync(path.join(basePath, f.path))) err(s.id, `File not found in the repo: ${f.path} (mark new files with (new)).`);

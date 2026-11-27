@@ -1,0 +1,96 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { reviewChecklist } from "../src/gates.mjs";
+import { LessonsAndEvalsStore } from "../src/lessons.mjs";
+import { lintPlan } from "../src/plan-lint.mjs";
+import { shepherdOpenPrs } from "../src/shepherd.mjs";
+import { StateStore } from "../src/state.mjs";
+import { installFakeGh } from "./helpers/fake-gh.mjs";
+
+const silent = { info() {}, warn() {}, error() {}, debug() {}, child() { return silent; } };
+
+test("a PR whose only problem is merge conflicts is rebuilt on the latest main after one failed attempt", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vf-rebuild-"));
+  // A real conflict: main and the PR branch change the same line of src/a.ts.
+  const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, stdio: "pipe" }).toString();
+  git(tmp, "init", "-q", "--bare", "-b", "main", "origin.git");
+  const seed = path.join(tmp, "seed");
+  git(tmp, "clone", "-q", path.join(tmp, "origin.git"), seed);
+  fs.mkdirSync(path.join(seed, "src"));
+  fs.writeFileSync(path.join(seed, "src/a.ts"), "export const a = 1;\n");
+  git(seed, "add", "-A"); git(seed, "commit", "-q", "-m", "base"); git(seed, "push", "-q", "origin", "HEAD:main");
+  git(seed, "checkout", "-q", "-b", "factory/issue-201-thing");
+  fs.writeFileSync(path.join(seed, "src/a.ts"), "export const a = 2;\n");
+  git(seed, "commit", "-q", "-am", "pr change"); git(seed, "push", "-q", "origin", "factory/issue-201-thing");
+  git(seed, "checkout", "-q", "main");
+  fs.writeFileSync(path.join(seed, "src/a.ts"), "export const a = 3;\n");
+  git(seed, "commit", "-q", "-am", "main change"); git(seed, "push", "-q", "origin", "main");
+  git(tmp, "clone", "-q", path.join(tmp, "origin.git"), path.join(tmp, "r"));
+  const fake = installFakeGh({
+    prList: [{ number: 21, title: "Add thing (#201)", headRefName: "factory/issue-201-thing", url: "", labels: [] }],
+    prs: {
+      21: {
+        number: 21, url: "https://github.com/o/r/pull/21", state: "OPEN", mergeable: "CONFLICTING", mergeStateStatus: "DIRTY",
+        headRefName: "factory/issue-201-thing", headRefOid: "sha21", mergedAt: null, additions: 3, deletions: 1, changedFiles: 1,
+        files: { nodes: [{ path: "src/a.ts" }] },
+        commits: { nodes: [{ commit: { statusCheckRollup: { state: "SUCCESS", contexts: { nodes: [] } } } }] },
+        reviewThreads: { nodes: [] }, reviews: { nodes: [] }, comments: { nodes: [] },
+      },
+    },
+  });
+  const state = new StateStore(path.join(tmp, "state.json"));
+  try {
+    state.upsertItem("o/r", 201, {
+      repo: "o/r", stage: "pr_open", prNumber: 21, conflictAttempts: 1, title: "Add thing",
+      verifierPassed: true, branch: "factory/issue-201-thing", changedFiles: ["src/a.ts"], labels: [], devinReview: { headOid: "sha21", cleared: true },
+    });
+    const outcomes = await shepherdOpenPrs({
+      config: {
+        labels: { queued: "factory:queued", inProgress: "factory:in-progress", readyForReview: "factory:ready-for-review", blocked: "factory:blocked", needsApproval: "needs-owner-approval" },
+        mergePolicy: { mode: "manual" },
+        budgets: { maxFixRetries: 3 },
+        runtime: { stateFile: path.join(tmp, "state.json"), reposDir: tmp, worktreesDir: path.join(tmp, "wt") },
+      },
+      repoConfig: { owner: "o", name: "r", defaultBranch: "main", requiredCiChecks: [] },
+      state,
+      logger: silent,
+    });
+    assert.ok(outcomes.some((o) => o.pr === 21 && o.action === "rebuilt_on_main"), JSON.stringify(outcomes));
+    const calls = fake.calls();
+    assert.ok(calls.some((c) => c[0] === "pr" && c[1] === "close" && c[2] === "21" && c.includes("--delete-branch")), "old PR closed, branch deleted");
+    assert.ok(calls.some((c) => c[0] === "issue" && c[1] === "edit" && c.includes("factory:queued")), "issue queued again");
+    assert.equal(state.getItem("o/r", 201).stage, "queued");
+    assert.equal(state.getItem("o/r", 201).rebuiltFromPr, 21);
+  } finally {
+    state.close();
+    fake.restore();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("review findings from recent PRs become Gate B's checklist", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vf-checklist-"));
+  try {
+    const store = new LessonsAndEvalsStore(path.join(tmp, "lessons.json"));
+    store.addLesson("o/r", { source: "pr_review", rule: "### Unfenced writer duplicates claimed identifiers <!-- DESCRIPTION START -->" });
+    store.addLesson("o/r", { source: "ci_failure", rule: "CI failed on PR #9" });
+    const checklist = reviewChecklist({ runtime: { stateFile: path.join(tmp, "state.json") } }, { owner: "o", name: "r" });
+    assert.match(checklist, /^- Unfenced writer duplicates claimed identifiers$/m);
+    assert.ok(!checklist.includes("CI failed"), "only reviewer findings");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("plan checks reject oversized subtasks", () => {
+  const files = Array.from({ length: 22 }, (_, i) => `- \`src/f${i}.ts\` (new)`).join("\n");
+  const { errors } = lintPlan({
+    epic: { title: "E" },
+    subtasks: [{ id: "S1", title: "[P2] big", labels: ["priority:P2"], body: `## Acceptance criteria\n- [ ] a\n- [ ] b\n## Relevant files\n${files}` }],
+  });
+  assert.ok(errors.some((e) => /split it into smaller subtasks/.test(e.message)));
+});

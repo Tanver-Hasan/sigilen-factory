@@ -121,20 +121,23 @@ export async function runMaintainCheck({
   const reports = [];
   const breaches = [];
 
-  for (const svc of bands.services.filter((s) => s.enabled)) {
-    const startedAt = Date.now();
-    let report;
-    try {
-      report = await validator({ service: svc.name });
-    } catch (err) {
-      report = {
-        service: svc.name,
-        verdict: "FAIL",
-        error: err instanceof Error ? err.message : String(err),
-        probes: [],
-      };
-    }
-    const durationMs = Date.now() - startedAt;
+  // Probe every service at once: the check takes as long as the slowest probe, not the sum of all.
+  const probed = await Promise.all(
+    bands.services
+      .filter((s) => s.enabled)
+      .map(async (svc) => {
+        const startedAt = Date.now();
+        let report;
+        try {
+          report = await validator({ service: svc.name });
+        } catch (err) {
+          report = { service: svc.name, verdict: "FAIL", error: err instanceof Error ? err.message : String(err), probes: [] };
+        }
+        return { svc, report, startedAt, durationMs: Date.now() - startedAt };
+      })
+  );
+  for (const { svc, report, startedAt, durationMs } of probed) {
+    void startedAt;
     const reasons = [];
 
     if (report.verdict !== "PASS") {

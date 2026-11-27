@@ -1,3 +1,5 @@
+import { runInSandbox } from "./drivers/sandbox.mjs";
+import fs from "node:fs";
 import crypto from "node:crypto";
 import path from "node:path";
 import { sendFactoryAlert } from "./alerts.mjs";
@@ -43,6 +45,7 @@ import {
   runGateB,
 } from "./gates.mjs";
 import {
+  createIssue,
   closeIssue,
   closePullRequest,
   commentOnIssue,
@@ -1000,6 +1003,18 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
       linesChanged: diffSummary.linesChanged,
     });
 
+    // Work the implementer split off to keep this PR small becomes new issues linked to this one.
+    for (const part of (Array.isArray(implJson?.split_off) ? implJson.split_off : []).slice(0, 5)) {
+      if (!part?.title) continue;
+      const labels = (issue.labels || []).filter((l) => !String(l).startsWith("factory:") && l !== config.labels.needsApproval);
+      await createIssue(repoConfig.owner, repoConfig.name, {
+        title: String(part.title).slice(0, 200),
+        body: `${String(part.body || "").trim()}\n\nSplit off from #${issue.number} (PR #${pr.number}) to keep that PR small.`,
+        labels: [...new Set([...labels, config.labels.queued])],
+      })
+        .then((created) => log.info("split_off_issue_created", { issue: created.number, from: issue.number }))
+        .catch((err) => log.warn("split_off_issue_failed", { error: err instanceof Error ? err.message : String(err) }));
+    }
     setOutcome(state, repoFull, issue.number, "pr_open", {
       prNumber: pr.number,
       gateARetries: gateARetriesUsed,
@@ -1512,6 +1527,8 @@ export async function runFactoryPass({
   }
 
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+  // Warm the shared package store in the background when the lockfile changed, so Gate A installs are quick.
+  void warmDependencyStore({ config, repoConfig, logger }).catch(() => {});
   const maxParallel = Math.max(1, Math.min(Number(concurrency) || 1, bypassDeployWait ? Infinity : wipRoom));
   let activeEpicNumber = epicNumber ?? null;
   const triedEpics = new Set(activeEpicNumber ? [activeEpicNumber] : []);
@@ -1748,4 +1765,22 @@ export async function runFactoryPass({
   }
 
   return { shepherdOutcomes, results };
+}
+
+const warmedLockfiles = new Map();
+
+/** Install in the base checkout whenever its lockfile changes, so worktree installs hit a warm store. */
+export async function warmDependencyStore({ config, repoConfig, logger = null, runner = runInSandbox }) {
+  if (!repoConfig?.installCmd || process.env.FACTORY_PREWARM_DEPS === "false") return false;
+  const basePath = path.join(config.runtime.reposDir, repoConfig.name);
+  const lock = ["pnpm-lock.yaml", "package-lock.json", "yarn.lock"].map((f) => path.join(basePath, f)).find((f) => fs.existsSync(f));
+  if (!lock) return false;
+  const key = `${repoConfig.owner}/${repoConfig.name}`;
+  const hash = crypto.createHash("sha256").update(fs.readFileSync(lock)).digest("hex");
+  if (warmedLockfiles.get(key) === hash || warmedLockfiles.get(key) === "running") return false;
+  warmedLockfiles.set(key, "running");
+  const res = await runner({ runtime: config.runtime, worktreePath: basePath, baseRepoPath: basePath, shellCmd: repoConfig.installCmd, timeoutMs: 15 * 60_000 }).catch(() => ({ code: 1 }));
+  warmedLockfiles.set(key, res.code === 0 ? hash : "");
+  logger?.info?.("deps_prewarm", { repo: key, ok: res.code === 0 });
+  return res.code === 0;
 }

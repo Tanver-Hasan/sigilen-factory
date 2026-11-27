@@ -20,7 +20,7 @@ if (prompt.includes("Independent VerifyX Factory Verifier")) {
   emit({ verdict: "PASS", summary: "All acceptance criteria met", criteria: [{ criterion: "works", status: "PASS" }], defects: [] });
 } else if (prompt.includes("VerifyX Factory Implementer")) {
   fs.writeFileSync("feature.txt", "the feature\\n");
-  emit({ status: "completed", summary: "Added the feature", files_changed: ["feature.txt"], tests_added: [] });
+  emit({ status: "completed", summary: "Added the feature", files_changed: ["feature.txt"], tests_added: [], split_off: [{ title: "Add part two", body: "The remaining work" }] });
 } else {
   emit({ status: "completed", summary: "nothing to do" });
 }
@@ -91,6 +91,8 @@ test("end to end: an issue goes from claim to implementation, Gate A, early draf
     assert.ok(calls.some((c) => c[0] === "pr" && c[1] === "ready" && c[2] === "77"), "marked ready after Gate B");
     assert.ok(calls.some((c) => c[0] === "pr" && c[1] === "edit" && c[2] === "77"), "final PR body published");
     assert.ok(calls.indexOf(create) < calls.findIndex((c) => c[0] === "pr" && c[1] === "ready"));
+    const splitOff = calls.find((c) => c[0] === "issue" && c[1] === "create" && c.includes("Add part two"));
+    assert.ok(splitOff && splitOff.join(" ").includes("Split off from #5"), "work split off to keep the PR small becomes a linked issue");
 
     const stages = Object.fromEntries(computeLeadTimeStats(state.listItems()).map((s) => [s.stage, s.count]));
     assert.deepEqual([stages.implement, stages.gate_a, stages.gate_b, stages.open_pr], [1, 1, 1, 1]);

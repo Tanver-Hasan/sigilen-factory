@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { runInSbx } from "./sbx.mjs";
 import crypto from "node:crypto";
 import path from "node:path";
@@ -169,7 +170,7 @@ export async function runInSandbox({
       childEnv.GH_TOKEN = process.env.FACTORY_PLANNER_GH_TOKEN;
       childEnv.GITHUB_TOKEN = process.env.FACTORY_PLANNER_GH_TOKEN;
     }
-    if (process.env.FACTORY_PNPM_GLOBAL_VIRTUAL_STORE === "true") {
+    if (useGlobalVirtualStore(baseRepoPath)) {
       childEnv.pnpm_config_enable_global_virtual_store = "true";
     }
 
@@ -261,7 +262,7 @@ export async function runInSandbox({
     "VITEST_MAX_WORKERS=2",
     // pnpm global virtual store: every worktree's node_modules becomes symlinks into the shared
     // store volume, so fresh worktrees install in a fraction of the time (opt-in, pnpm >= 11).
-    ...(process.env.FACTORY_PNPM_GLOBAL_VIRTUAL_STORE === "true"
+    ...(useGlobalVirtualStore(baseRepoPath)
       ? ["-e", "pnpm_config_enable_global_virtual_store=true", "-e", "pnpm_config_store_dir=/pnpm-store"]
       : []),
     ...(extraEnv && typeof extraEnv === "object"
@@ -341,4 +342,28 @@ export async function runInSandbox({
     signal?.removeEventListener?.("abort", onAbort);
     releaseSlot();
   }
+}
+
+const globalStoreCache = new Map();
+
+/**
+ * pnpm's global virtual store (much faster installs across worktrees): on with
+ * FACTORY_PNPM_GLOBAL_VIRTUAL_STORE=true, off with "false", otherwise automatic for pnpm 11+ repos.
+ */
+export function useGlobalVirtualStore(baseRepoPath) {
+  const env = process.env.FACTORY_PNPM_GLOBAL_VIRTUAL_STORE;
+  if (env === "true") return true;
+  if (env === "false" || !baseRepoPath) return false;
+  if (!globalStoreCache.has(baseRepoPath)) {
+    let on = false;
+    try {
+      const pm = JSON.parse(fs.readFileSync(path.join(baseRepoPath, "package.json"), "utf8")).packageManager || "";
+      const major = Number(/^pnpm@(\d+)/.exec(pm)?.[1]);
+      on = Number.isFinite(major) && major >= 11;
+    } catch {
+      on = false;
+    }
+    globalStoreCache.set(baseRepoPath, on);
+  }
+  return globalStoreCache.get(baseRepoPath);
 }
