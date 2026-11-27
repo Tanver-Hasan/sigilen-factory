@@ -1,3 +1,4 @@
+import { useAutoAnimate } from "@formkit/auto-animate/react";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
@@ -172,6 +173,7 @@ export function SecurityCenterView({
   // Runs seen so far; null until the first load, so opening the view never scrolls the page.
   const seenRunsRef = useRef<number | null>(null);
   const feedEndRef = useRef<HTMLDivElement | null>(null);
+  const [feedRef] = useAutoAnimate<HTMLDivElement>();
 
   const loadRuns = useCallback(async () => {
     try {
@@ -261,7 +263,7 @@ export function SecurityCenterView({
       {/* Main Slack-Style Security Channel Workspace */}
       <section className="panel-surface squircle flex min-h-[70vh] flex-col overflow-hidden rounded-2xl lg:h-[calc(100vh-148px)] lg:min-h-[620px]">
         {/* Channel Top Header (Slack-style) */}
-        <header className="flex flex-wrap items-center justify-between gap-2.5 border-b border-white/[0.08] bg-[#0b101b]/90 px-4 py-3">
+        <header className="flex flex-wrap items-center justify-between gap-2.5 border-b border-white/[0.08] bg-surface-1/90 px-4 py-3">
           <div className="flex min-w-0 items-center gap-2.5">
             <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-emerald-500/35 bg-emerald-500/15 text-emerald-300">
               <Hash className="h-4 w-4" aria-hidden="true" />
@@ -269,10 +271,10 @@ export function SecurityCenterView({
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-sm font-bold tracking-tight text-white">security-audit</h2>
-                <span className="rounded-full border border-emerald-500/30 bg-emerald-500/12 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
+                <span className="rounded-full border border-emerald-500/30 bg-emerald-500/12 px-2 py-0.5 font-mono text-[11px] font-semibold text-emerald-300">
                   cloudflare/security-audit-skill
                 </span>
-                <span className="hidden font-mono text-[10.5px] text-slate-400 sm:inline">
+                <span className="hidden font-mono text-[11px] text-slate-400 sm:inline">
                   {repo} · read-only
                 </span>
               </div>
@@ -284,13 +286,13 @@ export function SecurityCenterView({
 
           {/* Compact Telemetry Pills + Subtle Drawer Toggles */}
           <div className="flex flex-wrap items-center gap-1.5">
-            <span className="rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
+            <span className="rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 font-mono text-[11px] font-semibold text-emerald-300">
               {passedCount} passed
             </span>
-            <span className="rounded-full border border-rose-500/25 bg-rose-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-rose-300">
+            <span className="rounded-full border border-rose-500/25 bg-rose-500/10 px-2 py-0.5 font-mono text-[11px] font-semibold text-rose-300">
               {failedCount} failed
             </span>
-            <span className="rounded-full border border-amber-500/25 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
+            <span className="rounded-full border border-amber-500/25 bg-amber-500/10 px-2 py-0.5 font-mono text-[11px] font-semibold text-amber-300">
               {zeroTokenBlocks} secret / dependency blocks
             </span>
             <button
@@ -338,12 +340,12 @@ export function SecurityCenterView({
               {DEFENSE_LAYERS.map((l) => {
                 const Icon = l.icon;
                 return (
-                  <li key={l.num} className="rounded-xl border border-white/[0.07] bg-[#111827]/80 p-2.5">
+                  <li key={l.num} className="rounded-xl border border-white/[0.07] bg-surface-2/80 p-2.5">
                     <div className="flex items-center gap-1.5 text-[11px] font-bold text-white">
                       <Icon className="h-3.5 w-3.5 text-emerald-300" aria-hidden="true" />
                       <span>L{l.num} · {l.title}</span>
                     </div>
-                    <div className="mt-1 truncate font-mono text-[10px] text-slate-400">{l.summary}</div>
+                    <div className="mt-1 truncate font-mono text-[11px] text-slate-400">{l.summary}</div>
                   </li>
                 );
               })}
@@ -362,7 +364,7 @@ export function SecurityCenterView({
                   return (
                     <div
                       key={`${ev.ts}-${idx}`}
-                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-[#111827]/70 px-3 py-1.5 font-mono text-[11px]"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-surface-2/70 px-3 py-1.5 font-mono text-[11px]"
                     >
                       <div className="flex items-center gap-2 text-slate-300">
                         <span className="text-slate-500">{localTime(ev.ts)}</span>
@@ -372,7 +374,7 @@ export function SecurityCenterView({
                         {ev.driver && <span className="text-slate-400">{ev.driver}</span>}
                       </div>
                       <span
-                        className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                        className={`rounded-full px-2 py-0.5 text-[11px] font-bold ${
                           isFailed ? "bg-rose-500/20 text-rose-200" : "bg-emerald-500/20 text-emerald-300"
                         }`}
                       >
@@ -387,7 +389,7 @@ export function SecurityCenterView({
         )}
 
         {/* Scrollable Slack-Style Message Feed */}
-        <div className="factory-scroll flex-1 space-y-4 overflow-y-auto px-4 py-4 sm:px-5">
+        <div ref={feedRef} className="factory-scroll flex-1 space-y-4 overflow-y-auto px-4 py-4 sm:px-5">
           {runs.length === 0 ? (
             <div className="mx-auto flex max-w-2xl flex-col items-center justify-center py-8 text-center">
               <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-emerald-500/30 bg-emerald-500/12 text-emerald-300">
@@ -407,7 +409,7 @@ export function SecurityCenterView({
                     type="button"
                     disabled={sending || hasRunning}
                     onClick={() => void launchCustomAudit({ prompt: s.prompt, scope: s.scope })}
-                    className="group rounded-xl border border-white/[0.08] bg-[#111827]/75 p-3.5 transition hover:border-emerald-500/40 hover:bg-emerald-500/[0.07]"
+                    className="group rounded-xl border border-white/[0.08] bg-surface-2/75 p-3.5 transition hover:border-emerald-500/40 hover:bg-emerald-500/[0.07]"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-xs font-semibold text-white group-hover:text-emerald-200">
@@ -415,7 +417,7 @@ export function SecurityCenterView({
                       </span>
                       <Sparkles className="h-3.5 w-3.5 shrink-0 text-emerald-400 opacity-70 group-hover:opacity-100" />
                     </div>
-                    <div className="mt-1 font-mono text-[10.5px] text-slate-400">{s.scope}</div>
+                    <div className="mt-1 font-mono text-[11px] text-slate-400">{s.scope}</div>
                   </button>
                 ))}
               </div>
@@ -433,11 +435,11 @@ export function SecurityCenterView({
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-baseline gap-2">
                         <span className="text-xs font-bold text-white">You</span>
-                        <span className="font-mono text-[10px] text-slate-500">{localTime(run.ts)}</span>
-                        <span className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                        <span className="font-mono text-[11px] text-slate-500">{localTime(run.ts)}</span>
+                        <span className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[11px] text-slate-300">
                           {run.methodology === "hunter-verifier" ? "Hunter → Falsifier" : "Parallel 6-Phase"}
                         </span>
-                        <span className="rounded bg-violet-500/15 px-1.5 py-0.5 font-mono text-[10px] text-violet-200">
+                        <span className="rounded bg-violet-500/15 px-1.5 py-0.5 font-mono text-[11px] text-violet-200">
                           {run.drivers.join(" → ")}
                         </span>
                       </div>
@@ -458,17 +460,17 @@ export function SecurityCenterView({
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="text-xs font-bold text-white">Cloudflare Security Auditor</span>
                           {run.status === "running" ? (
-                            <span className="inline-flex items-center gap-1.5 rounded-full border border-blue-500/35 bg-blue-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-blue-200">
+                            <span className="inline-flex items-center gap-1.5 rounded-full border border-blue-500/35 bg-blue-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-blue-200">
                               <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-blue-400" />
                               running
                             </span>
                           ) : run.status === "failed" ? (
-                            <span className="rounded-full border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 font-mono text-[10px] font-bold text-rose-200">
+                            <span className="rounded-full border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 font-mono text-[11px] font-bold text-rose-200">
                               ERROR
                             </span>
                           ) : (
                             <span
-                              className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[10px] font-bold ${
+                              className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[11px] font-bold ${
                                 run.result?.passed
                                   ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
                                   : "border-rose-500/40 bg-rose-500/15 text-rose-200"
@@ -488,7 +490,7 @@ export function SecurityCenterView({
                               setCopiedId(run.id);
                               window.setTimeout(() => setCopiedId((cur) => (cur === run.id ? null : cur)), 1600);
                             }}
-                            className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[10.5px] text-slate-300 hover:bg-white/[0.1] hover:text-white"
+                            className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[11px] text-slate-300 hover:bg-white/[0.1] hover:text-white"
                           >
                             {copiedId === run.id ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
                             {copiedId === run.id ? "Copied" : "Copy"}
@@ -506,7 +508,7 @@ export function SecurityCenterView({
                               return (
                                 <div
                                   key={ph.id}
-                                  className={`rounded-lg border px-2.5 py-1.5 font-mono text-[10.5px] transition ${
+                                  className={`rounded-lg border px-2.5 py-1.5 font-mono text-[11px] transition ${
                                     done
                                       ? "border-emerald-500/35 bg-emerald-500/12 text-emerald-200"
                                       : active
@@ -536,7 +538,7 @@ export function SecurityCenterView({
                               {run.result.reviewers!.map((rev, i) => (
                                 <span
                                   key={`${rev.driver}-${i}`}
-                                  className={`rounded-md border px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                                  className={`rounded-md border px-2 py-0.5 font-mono text-[11px] font-semibold ${
                                     rev.passed
                                       ? "border-emerald-500/30 bg-emerald-500/12 text-emerald-200"
                                       : "border-rose-500/30 bg-rose-500/12 text-rose-200"
@@ -572,7 +574,7 @@ export function SecurityCenterView({
                 onClick={() =>
                   setMethodology((m) => (m === "hunter-verifier" ? "cloudflare-6-phase" : "hunter-verifier"))
                 }
-                className="rounded-md border border-emerald-500/35 bg-emerald-500/12 px-2 py-0.5 font-mono text-[10.5px] font-semibold text-emerald-200 transition hover:bg-emerald-500/20"
+                className="rounded-md border border-emerald-500/35 bg-emerald-500/12 px-2 py-0.5 font-mono text-[11px] font-semibold text-emerald-200 transition hover:bg-emerald-500/20"
                 title="Toggle between 2-stage Hunter -> Independent Falsifier and parallel 6-phase audit"
               >
                 {methodology === "hunter-verifier" ? "Mode: Hunter → Falsifier" : "Mode: Parallel 6-Phase"}
@@ -594,7 +596,7 @@ export function SecurityCenterView({
                           : [...prev, drv]
                       )
                     }
-                    className={`rounded-md border px-2 py-0.5 font-mono text-[10.5px] font-semibold transition ${
+                    className={`rounded-md border px-2 py-0.5 font-mono text-[11px] font-semibold transition ${
                       active
                         ? "border-violet-400/50 bg-violet-500/20 text-violet-100"
                         : "border-white/10 bg-white/[0.02] text-slate-400 hover:text-slate-200"
@@ -614,7 +616,7 @@ export function SecurityCenterView({
                 onChange={(e) => onSecPrInputChange(e.target.value)}
                 placeholder="PR # (optional)"
                 aria-label="Optional Pull Request number"
-                className="w-28 rounded-md border border-white/10 bg-[#121827] px-2 py-0.5 font-mono text-[11px] text-slate-200 placeholder:text-slate-500"
+                className="w-28 rounded-md border border-white/10 bg-surface-2 px-2 py-0.5 font-mono text-[11px] text-slate-200 placeholder:text-slate-500"
               />
             </div>
           </div>
@@ -636,7 +638,7 @@ export function SecurityCenterView({
               e.preventDefault();
               void launchCustomAudit();
             }}
-            className="flex items-end gap-2 rounded-xl border border-white/12 bg-[#111827] px-3 py-2 focus-within:border-emerald-500/50"
+            className="flex items-end gap-2 rounded-xl border border-white/12 bg-surface-2 px-3 py-2 focus-within:border-emerald-500/50"
           >
             <textarea
               rows={1}

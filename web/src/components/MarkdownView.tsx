@@ -79,7 +79,7 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   return (
     <div className="my-2.5 overflow-hidden rounded-xl border border-white/10 bg-[#080d18]">
       <div className="flex items-center justify-between border-b border-white/[0.07] bg-white/[0.02] px-3 py-1.5">
-        <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+        <span className="font-mono text-[11px] font-semibold uppercase tracking-wider text-slate-400">
           {lang || "code"}
         </span>
         <button
@@ -89,7 +89,7 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
             setCopied(true);
             window.setTimeout(() => setCopied(false), 1600);
           }}
-          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium text-slate-400 transition hover:bg-white/[0.06] hover:text-slate-100"
+          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-slate-400 transition hover:bg-white/[0.06] hover:text-slate-100"
         >
           {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
           {copied ? "Copied" : "Copy"}
@@ -171,7 +171,7 @@ export function MarkdownView({ text, className = "" }: { text: string; className
                 <li key={i} className={hasCheckboxes ? "flex items-start gap-2" : "pl-0.5"}>
                   {hasCheckboxes && (
                     <span
-                      className={`mt-1 inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border text-[9px] ${
+                      className={`mt-1 inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border text-[11px] ${
                         it.checked
                           ? "border-emerald-400/60 bg-emerald-500/25 text-emerald-300"
                           : "border-white/20 bg-white/[0.03] text-transparent"
@@ -216,7 +216,7 @@ export function MarkdownView({ text, className = "" }: { text: string; className
                 tabIndex={0}
                 role="region"
                 aria-label="Data table"
-                className="factory-scroll my-3.5 overflow-x-auto rounded-xl border border-white/[0.1] bg-[#0b101b]"
+                className="factory-scroll my-3.5 overflow-x-auto rounded-xl border border-white/[0.1] bg-surface-1"
               >
                 <table className="w-full border-collapse text-left text-[13px]">
                   <thead>

@@ -22,6 +22,12 @@ const RATE_LIMIT_PATTERNS = [
   /\b429\b/,
   /overloaded_error/i,
   /try again (?:at|in|after)/i,
+  // Newer and provider-specific wording (Claude, Gemini/Antigravity, Cursor, Devin):
+  /hit your (?:usage )?limit/i,
+  /\blimit reached\b/i,
+  /exhausted (?:your|the) (?:daily |weekly |monthly )?quota/i,
+  /(?:daily|monthly) (?:usage )?(?:limit|quota)/i,
+  /out of (?:credits|acus?)\b/i,
 ];
 
 const AUTH_OR_CREDIT_PATTERNS = [
@@ -104,7 +110,8 @@ export function selectDistributedDrivers({
   const healthy = ordered.filter((name) => {
     if (state?.isDriverCoolingDown?.(name)) return false;
     const healthStatus = state?.data?.driverHealth?.[name]?.status;
-    if (healthStatus && unhealthyStatuses.has(healthStatus)) return false;
+    // A rate limit ends with its cooldown (checked above); a recovered CLI rejoins the pool.
+    if (healthStatus && healthStatus !== "rate_limited" && unhealthyStatuses.has(healthStatus)) return false;
     // Devin joins the pool only after a CLI login probe marks it healthy.
     if (name === "devin" && healthStatus !== "healthy") return false;
     return true;
@@ -228,6 +235,7 @@ export async function invokeAgent(params) {
 
   let rateLimitedAll = true;
   let lastResult = null;
+  let firstFailure = null;
 
   for (const driverName of candidates) {
     if (state?.data?.driverHealth?.[driverName]?.status === "unconfigured") {
@@ -361,6 +369,16 @@ export async function invokeAgent(params) {
       };
     }
 
+    // The CLI's own verdict beats its exit code: an error turn that exits 0 is not a success,
+    // and a rejected rate_limit_event is a hit limit (with the real reset time).
+    const signals = useStreamJson ? tracker.getRunSignals() : {};
+    if (signals.rateLimitRejected && (result.code !== 0 || signals.resultError)) {
+      result = { ...result, code: result.code || 1, stderr: `${result.stderr || ""}\nusage limit reached (rate_limit_event rejected)`.trim() };
+    } else if (result.code === 0 && signals.resultError) {
+      result = { ...result, code: 1, stderr: `${result.stderr || ""}\n${signals.resultError}`.trim() };
+    }
+    const structuredResetIso = signals.rateLimitRejected?.resetsAt ? new Date(signals.rateLimitRejected.resetsAt * 1000).toISOString() : null;
+
     const normalizedStdout = useStreamJson
       ? tracker.extractFinalText(result.stdout)
       : result.stdout;
@@ -400,6 +418,12 @@ export async function invokeAgent(params) {
         role,
         durationMs: result.durationMs,
       });
+      // It works again: clear a stale rate-limit/auth mark so parallel scheduling uses it again.
+      const health = state?.data?.driverHealth?.[driverName];
+      if (health && ["rate_limited", "auth_error", "error"].includes(health.status)) {
+        state.data.driverHealth[driverName] = { ...health, status: "healthy", checkedAt: new Date().toISOString(), detail: "Recovered: last run succeeded" };
+        state.save();
+      }
       return { ok: true, rateLimited: false, ...lastResult };
     }
 
@@ -459,7 +483,9 @@ export async function invokeAgent(params) {
         ? Math.max(config.budgets.rateLimitCooldownMin, 360)
         : config.budgets.rateLimitCooldownMin;
       const until = isLimit
-        ? quotaCooldownUntil(combinedErr, Date.now(), fallbackMin * 60 * 1000)
+        ? structuredResetIso && Date.parse(structuredResetIso) > Date.now()
+          ? structuredResetIso
+          : quotaCooldownUntil(combinedErr, Date.now(), fallbackMin * 60 * 1000)
         : new Date(Date.now() + config.budgets.rateLimitCooldownMin * 60 * 1000).toISOString();
       state?.setDriverCooldown(driverName, until, reason);
       if (state?.data) {
@@ -490,8 +516,12 @@ export async function invokeAgent(params) {
       code: result.code,
       timedOut: result.timedOut,
     });
-    return { ok: false, rateLimited: false, ...lastResult };
+    // Keep going: one CLI failing (or failing in a way we don't recognise) must not stop the
+    // remaining healthy CLIs from getting the task. Report the first failure if all of them fail.
+    firstFailure ??= { ok: false, rateLimited: false, ...lastResult };
   }
+
+  if (firstFailure) return firstFailure;
 
   return {
     ok: false,

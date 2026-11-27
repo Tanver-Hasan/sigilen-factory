@@ -1,3 +1,4 @@
+import { useAutoAnimate } from "@formkit/auto-animate/react";
 import { useState } from "react";
 
 type Subtask = { id?: string; title: string; labels?: string[]; depends_on?: string[]; body?: string };
@@ -26,6 +27,7 @@ export function PlanDraftEditor({
   const [form, setForm] = useState<Subtask | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [listRef] = useAutoAnimate<HTMLOListElement>();
 
   const save = async (subtasks: Subtask[]) => {
     setSaving(true);
@@ -57,7 +59,7 @@ export function PlanDraftEditor({
   const review = draft.review;
 
   return (
-    <div className="w-full basis-full space-y-2 rounded-xl border border-white/[0.07] bg-[#0e1422] p-2.5 text-[11px]">
+    <div className="w-full basis-full space-y-2 rounded-xl border border-white/[0.07] bg-surface-1 p-2.5 text-[11px]">
       <div className="flex flex-wrap items-center gap-2">
         <span className={`rounded px-1.5 py-0.5 font-semibold ${(lint.errors?.length ?? 0) > 0 ? "bg-rose-500/15 text-rose-200" : "bg-emerald-500/15 text-emerald-200"}`}>
           Checks: {(lint.errors?.length ?? 0) > 0 ? `${lint.errors!.length} problem(s)` : "passed"}
@@ -77,7 +79,7 @@ export function PlanDraftEditor({
         <div key={`plan-${k}`} className="text-rose-200">• {i.message}</div>
       ))}
       {error && <div className="text-rose-300">{error}</div>}
-      <ol className="space-y-1.5">
+      <ol ref={listRef} className="space-y-1.5">
         {draft.subtasks.map((st, idx) => (
           <li key={`${st.id}-${idx}`} className="rounded-lg bg-white/[0.03] p-2">
             {editing === idx && form ? (
@@ -95,7 +97,7 @@ export function PlanDraftEditor({
                   value={(form.depends_on || []).join(", ")}
                   onChange={(e) => setForm({ ...form, depends_on: e.target.value.split(",").map((d) => d.trim()).filter(Boolean) })}
                 />
-                <textarea className="h-40 w-full rounded bg-black/30 px-2 py-1 font-mono text-[10px] text-slate-200" value={form.body || ""} onChange={(e) => setForm({ ...form, body: e.target.value })} />
+                <textarea className="h-40 w-full rounded bg-black/30 px-2 py-1 font-mono text-[11px] text-slate-200" value={form.body || ""} onChange={(e) => setForm({ ...form, body: e.target.value })} />
                 <div className="flex gap-2">
                   <button type="button" disabled={saving} className="rounded bg-blue-600 px-2 py-1 font-semibold text-white" onClick={() => void save(draft.subtasks.map((s, i) => (i === idx ? form : s)))}>
                     {saving ? "Saving…" : "Save"}

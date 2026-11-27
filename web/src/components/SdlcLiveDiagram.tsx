@@ -318,7 +318,7 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace }: SdlcLiveDiagramPro
               Click any stage below to inspect the exact workflow, models, security guardrails, and persisted artifacts at that step.
             </p>
           </div>
-          <span className="rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-1 font-mono text-[10px] text-slate-300">
+          <span className="rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-1 font-mono text-[11px] text-slate-300">
             Selected: {activeStage.title}
           </span>
         </div>
@@ -572,7 +572,7 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace }: SdlcLiveDiagramPro
               >
                 {activeStage.title} · {activeStage.subtitle}
               </span>
-              <span className="rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-0.5 font-mono text-[10px] text-slate-300">
+              <span className="rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-0.5 font-mono text-[11px] text-slate-300">
                 {activeStage.live ? `LIVE: ${activeStage.badge}` : activeStage.badge}
               </span>
             </div>
@@ -589,7 +589,7 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace }: SdlcLiveDiagramPro
 
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
           {/* What Happens Here */}
-          <div className="rounded-xl border border-white/[0.07] bg-[#0e1422] p-4 lg:col-span-2">
+          <div className="rounded-xl border border-white/[0.07] bg-surface-1 p-4 lg:col-span-2">
             <h3 className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
               Exactly What Happens at This Stage
             </h3>
@@ -597,7 +597,7 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace }: SdlcLiveDiagramPro
               {activeStage.whatHappens.map((stepText, idx) => (
                 <li key={idx} className="flex items-start gap-2.5">
                   <span
-                    className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full font-mono text-[10px] font-bold"
+                    className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full font-mono text-[11px] font-bold"
                     style={{ backgroundColor: activeStage.accentBg, color: activeStage.accent }}
                   >
                     {idx + 1}
@@ -610,8 +610,8 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace }: SdlcLiveDiagramPro
 
           {/* Models, Security Guardrails & Artifact Storage */}
           <div className="flex flex-col gap-3">
-            <div className="rounded-xl border border-white/[0.07] bg-[#0e1422] p-3.5">
-              <h3 className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Models &amp; Tools</h3>
+            <div className="rounded-xl border border-white/[0.07] bg-surface-1 p-3.5">
+              <h3 className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Models &amp; Tools</h3>
               <ul className="mt-1.5 space-y-1 text-xs text-slate-200" role="list">
                 {activeStage.toolsAndModels.map((item) => (
                   <li key={item} className="font-mono text-[11px] text-blue-300">
@@ -622,7 +622,7 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace }: SdlcLiveDiagramPro
             </div>
 
             <div className="rounded-xl border border-emerald-500/20 bg-emerald-500/[0.04] p-3.5">
-              <h3 className="text-[10px] font-bold uppercase tracking-wider text-emerald-300">
+              <h3 className="text-[11px] font-bold uppercase tracking-wider text-emerald-300">
                 Security &amp; Guardrails
               </h3>
               <ul className="mt-1.5 space-y-1 text-[11px] text-slate-200" role="list">
@@ -632,8 +632,8 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace }: SdlcLiveDiagramPro
               </ul>
             </div>
 
-            <div className="rounded-xl border border-white/[0.07] bg-[#0e1422] p-3.5">
-              <h3 className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Stored Artifacts</h3>
+            <div className="rounded-xl border border-white/[0.07] bg-surface-1 p-3.5">
+              <h3 className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Stored Artifacts</h3>
               <div className="mt-1 font-mono text-[11px] text-amber-300">{activeStage.storedAt}</div>
             </div>
           </div>

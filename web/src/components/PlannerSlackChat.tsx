@@ -201,7 +201,7 @@ export function PlannerSlackChat({
             <h2 className="truncate text-[13.5px] font-semibold tracking-tight text-white">
               {repo} Research &amp; Plan
             </h2>
-            <span className="hidden rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-300 sm:inline-flex">
+            <span className="hidden rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-300 sm:inline-flex">
               Read-only
             </span>
           </div>
@@ -216,7 +216,7 @@ export function PlannerSlackChat({
             <span>{frontierDriver}</span>
             <span className="text-slate-500">/</span>
             <span className="font-semibold text-white">{frontierModel}</span>
-            <span className="rounded bg-white/[0.08] px-1.5 py-0.5 text-[9.5px] font-semibold text-amber-200">
+            <span className="rounded bg-white/[0.08] px-1.5 py-0.5 text-[11px] font-semibold text-amber-200">
               {getModelContextWindow(frontierModel)}
             </span>
           </span>
@@ -293,10 +293,10 @@ export function PlannerSlackChat({
                 if (isUser) {
                   return (
                     <article key={`${m.ts}-${idx}`} className={`${enterClass}flex justify-end`}>
-                      <div className="max-w-[85%] rounded-2xl border border-white/[0.09] bg-[#1a2234] px-4 py-3 text-[14px] leading-[1.65] text-slate-100 shadow-sm">
+                      <div className="max-w-[85%] rounded-2xl border border-white/[0.09] bg-surface-4 px-4 py-3 text-[14px] leading-[1.65] text-slate-100 shadow-sm">
                         <div className="whitespace-pre-wrap break-words">{m.text}</div>
                         {(timeStr || (isLastUser && onEditLast && !busy)) && (
-                          <div className="mt-1.5 flex items-center justify-end gap-2 font-mono text-[10px] text-slate-500">
+                          <div className="mt-1.5 flex items-center justify-end gap-2 font-mono text-[11px] text-slate-500">
                             {isLastUser && onEditLast && !busy && (
                               <button type="button" className="font-sans font-medium text-slate-400 hover:text-white" onClick={() => onEditLast(m.text)}>
                                 Edit
@@ -320,7 +320,7 @@ export function PlannerSlackChat({
                         {m.driver ? `${m.driver}/${m.model || "frontier"}` : "Research Planner"}
                       </span>
                       {timeStr && (
-                        <time dateTime={m.ts} className="font-mono text-[10.5px] text-slate-500">
+                        <time dateTime={m.ts} className="font-mono text-[11px] text-slate-500">
                           {timeStr}
                         </time>
                       )}
@@ -425,7 +425,7 @@ export function PlannerSlackChat({
                                 {toolEntries.slice(-6).map((t, idx) => (
                                   <span
                                     key={`${t.ts}-${idx}`}
-                                    className="inline-flex max-w-full items-center gap-1 rounded-md border border-white/10 bg-[#0b101b] px-2 py-0.5 font-mono text-[10.5px] text-slate-300"
+                                    className="inline-flex max-w-full items-center gap-1 rounded-md border border-white/10 bg-surface-1 px-2 py-0.5 font-mono text-[11px] text-slate-300"
                                   >
                                     <span className="text-amber-300">{t.text}</span>
                                     {t.detail && <span className="truncate text-slate-400">{t.detail}</span>}
@@ -506,7 +506,7 @@ export function PlannerSlackChat({
                 <Sparkles className="h-3.5 w-3.5 text-amber-300" aria-hidden="true" />
                 Draft Plan
               </button>
-              <span className="hidden font-mono text-[10.5px] text-slate-500 sm:inline">
+              <span className="hidden font-mono text-[11px] text-slate-500 sm:inline">
                 {frontierDriver}/{frontierModel} · {getModelContextWindow(frontierModel)}
               </span>
             </div>

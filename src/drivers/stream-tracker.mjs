@@ -285,6 +285,9 @@ export function createWorkerStreamTracker({
   let finalResultText = null;
   let sessionId = null;
   let resultMeta = null;
+  // How the CLI said the turn ended, independent of its exit code (Claude can exit 0 on an error turn).
+  let resultError = null;
+  let rateLimitRejected = null;
   const textFragments = [];
 
   function checkDoomLoop(toolName, target) {
@@ -320,6 +323,16 @@ export function createWorkerStreamTracker({
     }
     if (!evt || typeof evt !== "object") return;
     if (typeof evt.session_id === "string" && evt.session_id) sessionId = evt.session_id;
+    if (evt.type === "rate_limit_event") {
+      const info = evt.rate_limit_info || {};
+      // "allowed" events carry the rolling window too; only a rejected request is a hit limit.
+      if (String(info.status || "").toLowerCase() === "rejected") {
+        rateLimitRejected = { resetsAt: Number(info.resetsAt) || null, type: info.rateLimitType || null };
+      }
+    }
+    if (evt.type === "result" && (evt.is_error === true || /^error/i.test(String(evt.subtype || "")))) {
+      resultError = String(evt.error || evt.result || evt.subtype || "CLI reported an error result").slice(0, 600);
+    }
     if (evt.type === "result") {
       // Claude's end-of-run report: turns, tokens (incl. cache reads), duration, estimated cost.
       const usage = evt.usage || {};
@@ -590,6 +603,13 @@ export function createWorkerStreamTracker({
     return rawStdout;
   }
 
-  return { handleLine, finish, extractFinalText, getSessionId: () => sessionId, getResultMeta: () => resultMeta };
+  return {
+    handleLine,
+    finish,
+    extractFinalText,
+    getSessionId: () => sessionId,
+    getResultMeta: () => resultMeta,
+    getRunSignals: () => ({ resultError, rateLimitRejected }),
+  };
 }
 

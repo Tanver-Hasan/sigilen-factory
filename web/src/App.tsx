@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useAutoAnimate } from "@formkit/auto-animate/react";
+import { flushSync } from "react-dom";
 import { EvalQualityPanel } from "./components/EvalQualityPanel";
 import { PlanDraftEditor } from "./components/PlanDraftEditor";
 import { LeadTimePanel } from "./components/LeadTimePanel";
@@ -1060,6 +1062,24 @@ export function App() {
   const maxSlots = status?.concurrency || plan?.concurrency || 2;
   const slotsFull = activeRunsList.length >= maxSlots;
   const totalActiveSubagents = liveWorkers.reduce((acc, w) => acc + w.subagents.filter((s) => s.status === "running").length, 0);
+  // The queue rail only earns its column on Build and Overview; elsewhere the content gets the width.
+  const showRightRail = view === "backlog" || view === "overview";
+  // Smooth cross-fade between views where the browser supports it (reduced motion: instant).
+  const changeView = useCallback((next: ViewId) => {
+    const doc = document as Document & { startViewTransition?: (update: () => void) => unknown };
+    const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    if (!doc.startViewTransition || reduce) {
+      setView(next);
+      return;
+    }
+    doc.startViewTransition(() => flushSync(() => setView(next)));
+  }, []);
+  // Lists that change on every poll animate items in, out and into place instead of jumping.
+  const [pipelinesListRef] = useAutoAnimate<HTMLDivElement>();
+  const [trackedListRef] = useAutoAnimate<HTMLUListElement>();
+  const [workersListRef] = useAutoAnimate<HTMLUListElement>();
+  const [deployListRef] = useAutoAnimate<HTMLUListElement>();
+
   // One navigation list for the desktop sidebar and the mobile menu, so the two can't drift apart.
   const navItems = [
     { id: "overview", label: "SDLC & Security", icon: GitBranch, count: 7 },
@@ -1150,7 +1170,7 @@ export function App() {
               onClick={() => setMobileMenuOpen(true)}
               aria-label="Open navigation menu"
               aria-expanded={mobileMenuOpen}
-              className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/12 bg-[#111827] text-slate-200 transition hover:border-white/25 hover:bg-[#1a243b] lg:hidden"
+              className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/12 bg-surface-2 text-slate-200 transition hover:border-white/25 hover:bg-surface-4 lg:hidden"
             >
               <Menu className="h-5 w-5" aria-hidden="true" />
             </button>
@@ -1163,7 +1183,7 @@ export function App() {
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <h1 className="truncate text-sm font-bold tracking-tight text-white sm:text-[15px]">VerifyX Factory</h1>
-                <span className="hidden rounded-md border border-blue-400/25 bg-blue-500/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-blue-300 sm:inline-block">
+                <span className="hidden rounded-md border border-blue-400/25 bg-blue-500/10 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-blue-300 sm:inline-block">
                   Flue 2.3
                 </span>
               </div>
@@ -1192,7 +1212,7 @@ export function App() {
               aria-expanded={mobileControlsOpen}
               className={`inline-flex min-h-9 items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-semibold transition ${mobileControlsOpen
                   ? "border-blue-400/50 bg-blue-500/20 text-blue-100"
-                  : "border-white/12 bg-[#111827] text-slate-200"
+                  : "border-white/12 bg-surface-2 text-slate-200"
                 }`}
             >
               <Wrench className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1285,7 +1305,7 @@ export function App() {
               <button
                 type="button"
                 onClick={handleSetFocus}
-                className="min-h-8 rounded-lg border border-white/10 bg-[#141c2e] px-2.5 py-1 text-xs font-semibold text-slate-200 transition hover:border-white/25 hover:bg-[#1c2740]"
+                className="min-h-8 rounded-lg border border-white/10 bg-surface-3 px-2.5 py-1 text-xs font-semibold text-slate-200 transition hover:border-white/25 hover:bg-surface-4"
               >
                 Set Focus
               </button>
@@ -1297,7 +1317,7 @@ export function App() {
                 type="button"
                 onClick={() => void Promise.all([loadPlanAndStatus(), loadLogs(), loadShell(), loadEpics(repo, true)])}
                 aria-label="Refresh factory data"
-                className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-white/10 bg-[#111827] px-3 py-1.5 text-xs font-semibold text-slate-200 transition hover:border-white/25 hover:bg-[#1a243b]"
+                className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-white/10 bg-surface-2 px-3 py-1.5 text-xs font-semibold text-slate-200 transition hover:border-white/25 hover:bg-surface-4"
               >
                 <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
                 Refresh
@@ -1321,7 +1341,7 @@ export function App() {
               <button
                 type="button"
                 onClick={handleShepherd}
-                className="min-h-9 rounded-lg border border-white/10 bg-[#111827] px-3 py-1.5 text-xs font-semibold text-slate-200 transition hover:border-white/25 hover:bg-[#1a243b] disabled:opacity-45"
+                className="min-h-9 rounded-lg border border-white/10 bg-surface-2 px-3 py-1.5 text-xs font-semibold text-slate-200 transition hover:border-white/25 hover:bg-surface-4 disabled:opacity-45"
               >
                 PR Pilot
               </button>
@@ -1339,7 +1359,7 @@ export function App() {
         </div>
       </header>
 
-      <div className="mx-auto grid max-w-[1800px] grid-cols-1 gap-4 px-3 py-3 pb-24 sm:gap-5 sm:px-5 sm:py-5 lg:grid-cols-[248px_minmax(0,1fr)] lg:pb-6 xl:grid-cols-[248px_minmax(0,1fr)_324px]">
+      <div className={`mx-auto grid max-w-[1800px] grid-cols-1 gap-4 px-3 py-3 pb-24 sm:gap-5 sm:px-5 sm:py-5 lg:grid-cols-[248px_minmax(0,1fr)] lg:pb-6 ${showRightRail ? "xl:grid-cols-[248px_minmax(0,1fr)_324px]" : "xl:grid-cols-[248px_minmax(0,1fr)]"}`}>
         {/* Sidebar Navigation (desktop; mobile uses slide-over drawer + bottom bar) */}
         <aside className="hidden min-w-0 flex-col gap-4 lg:flex">
           <nav aria-label="Primary" className="panel-surface squircle flex flex-col gap-1 rounded-2xl p-2">
@@ -1351,7 +1371,7 @@ export function App() {
                   key={item.id}
                   type="button"
                   aria-current={active ? "page" : undefined}
-                  onClick={() => setView(item.id)}
+                  onClick={() => changeView(item.id)}
                   className={`relative flex min-h-10 items-center justify-between gap-2.5 rounded-xl border px-3 py-2 text-left text-xs font-semibold transition ${active
                       ? "border-blue-500/40 bg-gradient-to-r from-blue-500/20 to-indigo-500/10 text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]"
                       : "border-transparent bg-transparent text-slate-400 hover:bg-white/[0.04] hover:text-slate-200"
@@ -1368,7 +1388,7 @@ export function App() {
                     <span className="whitespace-nowrap">{item.label}</span>
                   </span>
                   <span
-                    className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold tabular-nums ${active ? "bg-blue-500/25 text-blue-200" : "bg-white/[0.06] text-slate-400"
+                    className={`rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold tabular-nums ${active ? "bg-blue-500/25 text-blue-200" : "bg-white/[0.06] text-slate-400"
                       }`}
                   >
                     {item.count}
@@ -1382,7 +1402,7 @@ export function App() {
           <div className="panel-surface squircle hidden rounded-2xl p-4 lg:flex lg:flex-col lg:gap-3">
             <div className="flex items-center justify-between">
               <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Runtime</span>
-              <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
+              <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[11px] font-semibold text-emerald-300">
                 <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" aria-hidden="true" />
                 online
               </span>
@@ -1414,6 +1434,11 @@ export function App() {
 
         {/* Main Workspace */}
         <main id="main-content" tabIndex={-1} className="flex flex-col gap-5 outline-none">
+          {!showRightRail && (
+            <div className="hidden xl:block">
+              <McpLoginPrompt items={expiredMcp} busy={mcpSignInBusy} onSignIn={startMcpSignIn} />
+            </div>
+          )}
           {/* Status Toast (Polite Live Region) */}
           <div aria-live="polite" className="min-h-0">
             {toast && (
@@ -1476,7 +1501,7 @@ export function App() {
                 };
                 const dest = map[step];
                 if (!dest) return;
-                setView(dest.target);
+                changeView(dest.target);
                 if (step === 1) setPlannerWorkspaceTab("chat");
                 if (step === 2) {
                   setPlannerWorkspaceTab("plan");
@@ -1500,7 +1525,7 @@ export function App() {
                       Active Epics
                     </span>
                     <div className="flex items-center gap-1.5">
-                      <span className="rounded-full bg-blue-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-blue-300">
+                      <span className="rounded-full bg-blue-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-blue-300">
                         {epics.filter((ep) => ep.progress.total > 0 && ep.progress.completed < ep.progress.total).length} active
                       </span>
                       <Layers className="h-3.5 w-3.5 text-blue-400" aria-hidden="true" />
@@ -1537,7 +1562,7 @@ export function App() {
                               type="button"
                               onClick={() => setEpic(String(ep.number))}
                               title={ep.title}
-                              className={`rounded-md border px-2 py-0.5 font-mono text-[10px] font-semibold transition ${isCur
+                              className={`rounded-md border px-2 py-0.5 font-mono text-[11px] font-semibold transition ${isCur
                                   ? "border-blue-400/60 bg-blue-500/20 text-blue-200"
                                   : "border-white/10 bg-white/[0.03] text-slate-400 hover:border-white/25 hover:text-slate-200"
                                 }`}
@@ -1609,7 +1634,7 @@ export function App() {
                         <span className="rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold tabular-nums text-emerald-200">
                           {livePipelines.length}/{maxSlots} slots
                         </span>
-                        <span className="rounded-full border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[10px] font-medium text-emerald-300/80">
+                        <span className="rounded-full border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[11px] font-medium text-emerald-300/80">
                           Auto-sync · 1.5s
                         </span>
                       </div>
@@ -1617,7 +1642,7 @@ export function App() {
                         Click any pipeline card to view its dedicated logs &amp; live worker output
                       </span>
                     </div>
-                    <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-2">
+                    <div ref={pipelinesListRef} className="grid grid-cols-1 gap-3.5 lg:grid-cols-2">
                       {livePipelines.map((p) => {
                         const showPrGateAB =
                           p.phase === "pr_gate_b" ||
@@ -1669,7 +1694,7 @@ export function App() {
                             }}
                             className={`cursor-pointer rounded-xl border p-4 text-left transition ${isSelected
                                 ? "border-emerald-400/75 bg-[#0a131a] ring-1 ring-emerald-400/50 shadow-[0_0_24px_rgba(16,185,129,0.14)]"
-                                : "border-white/[0.08] bg-[#080c14] hover:border-white/20 hover:bg-[#0b111c]"
+                                : "border-white/[0.08] bg-surface-1 hover:border-white/20 hover:bg-[#0b111c]"
                               }`}
                           >
                             <div className="flex items-start justify-between gap-2">
@@ -1682,7 +1707,7 @@ export function App() {
                                     {p.issueNumber > 0 ? `#${p.issueNumber} ${p.title}` : p.title}
                                   </span>
                                   {isSelected && (
-                                    <span className="shrink-0 rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-emerald-300">
+                                    <span className="shrink-0 rounded-full bg-emerald-500/20 px-2 py-0.5 text-[11px] font-bold uppercase tracking-wide text-emerald-300">
                                       Inspecting
                                     </span>
                                   )}
@@ -1720,31 +1745,34 @@ export function App() {
                               <span className="min-w-0 truncate">{p.currentStep}</span>
                             </div>
 
-                            <div className={`mt-3.5 grid gap-1.5 ${showPrGateAB ? "grid-cols-3" : "grid-cols-4"}`}>
-                              {stages.map((st, idx) => {
-                                const isDone = idx < curIdx;
-                                const isActive = idx === curIdx;
-                                const cls = isActive
-                                  ? "active-gate-glow border-emerald-400/70 bg-emerald-500/20 text-emerald-100"
-                                  : isDone
-                                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300/90"
-                                    : "border-white/[0.07] bg-white/[0.02] text-slate-500";
-                                return (
-                                  <div
-                                    key={st.id}
-                                    className={`flex items-center justify-center gap-1.5 rounded-lg border px-2 py-1.5 text-[11px] font-semibold tracking-tight transition ${cls}`}
-                                  >
-                                    {isActive && (
-                                      <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
-                                        <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
-                                        <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-300" />
+                            <div className="mt-3.5">
+                              <ol className="flex gap-1" aria-label="Pipeline progress">
+                                {stages.map((st, idx) => {
+                                  const state = idx < curIdx ? "done" : idx === curIdx ? "active" : "todo";
+                                  return (
+                                    <li
+                                      key={st.id}
+                                      title={st.label.replace(/^\d+\.\s*/, "")}
+                                      className={`h-1.5 flex-1 rounded-full transition-colors ${
+                                        state === "done" ? "bg-emerald-500/70" : state === "active" ? "active-gate-glow bg-emerald-300" : "bg-white/[0.08]"
+                                      }`}
+                                    >
+                                      <span className="sr-only">
+                                        {st.label.replace(/^\d+\.\s*/, "")}: {state === "done" ? "done" : state === "active" ? "in progress" : "not started"}
                                       </span>
-                                    )}
-                                    {isDone && <span aria-hidden="true">✓</span>}
-                                    <span className="truncate">{st.label}</span>
-                                  </div>
-                                );
-                              })}
+                                    </li>
+                                  );
+                                })}
+                              </ol>
+                              <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px]">
+                                <span className="font-semibold text-emerald-200">
+                                  {curIdx >= 0 ? stages[curIdx].label.replace(/^\d+\.\s*/, "") : "Queued"}
+                                </span>
+                                <span className="truncate text-slate-500">
+                                  {curIdx >= 0 ? `Step ${curIdx + 1} of ${stages.length}` : `${stages.length} steps`}
+                                  {curIdx >= 0 && curIdx < stages.length - 1 ? ` · next: ${stages[curIdx + 1].label.replace(/^\d+\.\s*/, "")}` : ""}
+                                </span>
+                              </div>
                             </div>
 
                             {(p.reworkNote || (p.gateBDefects && p.gateBDefects.length > 0)) && (
@@ -1762,7 +1790,7 @@ export function App() {
                                   <ul className="mt-2 space-y-1" role="list">
                                     {p.gateBDefects.map((d, i) => (
                                       <li key={`${d.file || "defect"}-${i}`} className="flex items-start gap-2 text-[11px] text-slate-200">
-                                        <span className="mt-0.5 shrink-0 rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-amber-200">
+                                        <span className="mt-0.5 shrink-0 rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[11px] font-semibold uppercase text-amber-200">
                                           {d.severity}
                                         </span>
                                         <span className="min-w-0">
@@ -1816,7 +1844,7 @@ export function App() {
                     </div>
 
                     {/* Isolated Live Logs & Worker Stream for the Selected Pipeline */}
-                    <div className="mt-4 rounded-xl border border-white/[0.08] bg-[#06090f] p-3.5">
+                    <div className="mt-4 rounded-xl border border-white/[0.08] bg-surface-0 p-3.5">
                       <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
                         <div className="flex flex-wrap items-center gap-2 text-xs">
                           <span className="font-bold text-emerald-300">
@@ -1850,9 +1878,9 @@ export function App() {
                           type="button"
                           onClick={() => {
                             setLogIssueFilter(selectedIssueStr);
-                            setView("agents");
+                            changeView("agents");
                           }}
-                          className="rounded-lg border border-white/10 bg-[#141c2e] px-2.5 py-1 text-[11px] font-semibold text-slate-200 hover:bg-[#1a243b]"
+                          className="rounded-lg border border-white/10 bg-surface-3 px-2.5 py-1 text-[11px] font-semibold text-slate-200 hover:bg-surface-4"
                         >
                           Open Full Logs for #{activeSelectedPipeline.issueNumber}
                         </button>
@@ -1917,7 +1945,7 @@ export function App() {
                                   {badges.map((b, bi) => (
                                     <span
                                       key={`${b}-${bi}`}
-                                      className="ml-1.5 inline-block rounded bg-white/[0.07] px-1.5 py-0.5 text-[10px] font-semibold text-slate-200"
+                                      className="ml-1.5 inline-block rounded bg-white/[0.07] px-1.5 py-0.5 text-[11px] font-semibold text-slate-200"
                                     >
                                       {b}
                                     </span>
@@ -1957,7 +1985,7 @@ export function App() {
                       (plan?.eligible || []).map((item) => (
                         <li
                           key={item.number}
-                          className="rounded-xl border border-white/[0.07] bg-[#121827] p-3.5 transition hover:border-white/15"
+                          className="rounded-xl border border-white/[0.07] bg-surface-2 p-3.5 transition hover:border-white/15"
                         >
                           <div className="flex items-start justify-between gap-2">
                             <a
@@ -2000,7 +2028,7 @@ export function App() {
                       </li>
                     ) : (
                       (plan?.skipped || []).map((s) => (
-                        <li key={s.number} className="rounded-xl border border-white/[0.07] bg-[#121827] p-3">
+                        <li key={s.number} className="rounded-xl border border-white/[0.07] bg-surface-2 p-3">
                           <div className="flex items-start justify-between gap-2">
                             <a
                               href={`https://github.com/${repoFull}/issues/${s.number}`}
@@ -2034,7 +2062,7 @@ export function App() {
                     {trackedItems.length} tracked
                   </span>
                 </div>
-                <ul className="factory-scroll flex max-h-[700px] flex-col gap-3 overflow-y-auto pr-1" role="list">
+                <ul ref={trackedListRef} className="factory-scroll flex max-h-[700px] flex-col gap-3 overflow-y-auto pr-1" role="list">
                   {trackedItems.length === 0 ? (
                     <li className="rounded-xl border border-dashed border-white/10 p-6 text-center text-xs text-slate-400">
                       No runs tracked yet. Click &ldquo;Run Next Subtask&rdquo; to start.
@@ -2043,7 +2071,7 @@ export function App() {
                     trackedItems.map((it) => {
                       const needsAction = it.stage === "needs_owner_approval" || it.stage === "blocked";
                       return (
-                        <li key={`${it.repo}#${it.issueNumber}`} className="rounded-xl border border-white/[0.08] bg-[#121827] p-4">
+                        <li key={`${it.repo}#${it.issueNumber}`} className="rounded-xl border border-white/[0.08] bg-surface-2 p-4">
                           <div className="flex items-start justify-between gap-2">
                             <a
                               href={`https://github.com/${it.repo}/issues/${it.issueNumber}`}
@@ -2095,7 +2123,7 @@ export function App() {
                                 type="button"
                                 disabled={approvingIssue === it.issueNumber}
                                 onClick={() => void handleDeferIssue(it.issueNumber, false, it.repo)}
-                                className="inline-flex min-h-8 items-center rounded-lg border border-white/15 bg-[#182136] px-3 py-1 text-xs font-semibold text-slate-100 hover:bg-[#202c46] disabled:opacity-45"
+                                className="inline-flex min-h-8 items-center rounded-lg border border-white/15 bg-surface-3 px-3 py-1 text-xs font-semibold text-slate-100 hover:bg-surface-4 disabled:opacity-45"
                               >
                                 Return to queue
                               </button>
@@ -2173,7 +2201,7 @@ export function App() {
                                       type="button"
                                       disabled={approvingIssue === it.issueNumber}
                                       onClick={() => void handleApprove(it.issueNumber, false)}
-                                      className="min-h-8 rounded-lg border border-white/15 bg-[#182136] px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-[#202c46] disabled:opacity-50"
+                                      className="min-h-8 rounded-lg border border-white/15 bg-surface-3 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-surface-4 disabled:opacity-50"
                                     >
                                       Approve &amp; Queue
                                     </button>
@@ -2217,7 +2245,7 @@ export function App() {
                     No active worker containers right now. When a worker spawns internal subagents (Claude Agent/Task, Antigravity subagents), they appear live in this tree.
                   </div>
                 ) : (
-                  <ul className="flex flex-col gap-3" aria-label="Running agents">
+                  <ul ref={workersListRef} className="flex flex-col gap-3" aria-label="Running agents">
                     {liveWorkers.map((w) => (
                       <li key={w.id} className="rounded-xl border border-blue-500/30 bg-blue-500/[0.07] p-3.5">
                         <div className="flex items-center justify-between gap-2">
@@ -2225,7 +2253,7 @@ export function App() {
                             <Workflow className="h-4 w-4 text-blue-400" aria-hidden="true" />
                             {w.driver}/{w.model} · {w.role}
                             {w.issueNumber ? <span className="font-mono text-blue-200">#{w.issueNumber}</span> : null}
-                            <span className="font-mono text-[10px] font-normal text-slate-400">{formatElapsed(w.startedAt)}</span>
+                            <span className="font-mono text-[11px] font-normal text-slate-400">{formatElapsed(w.startedAt)}</span>
                           </span>
                           <span className="rounded-full bg-blue-500/20 px-2 py-0.5 font-mono text-[11px] text-blue-200">
                             {w.currentAction}
@@ -2235,7 +2263,7 @@ export function App() {
                           <div className="factory-scroll mt-2.5 max-h-[210px] space-y-1.5 overflow-y-auto rounded-lg border border-white/[0.06] bg-[#070b13] p-2.5 text-[11px]">
                             {w.activity.slice(-12).map((act, i) => (
                               <div key={`${act.ts}-${i}`} className="flex items-start gap-2 leading-snug">
-                                <span className="shrink-0 font-mono text-[10px] text-slate-500">
+                                <span className="shrink-0 font-mono text-[11px] text-slate-500">
                                   {formatLocalTime(act.ts)}
                                 </span>
                                 {act.kind === "thinking" ? (
@@ -2258,12 +2286,12 @@ export function App() {
                         {w.subagents.length > 0 && (
                           <ul className="mt-2.5 space-y-2 border-l border-violet-500/40 pl-3" aria-label="Subagents">
                             {w.subagents.map((s) => (
-                              <li key={s.id} className="rounded-lg bg-[#0b101b] p-2.5 text-xs">
+                              <li key={s.id} className="rounded-lg bg-surface-1 p-2.5 text-xs">
                                 <div className="flex items-center justify-between gap-2">
                                   <span className="font-semibold text-violet-200">
                                     ↳ {s.role} ({s.toolName})
                                   </span>
-                                  <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${stageBadgeClass(s.status)}`}>
+                                  <span className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${stageBadgeClass(s.status)}`}>
                                     {s.status}
                                   </span>
                                 </div>
@@ -2287,12 +2315,12 @@ export function App() {
                         .slice()
                         .reverse()
                         .map((s) => (
-                          <li key={s.id} className="rounded-lg border border-white/[0.07] bg-[#121827] p-2.5 text-xs">
+                          <li key={s.id} className="rounded-lg border border-white/[0.07] bg-surface-2 p-2.5 text-xs">
                             <div className="flex items-center justify-between gap-2">
                               <span className="font-semibold text-slate-200">
                                 {s.driver} → {s.role}
                               </span>
-                              <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${stageBadgeClass(s.status)}`}>
+                              <span className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${stageBadgeClass(s.status)}`}>
                                 {s.status}
                               </span>
                             </div>
@@ -2368,7 +2396,7 @@ export function App() {
 
                 <div
                   ref={logBoxRef}
-                  className="factory-scroll h-[60vh] max-h-[520px] min-h-[280px] overflow-y-auto rounded-xl border border-white/[0.08] bg-[#06090f] p-3 font-mono text-xs leading-relaxed"
+                  className="factory-scroll h-[60vh] max-h-[520px] min-h-[280px] overflow-y-auto rounded-xl border border-white/[0.08] bg-surface-0 p-3 font-mono text-xs leading-relaxed"
                 >
                   {filteredLogs.length === 0 ? (
                     <div className="p-6 text-center text-slate-500">No log events matching filter.</div>
@@ -2403,7 +2431,7 @@ export function App() {
                             {badges.map((b, bi) => (
                               <span
                                 key={`${b}-${bi}`}
-                                className="ml-1.5 inline-block rounded bg-white/[0.07] px-1.5 py-0.5 text-[10px] font-semibold text-slate-200"
+                                className="ml-1.5 inline-block rounded bg-white/[0.07] px-1.5 py-0.5 text-[11px] font-semibold text-slate-200"
                               >
                                 {b}
                               </span>
@@ -2440,7 +2468,7 @@ export function App() {
                     id="shell-target-agent"
                     value={shellTargetIssue}
                     onChange={(e) => setShellTargetIssue(e.target.value)}
-                    className="min-h-9 max-w-[260px] rounded-lg border border-white/10 bg-[#121827] px-3 py-1.5 text-xs font-semibold text-slate-100"
+                    className="min-h-9 max-w-[260px] rounded-lg border border-white/10 bg-surface-2 px-3 py-1.5 text-xs font-semibold text-slate-100"
                   >
                     <option value="">General ({repo} repo)</option>
                     {livePipelines.map((p) => (
@@ -2456,7 +2484,7 @@ export function App() {
                     id="shell-driver"
                     value={shellDriver}
                     onChange={(e) => setShellDriver(e.target.value)}
-                    className="min-h-9 rounded-lg border border-white/10 bg-[#121827] px-3 py-1.5 text-xs font-semibold text-slate-100"
+                    className="min-h-9 rounded-lg border border-white/10 bg-surface-2 px-3 py-1.5 text-xs font-semibold text-slate-100"
                   >
                     <option value="auto">Auto (exact coding LLM → failover)</option>
                     <option value="claude">Claude Code</option>
@@ -2519,7 +2547,7 @@ export function App() {
 
               <div
                 ref={chatBoxRef}
-                className="factory-scroll flex h-[430px] flex-col gap-3 overflow-y-auto rounded-xl border border-white/[0.08] bg-[#06090f] p-4 text-xs"
+                className="factory-scroll flex h-[430px] flex-col gap-3 overflow-y-auto rounded-xl border border-white/[0.08] bg-surface-0 p-4 text-xs"
               >
                 {shellMessages.length === 0 ? (
                   <div className="my-auto text-center text-slate-500">
@@ -2533,10 +2561,10 @@ export function App() {
                           ? "self-end bg-blue-600/25 border border-blue-500/40 text-blue-50"
                           : m.role === "system"
                             ? "self-start bg-emerald-500/10 border border-emerald-500/30 text-emerald-200"
-                            : "self-start bg-[#121827] border border-white/[0.08] text-slate-100"
+                            : "self-start bg-surface-2 border border-white/[0.08] text-slate-100"
                         }`}
                     >
-                      <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      <div className="mb-1 text-[11px] font-bold uppercase tracking-wider text-slate-400">
                         {m.role} {m.driver ? `· ${m.driver}` : ""}
                       </div>
                       {m.text}
@@ -2591,7 +2619,7 @@ export function App() {
                   >
                     <Sparkles className="h-3.5 w-3.5 text-violet-300" aria-hidden="true" />
                     <span>Interactive Research &amp; Architecture Chat</span>
-                    <span className="rounded-full bg-white/[0.08] px-2 py-0.5 font-mono text-[10px] tabular-nums text-slate-200">
+                    <span className="rounded-full bg-white/[0.08] px-2 py-0.5 font-mono text-[11px] tabular-nums text-slate-200">
                       {plannerMessages.length}
                     </span>
                   </button>
@@ -2609,7 +2637,7 @@ export function App() {
                     <CheckCircle2 className="h-3.5 w-3.5 text-emerald-300" aria-hidden="true" />
                     <span>Draft Plan &amp; Owner Approval</span>
                     <span
-                      className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold ${plannerPublished?.epic
+                      className={`rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold ${plannerPublished?.epic
                           ? "bg-emerald-500/25 text-emerald-200"
                           : plannerDraft
                             ? "bg-amber-500/25 text-amber-200"
@@ -2625,21 +2653,6 @@ export function App() {
                   </button>
                 </div>
 
-                <button
-                  type="button"
-                  disabled={plannerBusy || (plannerMessages.length === 0 && !plannerDraft)}
-                  onClick={async () => {
-                    await fetch(`/api/planner/chat?repo=${encodeURIComponent(repo)}`, { method: "DELETE" });
-                    setPlannerMessages([]);
-                    setPlannerDraft(null);
-                    setPlannerPublished(null);
-                    setPlannerWorkspaceTab("chat");
-                    flash("Started a new research session");
-                  }}
-                  className="rounded-lg border border-white/10 bg-[#141c2e] px-2.5 py-1.5 text-[11px] font-semibold text-slate-300 transition hover:border-white/25 hover:bg-[#1c2740] disabled:opacity-40"
-                >
-                  New Session
-                </button>
               </div>
 
               {/* TAB 1: Full-Width Slack-Style Interactive Research Chat */}
@@ -2647,7 +2660,7 @@ export function App() {
                 <div className="mb-2 flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
                   {(() => {
                     const current = plannerThreads.find((t) => t.active);
-                    const btn = "rounded-md border border-white/10 bg-white/[0.04] px-2 py-0.5 font-semibold text-slate-200 hover:bg-white/[0.1] disabled:opacity-40";
+                    const btn = "btn";
                     return (
                       <div className="flex flex-wrap items-center gap-1.5">
                         <select
@@ -2655,7 +2668,7 @@ export function App() {
                           value={current?.id || ""}
                           disabled={plannerBusy || plannerThreads.length < 2}
                           onChange={(e) => void plannerThreadAction(`/api/planner/threads/${e.target.value}/open`, "POST")}
-                          className="max-w-[18rem] truncate rounded bg-black/30 px-1.5 py-0.5 text-slate-200"
+                          className="select-control max-w-[18rem] truncate"
                         >
                           {plannerThreads.length === 0 && <option value="">New conversation</option>}
                           {plannerThreads.map((t) => (
@@ -2683,7 +2696,7 @@ export function App() {
                             </button>
                             <button
                               type="button"
-                              className={btn}
+                              className={`${btn} btn-danger`}
                               disabled={plannerBusy}
                               onClick={() => {
                                 if (window.confirm(`Delete "${current.title}"? This cannot be undone.`)) {
@@ -2704,7 +2717,7 @@ export function App() {
                     <select
                       value={plannerMode}
                       onChange={(e) => setPlannerMode(e.target.value === "quick" ? "quick" : "deep")}
-                      className="rounded bg-black/30 px-1.5 py-0.5 text-slate-200"
+                      className="select-control"
                     >
                       <option value="deep">Deep research + plan</option>
                       <option value="quick">Quick answer</option>
@@ -2761,7 +2774,7 @@ export function App() {
                       </p>
                     </div>
                     <span
-                      className={`rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${plannerPublished?.epic
+                      className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${plannerPublished?.epic
                           ? stageBadgeClass("completed")
                           : plannerDraft
                             ? stageBadgeClass("needs_owner_approval")
@@ -2828,7 +2841,7 @@ export function App() {
                               return (
                                 <li
                                   key={`${st.id || idx}-${st.title}`}
-                                  className="rounded-xl border border-white/[0.08] bg-[#111827]/90 p-3"
+                                  className="rounded-xl border border-white/[0.08] bg-surface-2/90 p-3"
                                 >
                                   <div className="flex items-start justify-between gap-2">
                                     <div className="font-semibold text-slate-100">
@@ -2848,7 +2861,7 @@ export function App() {
                                     )}
                                   </div>
                                   {st.depends_on && st.depends_on.length > 0 && (
-                                    <div className="mt-1 font-mono text-[10px] text-amber-300">
+                                    <div className="mt-1 font-mono text-[11px] text-amber-300">
                                       Depends on: {st.depends_on.join(", ")}
                                     </div>
                                   )}
@@ -2857,7 +2870,7 @@ export function App() {
                                       <summary className="cursor-pointer text-[11px] text-slate-400 hover:text-slate-200">
                                         View full issue spec &amp; acceptance criteria
                                       </summary>
-                                      <div className="mt-2 whitespace-pre-wrap rounded-lg bg-[#080c14] p-2.5 text-[11px] text-slate-300">
+                                      <div className="mt-2 whitespace-pre-wrap rounded-lg bg-surface-1 p-2.5 text-[11px] text-slate-300">
                                         {st.body}
                                       </div>
                                     </details>
@@ -2868,19 +2881,19 @@ export function App() {
                           </ul>
                         )}
                         {plannerPreviewTab === "intent" && (
-                          <div className="whitespace-pre-wrap rounded-xl border border-white/[0.07] bg-[#080c14] p-3.5 text-[11px] leading-relaxed text-slate-300">
+                          <div className="whitespace-pre-wrap rounded-xl border border-white/[0.07] bg-surface-1 p-3.5 text-[11px] leading-relaxed text-slate-300">
                             {plannerDraft.intent_md || "No intent.md provided in this draft."}
                           </div>
                         )}
                         {plannerPreviewTab === "spec" && (
-                          <div className="whitespace-pre-wrap rounded-xl border border-white/[0.07] bg-[#080c14] p-3.5 text-[11px] leading-relaxed text-slate-300">
+                          <div className="whitespace-pre-wrap rounded-xl border border-white/[0.07] bg-surface-1 p-3.5 text-[11px] leading-relaxed text-slate-300">
                             {plannerDraft.spec_md || "No spec.md provided in this draft."}
                           </div>
                         )}
                       </div>
 
                       {/* Explicit Approval Action Footer */}
-                      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.08] bg-[#080c14]/90 px-4 py-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.08] bg-surface-1/90 px-4 py-3">
                         {plannerPublished?.epic?.url ? (
                           <a
                             href={plannerPublished.epic.url}
@@ -2930,7 +2943,7 @@ export function App() {
                 <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <div className="flex items-center gap-2">
-                      <span className="rounded-md border border-blue-500/35 bg-blue-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-blue-300">
+                      <span className="rounded-md border border-blue-500/35 bg-blue-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-blue-300">
                         PHASE 5
                       </span>
                       <h2 className="text-xs font-bold uppercase tracking-wider text-slate-100">
@@ -2944,7 +2957,7 @@ export function App() {
                   <button
                     type="button"
                     onClick={handleShepherd}
-                    className="rounded-lg border border-white/10 bg-[#141c2e] px-3 py-1.5 text-[11px] font-semibold text-slate-200 transition hover:border-white/25 hover:bg-[#1a243b]"
+                    className="rounded-lg border border-white/10 bg-surface-3 px-3 py-1.5 text-[11px] font-semibold text-slate-200 transition hover:border-white/25 hover:bg-surface-4"
                   >
                     Poll Deploys Now
                   </button>
@@ -2991,11 +3004,11 @@ export function App() {
                   }
                   return (
                     <>
-                    <ul className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3" role="list">
+                    <ul ref={deployListRef} className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3" role="list">
                       {deployTracked.slice(0, 9).map((it) => (
                         <li
                           key={`${it.repo}#${it.issueNumber}`}
-                          className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-[#121827]/90 px-3 py-2.5 text-xs"
+                          className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-surface-2/90 px-3 py-2.5 text-xs"
                         >
                           <div className="min-w-0">
                             <div className="font-mono font-semibold text-slate-100">
@@ -3012,11 +3025,11 @@ export function App() {
                               ) : null}
                             </div>
                             <div className="truncate text-[11px] text-slate-400">{it.title || it.repo}</div>
-                            <div className="text-[10px] text-slate-500">
+                            <div className="text-[11px] text-slate-500">
                               {ago((it as Record<string, any>).mergedAt || (it as Record<string, any>).updatedAt)}
                             </div>
                           </div>
-                          <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${deployBadge(it.stage)}`}>
+                          <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${deployBadge(it.stage)}`}>
                             {deployLabel[it.stage] || it.stage.replaceAll("_", " ")}
                           </span>
                         </li>
@@ -3047,7 +3060,7 @@ export function App() {
                         type="button"
                         disabled={maintainBusy}
                         onClick={() => void runMaintainCheck(false)}
-                        className="rounded-lg border border-white/10 bg-[#141c2e] px-2.5 py-1.5 text-[11px] font-semibold text-slate-200 hover:bg-[#1a243b] disabled:opacity-50"
+                        className="rounded-lg border border-white/10 bg-surface-3 px-2.5 py-1.5 text-[11px] font-semibold text-slate-200 hover:bg-surface-4 disabled:opacity-50"
                       >
                         {maintainBusy ? "Probing..." : "Run Live Check"}
                       </button>
@@ -3064,18 +3077,18 @@ export function App() {
                   {maintainReport ? (
                     <ul className="space-y-2" role="list">
                       {maintainReport.reports.map((r) => (
-                        <li key={r.service} className="rounded-xl border border-white/[0.07] bg-[#121827] px-3 py-2.5 text-xs">
+                        <li key={r.service} className="rounded-xl border border-white/[0.07] bg-surface-2 px-3 py-2.5 text-xs">
                           <div className="flex items-center justify-between gap-2">
                             <span className="font-mono font-semibold text-slate-100">{r.service}</span>
                             <div className="flex items-center gap-2">
                               <span className="font-mono text-[11px] text-slate-400">{r.durationMs}ms</span>
-                              <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${r.verdict === "PASS" ? stageBadgeClass("completed") : stageBadgeClass("failed")}`}>
+                              <span className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${r.verdict === "PASS" ? stageBadgeClass("completed") : stageBadgeClass("failed")}`}>
                                 {r.verdict}
                               </span>
                             </div>
                           </div>
                           {r.verdict !== "PASS" && r.reasons?.[0] && (
-                            <p className="mt-1 break-all font-mono text-[10px] text-rose-200/90">{r.reasons[0]}</p>
+                            <p className="mt-1 break-all font-mono text-[11px] text-rose-200/90">{r.reasons[0]}</p>
                           )}
                         </li>
                       ))}
@@ -3096,39 +3109,39 @@ export function App() {
                     <button
                       type="button"
                       onClick={() => void loadEvals()}
-                      className="rounded-lg border border-white/10 bg-[#141c2e] px-2.5 py-1 text-[11px] font-semibold text-slate-200 hover:bg-[#1a243b]"
+                      className="rounded-lg border border-white/10 bg-surface-3 px-2.5 py-1 text-[11px] font-semibold text-slate-200 hover:bg-surface-4"
                     >
                       Refresh
                     </button>
                   </div>
                   <div className="mb-3 grid grid-cols-4 gap-2 text-center">
-                    <div className="rounded-lg border border-white/[0.07] bg-[#121827] p-2">
+                    <div className="rounded-lg border border-white/[0.07] bg-surface-2 p-2">
                       <div className="text-base font-bold text-white">{evalsData?.evals?.totalRuns ?? 0}</div>
-                      <div className="text-[10px] text-slate-400">Runs</div>
+                      <div className="text-[11px] text-slate-400">Runs</div>
                     </div>
-                    <div className="rounded-lg border border-white/[0.07] bg-[#121827] p-2">
+                    <div className="rounded-lg border border-white/[0.07] bg-surface-2 p-2">
                       <div className="text-base font-bold text-emerald-300">{evalsData?.evals?.firstPassRatePct ?? 0}%</div>
-                      <div className="text-[10px] text-slate-400">1st Pass</div>
+                      <div className="text-[11px] text-slate-400">1st Pass</div>
                     </div>
-                    <div className="rounded-lg border border-white/[0.07] bg-[#121827] p-2">
+                    <div className="rounded-lg border border-white/[0.07] bg-surface-2 p-2">
                       <div className="text-base font-bold text-amber-300">{evalsData?.evals?.totalGateBDefectsCaught ?? 0}</div>
-                      <div className="text-[10px] text-slate-400">Gate B Catches</div>
+                      <div className="text-[11px] text-slate-400">Gate B Catches</div>
                     </div>
-                    <div className="rounded-lg border border-white/[0.07] bg-[#121827] p-2">
+                    <div className="rounded-lg border border-white/[0.07] bg-surface-2 p-2">
                       <div className="text-base font-bold text-blue-300">{evalsData?.evals?.avgDurationSec ?? 0}s</div>
-                      <div className="text-[10px] text-slate-400">Avg Time</div>
+                      <div className="text-[11px] text-slate-400">Avg Time</div>
                     </div>
                   </div>
                   <LeadTimePanel />
                   <EvalQualityPanel evals={evalsData?.evals as Record<string, any> | undefined} regression={evalsData?.regression} />
                   {(evalsData?.evals?.byModel?.length ?? 0) > 0 && (
-                    <div className="mb-3 rounded-xl border border-white/[0.07] bg-[#0e1422] p-2.5">
-                      <div className="mb-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                    <div className="mb-3 rounded-xl border border-white/[0.07] bg-surface-1 p-2.5">
+                      <div className="mb-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-400">
                         Per-Model Eval Scorecards
                       </div>
                       <div className="overflow-x-auto">
                         <table className="w-full text-left font-mono text-[11px]">
-                          <thead className="text-[10px] text-slate-500">
+                          <thead className="text-[11px] text-slate-500">
                             <tr>
                               <th className="pb-1 pr-2 font-semibold">Driver / Model</th>
                               <th className="pb-1 px-1.5 text-right font-semibold">Runs</th>
@@ -3150,7 +3163,7 @@ export function App() {
                                 <td className="py-1 px-1.5 text-right tabular-nums text-sky-300">
                                   {m.shipRatePct ?? m.firstPassRatePct}%
                                   {(m as Record<string, any>).shipCi?.n ? (
-                                    <span className="ml-1 text-[9px] text-slate-500">
+                                    <span className="ml-1 text-[11px] text-slate-500">
                                       {(m as Record<string, any>).shipCi.lo}–{(m as Record<string, any>).shipCi.hi}
                                     </span>
                                   ) : null}
@@ -3183,7 +3196,7 @@ export function App() {
                           await loadEvals();
                         }
                       }}
-                      className="rounded-md border border-violet-500/35 bg-violet-500/15 px-2 py-0.5 text-[10px] font-semibold text-violet-200 hover:bg-violet-500/25"
+                      className="rounded-md border border-violet-500/35 bg-violet-500/15 px-2 py-0.5 text-[11px] font-semibold text-violet-200 hover:bg-violet-500/25"
                     >
                       Consolidate &amp; Clean
                     </button>
@@ -3195,17 +3208,17 @@ export function App() {
                   ) : (
                     <ul className="factory-scroll mt-2 max-h-[220px] space-y-1.5 overflow-y-auto pr-1" role="list">
                       {(evalsData?.lessons ?? []).map((l) => (
-                        <li key={l.id} className="rounded-lg border border-white/[0.07] bg-[#121827] px-3 py-2 text-[11px] text-slate-200">
-                          <span className="mr-1.5 rounded bg-violet-500/20 px-1.5 py-0.5 font-mono text-[10px] text-violet-200">
+                        <li key={l.id} className="rounded-lg border border-white/[0.07] bg-surface-2 px-3 py-2 text-[11px] text-slate-200">
+                          <span className="mr-1.5 rounded bg-violet-500/20 px-1.5 py-0.5 font-mono text-[11px] text-violet-200">
                             {l.source}{l.count > 1 ? ` ×${l.count}` : ""}
                           </span>
                           {(l.packages?.length ?? 0) > 0 && (
-                            <span className="mr-1.5 rounded bg-blue-500/15 px-1.5 py-0.5 font-mono text-[10px] text-blue-300">
+                            <span className="mr-1.5 rounded bg-blue-500/15 px-1.5 py-0.5 font-mono text-[11px] text-blue-300">
                               {l.packages!.slice(0, 2).join(",")}
                             </span>
                           )}
                           {l.count >= 3 && (
-                            <span className="mr-1.5 rounded bg-emerald-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
+                            <span className="mr-1.5 rounded bg-emerald-500/20 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-emerald-300">
                               AGENTS.md candidate
                             </span>
                           )}
@@ -3222,7 +3235,7 @@ export function App() {
                 <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <div className="flex items-center gap-2">
-                      <span className="rounded-md border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
+                      <span className="rounded-md border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-emerald-300">
                         5-LAYER SECURITY
                       </span>
                       <h2 className="text-xs font-bold uppercase tracking-wider text-slate-100">
@@ -3243,26 +3256,26 @@ export function App() {
                   </div>
                 </div>
                 <div className="grid grid-cols-1 gap-2.5 text-xs md:grid-cols-2 xl:grid-cols-4">
-                  <div className="rounded-xl border border-white/[0.07] bg-[#111827]/90 p-3">
-                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Container Sandbox</div>
+                  <div className="rounded-xl border border-white/[0.07] bg-surface-2/90 p-3">
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Container Sandbox</div>
                     <div className="mt-1 font-mono text-[11px] text-emerald-300">
                       {securityAudit?.controls?.containerHardening || "--cap-drop=ALL · no-new-privileges · pids-limit=256"}
                     </div>
                   </div>
-                  <div className="rounded-xl border border-white/[0.07] bg-[#111827]/90 p-3">
-                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Managed Policy</div>
+                  <div className="rounded-xl border border-white/[0.07] bg-surface-2/90 p-3">
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Managed Policy</div>
                     <div className="mt-1 font-mono text-[11px] text-blue-300">
                       {securityAudit?.controls?.managedPolicy || "/etc/claude-code/managed-settings.json (ro)"}
                     </div>
                   </div>
-                  <div className="rounded-xl border border-white/[0.07] bg-[#111827]/90 p-3">
-                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Supply-Chain Guard</div>
+                  <div className="rounded-xl border border-white/[0.07] bg-surface-2/90 p-3">
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Supply-Chain Guard</div>
                     <div className="mt-1 font-mono text-[11px] text-amber-300">
                       {securityAudit?.controls?.supplyChainGuard || "pnpm-workspace.yaml · .npmrc · lifecycle scripts"}
                     </div>
                   </div>
-                  <div className="rounded-xl border border-white/[0.07] bg-[#111827]/90 p-3">
-                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Gate B-Sec Skills</div>
+                  <div className="rounded-xl border border-white/[0.07] bg-surface-2/90 p-3">
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Gate B-Sec Skills</div>
                     <div className="mt-1 font-mono text-[11px] text-violet-300">
                       {(securityAudit?.controls?.securitySkills || ["cloudflare-security-review", "security-audit", "threat-model-review"]).join(" · ")}
                     </div>
@@ -3275,15 +3288,15 @@ export function App() {
                       {(securityAudit?.recent ?? []).slice(0, 10).map((ev, idx) => (
                         <li
                           key={`${ev.ts}-${idx}`}
-                          className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-[#0e1422] px-3 py-1.5"
+                          className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-surface-1 px-3 py-1.5"
                         >
                           <div className="flex items-center gap-2 truncate">
-                            <span className="font-mono text-[10px] text-slate-500">{formatLocalTime(ev.ts)}</span>
+                            <span className="font-mono text-[11px] text-slate-500">{formatLocalTime(ev.ts)}</span>
                             {ev.issue && <span className="font-mono font-semibold text-blue-300">#{ev.issue}</span>}
                             <span className="truncate font-mono text-slate-200">{ev.event}</span>
                           </div>
                           <span
-                            className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${ev.event === "gate_a_sec_blocked" || ev.passed === false
+                            className={`shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${ev.event === "gate_a_sec_blocked" || ev.passed === false
                                 ? stageBadgeClass("failed")
                                 : stageBadgeClass("completed")
                               }`}
@@ -3405,10 +3418,10 @@ export function App() {
                         ? stageBadgeClass("blocked")
                         : stageBadgeClass("connected");
                   return (
-                    <li key={name} className="rounded-xl border border-white/[0.08] bg-[#111827]/90 p-4">
+                    <li key={name} className="rounded-xl border border-white/[0.08] bg-surface-2/90 p-4">
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-sm font-bold capitalize text-white">{name}</span>
-                        <span className={`rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${badgeStyle}`}>
+                        <span className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${badgeStyle}`}>
                           {badgeLabel}
                         </span>
                       </div>
@@ -3417,22 +3430,22 @@ export function App() {
                           {devinLoggedIn ? "Logged in" : health?.detail}
                         </div>
                       )}
-                      <div className="mt-3 space-y-1.5 rounded-lg bg-[#080c14] p-2.5 font-mono text-[11px] text-slate-300">
+                      <div className="mt-3 space-y-1.5 rounded-lg bg-surface-1 p-2.5 font-mono text-[11px] text-slate-300">
                         <div className="flex items-center justify-between gap-2">
                           <span>high: <span className="text-rose-300">{tiers.high}</span></span>
-                          <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[9.5px] text-slate-400">
+                          <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[11px] text-slate-400">
                             {getModelContextWindow(tiers.high)}
                           </span>
                         </div>
                         <div className="flex items-center justify-between gap-2">
                           <span>std:  <span className="text-blue-300">{tiers.standard}</span></span>
-                          <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[9.5px] text-slate-400">
+                          <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[11px] text-slate-400">
                             {getModelContextWindow(tiers.standard)}
                           </span>
                         </div>
                         <div className="flex items-center justify-between gap-2">
                           <span>fast: <span className="text-emerald-300">{tiers.fast}</span></span>
-                          <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[9.5px] text-slate-400">
+                          <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[11px] text-slate-400">
                             {getModelContextWindow(tiers.fast)}
                           </span>
                         </div>
@@ -3658,10 +3671,10 @@ export function App() {
                 </div>
                 <ul className="flex flex-col gap-2.5" role="list">
                   {(status?.skills || []).map((s) => (
-                    <li key={s.name} className="rounded-xl border border-white/[0.07] bg-[#121827] p-3.5">
+                    <li key={s.name} className="rounded-xl border border-white/[0.07] bg-surface-2 p-3.5">
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-xs font-bold text-white">{s.name}</span>
-                        <span className="rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                        <span className="rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-300">
                           {s.source}
                         </span>
                       </div>
@@ -3678,16 +3691,16 @@ export function App() {
                 </div>
                 <ul className="flex flex-col gap-2.5" role="list">
                   {(status?.mcp || []).map((m) => (
-                    <li key={m.name} className="rounded-xl border border-white/[0.07] bg-[#121827] p-3.5">
+                    <li key={m.name} className="rounded-xl border border-white/[0.07] bg-surface-2 p-3.5">
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-xs font-bold text-white">{m.name}</span>
                         <span className="flex items-center gap-1.5">
                           {m.mode === "code" && (
-                            <span className="rounded-full border border-blue-400/40 bg-blue-500/15 px-2 py-0.5 text-[10px] font-semibold text-blue-200">
+                            <span className="rounded-full border border-blue-400/40 bg-blue-500/15 px-2 py-0.5 text-[11px] font-semibold text-blue-200">
                               code mode
                             </span>
                           )}
-                          <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${stageBadgeClass(m.status)}`}>
+                          <span className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${stageBadgeClass(m.status)}`}>
                             {m.status}
                           </span>
                         </span>
@@ -3944,11 +3957,13 @@ export function App() {
         </main>
 
         {/* Right Rail: Live Queue & Completed Tracker (collapsed by default) */}
+        {showRightRail && (
         <aside aria-label="Queue and completed items" className="flex flex-col gap-4 xl:sticky xl:top-3 xl:self-start">
           <div className="hidden xl:block">
             <McpLoginPrompt items={expiredMcp} busy={mcpSignInBusy} onSignIn={startMcpSignIn} />
           </div>
-          <details className="factory-accordion panel-surface squircle rounded-2xl p-4">
+          {/* Open by default: the rail is only shown on Build/Overview, where the queue is the point. */}
+          <details open className="factory-accordion panel-surface squircle rounded-2xl p-4">
             <summary className="factory-accordion-summary rounded-lg py-0.5 text-[11px] font-bold uppercase tracking-wider text-slate-300 transition hover:text-white">
               <span className="flex flex-1 items-center justify-between gap-2">
                 <span>Queue &amp; Progress</span>
@@ -3979,11 +3994,11 @@ export function App() {
                       >
                         <div className="flex items-center justify-between gap-2">
                           <span className="font-mono font-semibold text-emerald-200">#{p.issueNumber}</span>
-                          <span className="truncate font-mono text-[10px] text-emerald-300">{p.phase}</span>
+                          <span className="truncate font-mono text-[11px] text-emerald-300">{p.phase}</span>
                         </div>
                         <div className="mt-0.5 line-clamp-2 text-[11px] text-slate-200">{p.title}</div>
                         {p.activeDriver && (
-                          <div className="mt-1 font-mono text-[10px] text-violet-300">
+                          <div className="mt-1 font-mono text-[11px] text-violet-300">
                             {p.activeDriver}/{p.activeModel || "default"}
                           </div>
                         )}
@@ -4022,7 +4037,7 @@ export function App() {
                             >
                               #{item.number}
                             </a>
-                            <span className="rounded-full bg-blue-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-blue-200">
+                            <span className="rounded-full bg-blue-500/15 px-1.5 py-0.5 text-[11px] font-semibold uppercase text-blue-200">
                               {item.tier}
                             </span>
                           </div>
@@ -4058,7 +4073,7 @@ export function App() {
                           >
                             #{item.number}
                           </a>
-                          <span className="truncate rounded-full bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-300">
+                          <span className="truncate rounded-full bg-amber-500/10 px-1.5 py-0.5 text-[11px] text-amber-300">
                             {item.openDeps?.length ? `waits #${item.openDeps.join(", #")}` : item.reason.replaceAll("_", " ")}
                           </span>
                         </div>
@@ -4114,6 +4129,7 @@ export function App() {
             </div>
           </details>
         </aside>
+        )}
       </div>
 
       {/* Mobile Slide-Over Navigation Drawer (< lg) */}
@@ -4141,7 +4157,7 @@ export function App() {
                 </span>
                 <div>
                   <div className="text-xs font-bold text-white">VerifyX Factory</div>
-                  <div className="font-mono text-[10px] text-slate-400">Navigation Menu</div>
+                  <div className="font-mono text-[11px] text-slate-400">Navigation Menu</div>
                 </div>
               </div>
               <button
@@ -4164,7 +4180,7 @@ export function App() {
                     type="button"
                     aria-current={active ? "page" : undefined}
                     onClick={() => {
-                      setView(item.id);
+                      changeView(item.id);
                       setMobileMenuOpen(false);
                       window.scrollTo({ top: 0, behavior: "smooth" });
                     }}
@@ -4178,7 +4194,7 @@ export function App() {
                       <span>{item.label}</span>
                     </span>
                     <span
-                      className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold tabular-nums ${active ? "bg-blue-500/25 text-blue-200" : "bg-white/[0.06] text-slate-400"
+                      className={`rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold tabular-nums ${active ? "bg-blue-500/25 text-blue-200" : "bg-white/[0.06] text-slate-400"
                         }`}
                     >
                       {item.count}
@@ -4188,7 +4204,7 @@ export function App() {
               })}
             </nav>
 
-            <div className="mobile-bottom-nav border-t border-white/[0.08] bg-[#06090f]/90 px-4 pt-3 text-[11px] text-slate-400">
+            <div className="mobile-bottom-nav border-t border-white/[0.08] bg-surface-0/90 px-4 pt-3 text-[11px] text-slate-400">
               <div className="flex items-center justify-between">
                 <span>Mode</span>
                 <span className="font-mono text-slate-200">{status?.executionMode || "docker"}</span>
@@ -4231,10 +4247,10 @@ export function App() {
                 type="button"
                 aria-current={active ? "page" : undefined}
                 onClick={() => {
-                  setView(tab.id);
+                  changeView(tab.id);
                   window.scrollTo({ top: 0, behavior: "smooth" });
                 }}
-                className={`flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-xl px-1 py-1 text-[10px] font-semibold transition ${active
+                className={`flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-xl px-1 py-1 text-[11px] font-semibold transition ${active
                     ? "bg-blue-500/20 text-blue-200"
                     : "text-slate-400 hover:bg-white/[0.04] hover:text-slate-200"
                   }`}

@@ -1,5 +1,73 @@
 @import "tailwindcss";
 
+/* Design tokens: one set of surfaces instead of a dozen hand-picked near-blacks. */
+@theme {
+  --color-surface-0: #06090f; /* page canvas, log wells */
+  --color-surface-1: #0b101b; /* insets inside panels */
+  --color-surface-2: #111827; /* cards */
+  --color-surface-3: #141c2e; /* controls */
+  --color-surface-4: #1a243b; /* hover, raised */
+}
+
+@layer components {
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.375rem;
+    border-radius: 0.5rem;
+    border: 1px solid var(--border-subtle);
+    background-color: var(--color-surface-3);
+    padding: 0.3125rem 0.625rem;
+    font-size: 12px;
+    font-weight: 600;
+    color: #e2e8f0;
+    transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+  }
+  .btn:hover:not(:disabled) {
+    background-color: var(--color-surface-4);
+    border-color: var(--border-strong);
+    color: #fff;
+  }
+  .btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+  .btn-danger:hover:not(:disabled) {
+    border-color: rgba(244, 63, 94, 0.45);
+    color: #fecdd3;
+  }
+  .select-control {
+    border-radius: 0.5rem;
+    border: 1px solid var(--border-subtle);
+    background-color: var(--color-surface-3);
+    padding: 0.3125rem 0.5rem;
+    font-size: 12px;
+    color: #e2e8f0;
+  }
+  .select-control:disabled {
+    opacity: 0.6;
+  }
+}
+
+/* One visible focus ring for keyboard users, everywhere. */
+:where(button, a, summary, select, input, textarea, [role="button"], [tabindex]):focus-visible {
+  outline: 2px solid var(--brand-accent);
+  outline-offset: 2px;
+}
+
+/* Smooth view switches (View Transitions API; browsers without it just switch). */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: 160ms;
+  animation-timing-function: ease-out;
+}
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-old(root),
+  ::view-transition-new(root) {
+    animation: none;
+  }
+}
+
 :root {
   color-scheme: dark;
   --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;

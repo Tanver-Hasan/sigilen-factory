@@ -7,11 +7,11 @@ function RateCell({ label, value, lowerIsBetter = false }: { label: string; valu
   const has = value && value.n > 0 && value.rate !== null;
   return (
     <div className="rounded-lg bg-white/[0.03] px-2 py-1.5">
-      <div className="text-[10px] text-slate-400">{label}</div>
+      <div className="text-[11px] text-slate-400">{label}</div>
       <div className={`text-xs font-bold ${has ? (lowerIsBetter ? "text-amber-200" : "text-emerald-200") : "text-slate-500"}`}>
         {has ? `${value!.rate}%` : "—"}
       </div>
-      <div className="text-[9px] text-slate-500">{has ? `${value!.lo}–${value!.hi}% · n=${value!.n}` : "no data yet"}</div>
+      <div className="text-[11px] text-slate-500">{has ? `${value!.lo}–${value!.hi}% · n=${value!.n}` : "no data yet"}</div>
     </div>
   );
 }
@@ -19,7 +19,7 @@ function RateCell({ label, value, lowerIsBetter = false }: { label: string; valu
 function Stat({ label, value }: { label: string; value: string }) {
   return (
     <div className="rounded-lg bg-white/[0.03] px-2 py-1.5">
-      <div className="text-[10px] text-slate-400">{label}</div>
+      <div className="text-[11px] text-slate-400">{label}</div>
       <div className="text-xs font-bold text-white">{value}</div>
     </div>
   );
@@ -39,8 +39,8 @@ export function EvalQualityPanel({ evals, regression }: { evals: Loose; regressi
     window.open(url, "_blank", "noopener");
   };
   return (
-    <div className="mb-3 space-y-2 rounded-xl border border-white/[0.07] bg-[#0e1422] p-2.5">
-      <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Quality After Merge (95% intervals)</div>
+    <div className="mb-3 space-y-2 rounded-xl border border-white/[0.07] bg-surface-1 p-2.5">
+      <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Quality After Merge (95% intervals)</div>
       <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
         <RateCell label="Shipped & stayed shipped" value={evals.shipCi} />
         <RateCell label="Merge rate" value={q.mergeRate} />
@@ -57,11 +57,11 @@ export function EvalQualityPanel({ evals, regression }: { evals: Loose; regressi
       </div>
       {regression && (
         <div>
-          <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+          <div className="mb-1 text-[11px] font-bold uppercase tracking-wider text-slate-400">
             Regression Suite · {regression.tasks?.valid ?? 0} valid / {regression.tasks?.candidate ?? 0} candidate tasks
           </div>
           {(regression.drivers || []).length === 0 ? (
-            <div className="text-[10px] text-slate-500">
+            <div className="text-[11px] text-slate-500">
               No runs yet: <code>node src/cli.mjs evals:mine</code>, then <code>evals:validate</code> and <code>evals:run --driver claude</code>.
             </div>
           ) : (
@@ -76,7 +76,7 @@ export function EvalQualityPanel({ evals, regression }: { evals: Loose; regressi
       <div>
         <button
           type="button"
-          className="text-[10px] font-semibold text-blue-300 hover:text-blue-200"
+          className="text-[11px] font-semibold text-blue-300 hover:text-blue-200"
           onClick={async () => {
             const res = await fetch("/api/evals/transcripts");
             if (res.ok) setTranscripts(((await res.json()).transcripts || []).slice(0, 15));
@@ -86,9 +86,9 @@ export function EvalQualityPanel({ evals, regression }: { evals: Loose; regressi
         </button>
         {transcripts && (
           <ul className="mt-1 space-y-0.5">
-            {transcripts.length === 0 && <li className="text-[10px] text-slate-500">No transcripts yet.</li>}
+            {transcripts.length === 0 && <li className="text-[11px] text-slate-500">No transcripts yet.</li>}
             {transcripts.map((t) => (
-              <li key={t.name} className="flex items-center justify-between gap-2 text-[10px] text-slate-300">
+              <li key={t.name} className="flex items-center justify-between gap-2 text-[11px] text-slate-300">
                 <span className="truncate">
                   <span className={t.ok ? "text-emerald-300" : "text-rose-300"}>{t.ok ? "ok" : "failed"}</span> · #{t.issueNumber} {t.role} on {t.driver} ·{" "}
                   {new Date(t.at).toLocaleString()}
