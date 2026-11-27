@@ -107,6 +107,72 @@ export function validateVerifierVerdict(parsed) {
 }
 
 /**
+ * Extract high-signal failure lines (Vitest FAIL/AssertionError, TS errors,
+ * timeout diagnostics) to the top of a failed Gate A check output so fixers
+ * don't have to re-run tests just to find what failed beneath verbose JSON logs.
+ */
+export function extractFailureSummary(rawOutput, maxChars = 5000) {
+  const text = String(rawOutput || "")
+    .replace(/\u001b\[[0-9;]*[a-zA-Z]/g, "")
+    .trim();
+  if (!text) return "";
+  const lines = text.split(/\r?\n/);
+  const isNoisyJsonLog = (l) => /^\s*\{"(?:level|ts|time)":/.test(l);
+  const isFailureSignal = (l) =>
+    !isNoisyJsonLog(l) &&
+    /(?:^ERROR: Gate A check|\bFAIL\s+\S|\bAssertionError\b|\bTypeError:|\bReferenceError:|\bSyntaxError:|\berror TS\d+:|\bTest Files\b|\bFailed Tests\b|^\s*[×❯✕]\s+|^\s*Expected:|^\s*Received:|^\s*-\s+Expected|\+\s+Received|timed out after|ratchet|baseline)/i.test(
+      l
+    );
+
+  const failingFiles = [];
+  const failingFileSeen = new Set();
+  const highlights = [];
+  const seen = new Set();
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!isFailureSignal(line)) continue;
+    for (const m of line.matchAll(/\b((?:packages|apps|src|test)\/[a-zA-Z0-9._/-]+\.(?:test|spec)\.[cm]?[jt]sx?)\b/g)) {
+      if (!failingFileSeen.has(m[1])) {
+        failingFileSeen.add(m[1]);
+        failingFiles.push(m[1]);
+      }
+    }
+    for (let j = i; j <= Math.min(lines.length - 1, i + 1); j++) {
+      const candidate = lines[j];
+      if (!candidate.trim() || isNoisyJsonLog(candidate)) continue;
+      if (!seen.has(candidate)) {
+        seen.add(candidate);
+        highlights.push(candidate);
+      }
+    }
+    if (highlights.length >= 45) break;
+  }
+
+  const cleanTailLines = lines.filter((l) => !isNoisyJsonLog(l));
+  const tailSource = cleanTailLines.length > 0 ? cleanTailLines.join("\n") : text;
+
+  if (highlights.length === 0) {
+    return tailSource.slice(-maxChars);
+  }
+
+  const fileHeader =
+    failingFiles.length > 0
+      ? `=== FAILING TEST FILES (Re-run only these) ===\n${failingFiles
+          .slice(0, 8)
+          .map((f) => `- ${f}  (verify with: vp test ${f})`)
+          .join("\n")}\n\n`
+      : "";
+
+  const summaryBlock = `${fileHeader}=== EXTRACTED FAILURE SUMMARY ===\n${highlights.join("\n")}`.slice(
+    0,
+    Math.floor(maxChars * 0.6)
+  );
+  const remaining = Math.max(400, maxChars - summaryBlock.length - 24);
+  const tailBlock = `=== TAIL OUTPUT ===\n${tailSource.slice(-remaining)}`;
+  return `${summaryBlock}\n\n${tailBlock}`.slice(0, maxChars);
+}
+
+/**
  * Gate A: Deterministic local checks mirroring `.github/workflows/verify.yml`
  * (or repo-specific checks for agentd/playground/www). Zero LLM tokens spent.
  */
@@ -158,7 +224,7 @@ export async function runGateA({
   // Batch install (skipped when node_modules already exists and no manifest changed) + all Gate A checks
   // into a SINGLE Docker container invocation to eliminate 7x cold container startup overhead.
   const b64 = (s) => Buffer.from(String(s || ""), "utf8").toString("base64");
-  const scriptLines = ["set -uo pipefail"];
+  const scriptLines = ["set +e", "set -uo pipefail"];
 
   if (repoConfig.installCmd) {
     const isGoInstall = /\bgo\s+mod\b/.test(repoConfig.installCmd);
@@ -178,16 +244,70 @@ export async function runGateA({
     );
   }
 
-  for (const check of checks) {
+  if (repoConfig.gateAPrepareCmd) {
     scriptLines.push(
-      `echo "@@GATE_START:${check.name}@@"`,
-      `_t0=$(date +%s%3N 2>/dev/null || echo 0)`,
-      `bash -euo pipefail -c "$(printf '%s' '${b64(check.cmd)}' | base64 -d)"`,
-      `_rc=$?`,
-      `_t1=$(date +%s%3N 2>/dev/null || echo 0)`,
-      `echo "@@GATE_DONE:${check.name}:$_rc:$((_t1-_t0))@@"`,
-      `if [ "$_rc" -ne 0 ]; then exit "$_rc"; fi`
+      `bash -euo pipefail -c "$(printf '%s' '${b64(repoConfig.gateAPrepareCmd)}' | base64 -d)" || true`
     );
+  }
+
+  // Group contiguous parallel checks together so fast sequential checks fail-fast first,
+  // while heavy independent checks (affected-typecheck, affected-test, affected-audits)
+  // execute concurrently inside the same container.
+  const groups = [];
+  for (const check of checks) {
+    if (check.parallel && groups.length > 0 && groups[groups.length - 1].parallel) {
+      groups[groups.length - 1].checks.push(check);
+    } else {
+      groups.push({ parallel: Boolean(check.parallel), checks: [check] });
+    }
+  }
+
+  let pIdx = 0;
+  for (const group of groups) {
+    if (!group.parallel || group.checks.length === 1) {
+      for (const check of group.checks) {
+        const timeoutSec = Math.max(30, Number(check.timeoutSec) || 300);
+        scriptLines.push(
+          `echo "@@GATE_START:${check.name}@@"`,
+          `_t0=$(date +%s%3N 2>/dev/null || echo 0)`,
+          `timeout --signal=TERM --kill-after=15s ${timeoutSec}s bash -euo pipefail -c "$(printf '%s' '${b64(check.cmd)}' | base64 -d)"`,
+          `_rc=$?`,
+          `if [ "$_rc" -eq 124 ]; then echo "ERROR: Gate A check '${check.name}' timed out after ${timeoutSec}s (likely a hung test, unclosed timer/handle, or infinite loop)."; fi`,
+          `_t1=$(date +%s%3N 2>/dev/null || echo 0)`,
+          `echo "@@GATE_DONE:${check.name}:$_rc:$((_t1-_t0))@@"`,
+          `if [ "$_rc" -ne 0 ]; then exit "$_rc"; fi`
+        );
+      }
+    } else {
+      scriptLines.push(`_p_pids=()`, `_p_fail=0`);
+      for (const check of group.checks) {
+        const idx = ++pIdx;
+        const timeoutSec = Math.max(30, Number(check.timeoutSec) || 300);
+        const logFile = `/tmp/gate-par-${idx}.log`;
+        scriptLines.push(
+          `(` +
+            `echo "@@GATE_START:${check.name}@@"; ` +
+            `_t0=$(date +%s%3N 2>/dev/null || echo 0); ` +
+            `timeout --signal=TERM --kill-after=15s ${timeoutSec}s bash -euo pipefail -c "$(printf '%s' '${b64(check.cmd)}' | base64 -d)" >"${logFile}" 2>&1; ` +
+            `_rc=$?; ` +
+            `if [ "$_rc" -eq 124 ]; then echo "ERROR: Gate A check '${check.name}' timed out after ${timeoutSec}s (likely a hung test, unclosed timer/handle, or infinite loop)." >>"${logFile}"; fi; ` +
+            `_t1=$(date +%s%3N 2>/dev/null || echo 0); ` +
+            `_b64=$(tail -c 24000 "${logFile}" 2>/dev/null | base64 -w 0 2>/dev/null || tail -c 24000 "${logFile}" 2>/dev/null | base64 | tr -d '\\n'); ` +
+            `echo "@@GATE_LOG_B64:${check.name}:$_b64@@"; ` +
+            `echo "@@GATE_DONE:${check.name}:$_rc:$((_t1-_t0))@@"; ` +
+            `rm -f "${logFile}"; ` +
+            `exit "$_rc"` +
+          `) &`,
+          `_p_pids+=($!)`
+        );
+      }
+      scriptLines.push(
+        `for _pid in "\${_p_pids[@]}"; do`,
+        `  if ! wait "$_pid"; then _p_fail=1; fi`,
+        `done`,
+        `if [ "$_p_fail" -ne 0 ]; then exit 1; fi`
+      );
+    }
   }
 
   const checkBuffers = new Map();
@@ -196,26 +316,37 @@ export async function runGateA({
   const handleBatchLine = (line) => {
     const startMatch = line.match(/^@@GATE_START:([^@]+)@@$/);
     if (startMatch) {
-      activeCheckName = startMatch[1];
-      checkBuffers.set(activeCheckName, []);
-      if (activeCheckName === "install") {
+      const startedName = startMatch[1];
+      activeCheckName = startedName;
+      checkBuffers.set(startedName, []);
+      if (startedName === "install") {
         logger?.info("gate_a_install_start", { repo: repoConfig.name, issue: issue.number });
         updateIssuePipeline(repoFull, issue.number, {
           phase: "gate_a",
           currentStep: `${gateAPrefix}: installing dependencies`,
         });
       } else {
-        logger?.info("gate_a_check_start", { check: activeCheckName, issue: issue.number });
+        logger?.info("gate_a_check_start", { check: startedName, issue: issue.number });
         updateIssuePipeline(repoFull, issue.number, {
           phase: "gate_a",
-          currentStep: `${gateAPrefix}: ${activeCheckName}`,
+          currentStep: `${gateAPrefix}: ${startedName}`,
         });
         upsertPipelineCheck(repoFull, issue.number, {
-          name: activeCheckName,
+          name: startedName,
           status: "running",
           durationMs: null,
         });
       }
+      return;
+    }
+
+    const logB64Match = line.match(/^@@GATE_LOG_B64:([^:]+):([^@]*)@@$/);
+    if (logB64Match) {
+      const name = logB64Match[1];
+      const decoded = logB64Match[2]
+        ? Buffer.from(logB64Match[2], "base64").toString("utf8")
+        : "";
+      checkBuffers.set(name, [decoded]);
       return;
     }
 
@@ -239,10 +370,10 @@ export async function runGateA({
           name,
           passed,
           durationMs: dur,
-          output: passed ? out.slice(-600) : out.slice(-5000),
+          output: passed ? out.slice(-600) : extractFailureSummary(out, 5000),
         });
       }
-      activeCheckName = null;
+      if (activeCheckName === name) activeCheckName = null;
       return;
     }
 
@@ -250,7 +381,7 @@ export async function runGateA({
       const buf = checkBuffers.get(activeCheckName);
       if (buf) {
         buf.push(line);
-        if (buf.length > 400) buf.splice(0, buf.length - 400);
+        if (buf.length > 1500) buf.splice(0, buf.length - 1500);
       }
     }
   };
@@ -270,17 +401,21 @@ export async function runGateA({
     // attach combined stdout+stderr to the active check so the fixer gets full error context.
     const alreadyHasFailure = results.some((r) => !r.passed);
     if (!alreadyHasFailure) {
-      const combined = `${batchRes.stdout || ""}\n${batchRes.stderr || ""}`.trim();
+      const cleanedStdout = String(batchRes.stdout || "")
+        .split(/\r?\n/)
+        .filter((l) => !/^@@GATE_(?:START|DONE|LOG_B64):/.test(l))
+        .join("\n");
+      const combined = `${cleanedStdout}\n${batchRes.stderr || ""}`.trim();
       results.push({
         name: activeCheckName || "gate-a-batch",
         passed: false,
         durationMs: batchRes.durationMs || 0,
-        output: combined.slice(-5000),
+        output: extractFailureSummary(combined, 5000),
       });
     } else if (batchRes.stderr?.trim()) {
       const failed = results.find((r) => !r.passed);
       if (failed) {
-        failed.output = `${failed.output}\n${batchRes.stderr.trim()}`.trim().slice(-5000);
+        failed.output = extractFailureSummary(`${failed.output}\n${batchRes.stderr}`, 5000);
       }
     }
     return { passed: false, results };
@@ -400,7 +535,7 @@ export async function runGateB({
 
   // Elevated Gate B-Sec: combine multiple independent LLMs in parallel (e.g. antigravity + claude)
   // for Cloudflare & VerifyX security-sensitive diffs, merging verdicts fail-closed.
-  const secDrivers = secReview.elevated ? resolveSecurityReviewDrivers(config) : [];
+  const secDrivers = secReview.elevated ? resolveSecurityReviewDrivers(config, null, state) : [];
   if (secReview.elevated && secDrivers.length > 1) {
     if (repoConfig?.owner && repoConfig?.name) {
       updateIssuePipeline(repoFull, issue.number, {

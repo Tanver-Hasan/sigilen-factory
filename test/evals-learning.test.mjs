@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { selectDistributedDrivers } from "../src/drivers/index.mjs";
+import { extractFailureSummary } from "../src/gates.mjs";
 import {
   extractLessonMetadata,
   LessonsAndEvalsStore,
@@ -109,3 +110,19 @@ test("extractLessonMetadata detects packages and domains accurately", () => {
   assert.ok(meta.domains.includes("d1-migrations"));
   assert.ok(meta.domains.includes("cloudflare-workers"));
 });
+
+test("extractFailureSummary strips ANSI codes, ignores JSON logs, and surfaces failing test files", () => {
+  const noisy = [
+    '{"level":"warn","time":1795728689211,"event":"tenant_event"}',
+    "\u001b[31mFAIL\u001b[39m packages/management/src/route-gates.test.ts > GET /management",
+    "TypeError: clientStorage.listClientNames is not a function",
+    ...Array.from({ length: 60 }, (_, i) => `{"level":"info","time":${i},"event":"noise"}`),
+  ].join("\n");
+
+  const out = extractFailureSummary(noisy, 2000);
+  assert.match(out, /FAILING TEST FILES/);
+  assert.match(out, /vp test packages\/management\/src\/route-gates\.test\.ts/);
+  assert.match(out, /listClientNames is not a function/);
+  assert.equal(out.includes('"event":"noise"'), false);
+});
+
