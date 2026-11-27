@@ -180,6 +180,7 @@ export function planBacklog({
       phaseRank: getPhaseRank(labels),
       priorityRank: getPriorityRank(labels),
       dependencies: allDeps,
+      unblocks: 0,
     });
   }
 

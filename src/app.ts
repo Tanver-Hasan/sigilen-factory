@@ -1683,6 +1683,7 @@ app.get("/api/plan", async (c) => {
         title: item.issue.title,
         tier: selectModelTier(item.issue.labels),
         labels: item.issue.labels,
+        unblocks: item.unblocks ?? 0,
       })),
       skipped: plan.skipped
         .filter((s) => s.reason !== "already_closed")

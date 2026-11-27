@@ -49,6 +49,7 @@ interface BacklogItem {
   title: string;
   tier: string;
   labels: string[];
+  unblocks?: number;
 }
 
 interface SkippedItem {
@@ -2154,6 +2155,11 @@ export function App() {
                               className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-100 hover:text-blue-300"
                             >
                               <span>#{item.number} {item.title}</span>
+                              {(item.unblocks ?? 0) > 0 && (
+                                <span className="ml-1.5 rounded border border-violet-500/35 bg-violet-500/10 px-1.5 py-0.5 text-[11px] font-semibold text-violet-200" title="Other queued issues depend on this one, so it is built first">
+                                  builds first: unblocks {item.unblocks}
+                                </span>
+                              )}
                               <ExternalLink className="h-3.5 w-3.5 shrink-0 opacity-60" aria-hidden="true" />
                             </a>
                             <span className={`shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${stageBadgeClass(item.tier)}`}>

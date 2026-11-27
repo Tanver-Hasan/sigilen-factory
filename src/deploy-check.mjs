@@ -15,7 +15,8 @@ export const VERIFYX_SERVICES = {
   "customer-cp": {
     worker: "verifyx-customer-cp",
     origin: "https://api.verify.tanver.xyz",
-    probes: [{ path: "/health", kind: "http", allowStatuses: [200, 204] }],
+    // The control plane has no /health route; its OpenAPI document is served by the Worker itself.
+    probes: [{ path: "/openapi.json", kind: "http", allowStatuses: [200] }],
   },
   "customer-console": {
     worker: "verifyx-customer-console",

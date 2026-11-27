@@ -78,3 +78,18 @@ test("blocked issues heal themselves: dependency blocks start waiting, placehold
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a prerequisite counts as done only once it is deployed, so dependents are built and deployed after it", async () => {
+  const { applyPendingDeploys } = await import("../src/orchestrator.mjs");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vf-deploydep-"));
+  const state = new StateStore(path.join(dir, "state.json"));
+  try {
+    state.upsertItem("o/r", 1090, { repo: "o/r", stage: "monitoring_deploy" });
+    state.upsertItem("o/r", 1091, { repo: "o/r", stage: "deployed" });
+    const states = applyPendingDeploys(new Map([[1090, "CLOSED"], [1091, "CLOSED"], [1092, "CLOSED"]]), state, "o/r");
+    assert.deepEqual([...states], [[1090, "OPEN"], [1091, "CLOSED"], [1092, "CLOSED"]], "merged but still deploying = not done yet");
+  } finally {
+    state.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

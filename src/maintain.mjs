@@ -3,7 +3,7 @@ import path from "node:path";
 import { sendFactoryAlert } from "./alerts.mjs";
 import { FACTORY_ROOT } from "./config.mjs";
 import { validateDeployedService } from "./deploy-check.mjs";
-import { createIssue, ensureFactoryLabels, fetchOpenIssuesByLabel } from "./github.mjs";
+import { closeIssue, createIssue, ensureFactoryLabels, fetchOpenIssuesByLabel } from "./github.mjs";
 
 /**
  * Parse the simple YAML control-band config (`config/bands.yaml`) without extra dependencies.
@@ -159,15 +159,35 @@ export async function runMaintainCheck({
   }
 
   const createdIssues = [];
-  if (autoCreateIssues && breaches.length > 0 && repoConfig) {
-    await ensureFactoryLabels(repoConfig.owner, repoConfig.name).catch(() => {});
-    const existing = await fetchOpenIssuesByLabel(
-      repoConfig.owner,
-      repoConfig.name,
-      "maintain:drift"
-    ).catch(() => []);
+  // A service must breach several checks in a row before an issue is filed; a 404 on a health path is a
+  // probe set-up problem (fix the probe in the factory's config), not product work.
+  for (const r of reports) breachStreaks.set(r.service, r.verdict === "BREACH" ? (breachStreaks.get(r.service) || 0) + 1 : 0);
+  const needed = Math.max(1, Number(process.env.FACTORY_MAINTAIN_BREACHES_BEFORE_ISSUE) || 3);
+  const probeConfigProblems = breaches.filter(isProbeConfigProblem).map((b) => b.service);
+  if (probeConfigProblems.length) logger?.warn("maintain_probe_config_problem", { services: probeConfigProblems });
+  const fileable = breaches.filter((b) => !isProbeConfigProblem(b) && (breachStreaks.get(b.service) || 0) >= needed);
+  if (autoCreateIssues && repoConfig) {
+    let existing = null;
+    try {
+      existing = await fetchOpenIssuesByLabel(repoConfig.owner, repoConfig.name, "maintain:drift");
+    } catch (err) {
+      // Fail closed: without knowing what is open, file nothing (never a duplicate).
+      logger?.warn("maintain_dedupe_lookup_failed", { error: err instanceof Error ? err.message : String(err) });
+    }
+    if (existing) {
+      // Close duplicates left by earlier runs, keeping the oldest issue per service.
+      const kept = new Map();
+      for (const iss of [...existing].sort((a, b) => a.number - b.number)) {
+        if (!kept.has(iss.title)) {
+          kept.set(iss.title, iss);
+          continue;
+        }
+        await closeIssue(repoConfig.owner, repoConfig.name, iss.number, `Duplicate of #${kept.get(iss.title).number}: an earlier factory bug filed a new issue on every check. Closing this copy.`).catch(() => {});
+      }
+      if (fileable.length > 0) await ensureFactoryLabels(repoConfig.owner, repoConfig.name).catch(() => {});
+    }
 
-    for (const b of breaches) {
+    for (const b of existing ? fileable : []) {
       const title = `[Maintain] Production control-band breach on ${b.service}`;
       const alreadyOpen = existing.some((iss) => iss.title === title);
       if (alreadyOpen) continue;
@@ -178,6 +198,12 @@ export async function runMaintainCheck({
         "",
         "## Breach Evidence",
         ...b.reasons.map((r) => `- \`${r}\``),
+        ...(b.report?.probes || []).map((pr) => `- Probe \`${pr.url || pr.path || "?"}\`: ${pr.passed ? "PASS" : "FAIL"}${pr.detail ? ` — ${pr.detail}` : pr.status ? ` — HTTP ${pr.status}` : ""}`),
+        ...(() => {
+          const cf = b.report?.cloudflare || b.report?.cloudflareCheck;
+          return cf && !cf.skipped ? [`- Cloudflare deployment check: ${cf.passed ? "PASS" : `FAIL — ${cf.error || cf.reason || cf.detail || "no detail"}`}`] : [];
+        })(),
+        `- Breached ${breachStreaks.get(b.service)} checks in a row`,
         `- Probe duration: \`${b.durationMs}ms\` (band max: \`${bands.maxLatencyMs}ms\`)`,
         "",
         "## Acceptance criteria",
@@ -255,3 +281,16 @@ export async function runMaintainCheck({
   };
 }
 
+
+const breachStreaks = new Map();
+
+/** Every failing probe is a 404 on a health path and the Cloudflare check is fine: the probe is wrong. */
+export function isProbeConfigProblem(b) {
+  const failing = (b?.report?.probes || []).filter((p) => !p.passed);
+  const cf = b?.report?.cloudflare || b?.report?.cloudflareCheck;
+  return (
+    failing.length > 0 &&
+    failing.every((p) => /\b404\b/.test(String(p.detail || p.status || "")) && /health/i.test(String(p.path || p.url || ""))) &&
+    (!cf || cf.skipped || cf.passed)
+  );
+}

@@ -87,6 +87,7 @@ export async function loadBacklogPlan({
   epicNumber,
   requireQueuedLabel,
   activeIssues = [],
+  state = null,
 }) {
   let epic = null;
   let issues = [];
@@ -107,7 +108,11 @@ export async function loadBacklogPlan({
   for (const issue of issues) {
     for (const d of parseDependencies(issue.body, issue.number)) depNumbers.push(d);
   }
-  const issueStates = await fetchIssueStates(repoConfig.owner, repoConfig.name, depNumbers);
+  const issueStates = applyPendingDeploys(
+    await fetchIssueStates(repoConfig.owner, repoConfig.name, depNumbers),
+    state,
+    `${repoConfig.owner}/${repoConfig.name}`
+  );
 
   const inProgressIssues = issues.filter((i) =>
     (i.labels ?? []).includes(config.labels.inProgress)
@@ -1616,6 +1621,7 @@ export async function runFactoryPass({
       epicNumber: targetEpicNum,
       requireQueuedLabel,
       activeIssues: [...activeIssues, ...inFlightPrIssues],
+      state,
     });
     const deferredIssueNumbers = new Set(
       (state.listItems?.() || [])
@@ -1950,4 +1956,17 @@ export async function healBlockedIssues({ config, repoConfig, state, logger = nu
   }
   if (healed.length) logger?.info?.("blocked_issues_healed", { repo: repoFull, healed });
   return healed;
+}
+
+/**
+ * A prerequisite counts as done once it is deployed, not just merged: an issue merged by the factory whose
+ * deploy is still running (merged / monitoring_deploy) keeps its dependents waiting, so they are built and
+ * deployed after it.
+ */
+export function applyPendingDeploys(issueStates, state, repoFull) {
+  const pending = new Set(
+    (state?.listItems?.() || []).filter((it) => it.repo === repoFull && ["merged", "monitoring_deploy"].includes(it.stage)).map((it) => it.issueNumber)
+  );
+  for (const n of pending) if (issueStates.get(n) === "CLOSED") issueStates.set(n, "OPEN");
+  return issueStates;
 }
