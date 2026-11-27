@@ -15,12 +15,14 @@ export function evaluateMergePolicy({
   ciGreen = false,
   verifierPassed = false,
   unresolvedThreads = 0,
+  devinReviewClear = true,
 }) {
   const reasons = [];
 
   if (!ciGreen) reasons.push("ci_not_green");
   if (!verifierPassed) reasons.push("independent_verifier_not_passed");
   if (unresolvedThreads > 0) reasons.push(`unresolved_review_threads:${unresolvedThreads}`);
+  if (!devinReviewClear) reasons.push("devin_review_not_clear");
 
   if (reasons.length > 0) {
     return {

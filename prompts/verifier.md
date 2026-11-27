@@ -24,8 +24,15 @@ Your job is to **fail closed**: approve ONLY if every acceptance criterion is ge
 ## Security Review Layer (Gate B-Sec)
 {{SECURITY_REVIEW_GUIDANCE}}
 
+## Fast, Focused Review Discipline
+- Start from the **Changed Files** and **Git Diff** already included above — do **not** browse or grep unrelated packages in the monorepo.
+- Read only the changed files, their direct imports/callers, and the relevant test files needed to verify each acceptance criterion and security boundary.
+- Keep read/grep calls tightly focused (~5–15 targeted calls) and emit your final JSON verdict as soon as every criterion and security check is confirmed.
+- Do **not** run test runners, linters, or builds (Gate A already ran and passed them; your workspace is read-only).
+
 ## Verification Checklist
 1. Check **every** item in `## Acceptance criteria` one by one with concrete file/line evidence.
+   - **Live/post-deploy telemetry exception:** If a criterion explicitly requires a live production or post-deploy measurement (e.g., real-region `/token` latency after deploying a test tenant, live load test, or post-deploy smoke test) that cannot be measured inside a local pre-PR sandbox, verify that the implementation, telemetry/instrumentation, and local unit/integration tests are complete, mark that criterion `PASS` noting `"Verified pre-PR implementation & tests; live measurement deferred to post-deploy"`, and do **not** fail an otherwise-clean PR solely for missing post-deploy measurements.
 2. Verify unit/regression tests actually assert the required behavior (no `.skip`, `.only`, weakened assertions, or mocking away the unit under test).
 3. Verify `AGENTS.md` compliance:
    - No new `any`, `as any`, `!`, `as unknown as`, `@ts-ignore`, or lint-disable comments.

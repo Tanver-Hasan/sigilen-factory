@@ -123,6 +123,15 @@ export function resolveResumeStage({ resumed, existingItem, currentDiffHash, cha
     return "implementing";
   }
   if (
+    existingItem.stage === "gate_b_rework" &&
+    existingItem.gateBDiffHash &&
+    existingItem.gateBDiffHash === currentDiffHash &&
+    existingItem.gateBVerdict &&
+    typeof existingItem.gateBVerdict === "object"
+  ) {
+    return "gate_b_rework";
+  }
+  if (
     existingItem.stage === "gate_a_passed" &&
     existingItem.gateADiffHash &&
     existingItem.gateADiffHash === currentDiffHash
@@ -136,10 +145,11 @@ export function resolveResumeStage({ resumed, existingItem, currentDiffHash, cha
 }
 
 const RESUMABLE_STAGE_PRIORITY = {
-  gate_a_passed: 0,
-  implementing: 1,
-  paused_rate_limit: 2,
-  approved: 3,
+  gate_b_rework: 0,
+  gate_a_passed: 1,
+  implementing: 2,
+  paused_rate_limit: 3,
+  approved: 4,
 };
 
 /**
@@ -260,7 +270,7 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
         currentDiffHash: currentHash,
         changedFilesCount: candidate.changedFiles.length,
       });
-      if (resolved === "gate_b" || resolved === "gate_a") {
+      if (resolved === "gate_b_rework" || resolved === "gate_b" || resolved === "gate_a") {
         resumeDiffSummary = candidate;
         resumeStage = resolved;
         log.info(`checkpoint_resume_${resolved}`, {
@@ -279,7 +289,12 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
     body: issue.body,
     branch: wt.branch,
     worktreePath: wt.worktreePath,
-    stage: resumeStage === "gate_b" ? "gate_a_passed" : "implementing",
+    stage:
+      resumeStage === "gate_b_rework"
+        ? "gate_b_rework"
+        : resumeStage === "gate_b"
+          ? "gate_a_passed"
+          : "implementing",
   });
 
   const tier = selectModelTier(issue.labels);
@@ -508,13 +523,21 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
     }
 
     // Closed-loop Gate A -> Gate B verification cycles
-    let gateA = resumeStage === "gate_b" ? (priorState?.gateAResults || { passed: true, results: [] }) : null;
+    let gateA =
+      resumeStage === "gate_b" || resumeStage === "gate_b_rework"
+        ? priorState?.gateAResults || { passed: true, results: [] }
+        : null;
     let gateB = null;
     let diffSummary = resumeDiffSummary;
 
     for (let verifyCycle = 1; verifyCycle <= config.budgets.maxVerifyCycles; verifyCycle++) {
       // Skip Gate A on cycle 1 if resuming from a verified identical diff hash
-      const reuseCachedGateA = verifyCycle === 1 && resumeStage === "gate_b";
+      const reuseCachedGateA =
+        verifyCycle === 1 && (resumeStage === "gate_b" || resumeStage === "gate_b_rework");
+      const reuseCachedGateB =
+        verifyCycle === 1 &&
+        resumeStage === "gate_b_rework" &&
+        Boolean(priorState?.gateBVerdict && typeof priorState.gateBVerdict === "object");
       let gateAPassed = reuseCachedGateA;
 
       for (let fixAttempt = 0; !reuseCachedGateA && fixAttempt <= config.budgets.maxFixRetries; fixAttempt++) {
@@ -623,55 +646,77 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
         return { status: "blocked", issue: issue.number };
       }
 
-      state.upsertItem(repoFull, issue.number, {
-        stage: "gate_a_passed",
-        changedFiles: diffSummary.changedFiles,
-        linesChanged: diffSummary.linesChanged,
-        gateADiffHash: hashDiffSummary(diffSummary),
-        gateAResults: {
-          passed: true,
-          results: (gateA?.results ?? []).map((r) => ({
-            name: r.name,
-            passed: r.passed,
-            durationMs: r.durationMs,
-          })),
-        },
-      });
-
-      // Gate B: Independent read-only Verifier
-      updateIssuePipeline(repoFull, issue.number, {
-        phase: "gate_b",
-        currentStep: `Gate B (${config.runtime.verifierDriver}) verifying diff — cycle ${verifyCycle}`,
-      });
-      gateBCyclesUsed = verifyCycle;
-      gateB = await runGateB({
-        config,
-        repoConfig,
-        state,
-        logger: log,
-        issue,
-        gateA,
-        diffSummary,
-        worktreePath: wt.worktreePath,
-        baseRepoPath: wt.basePath,
-        implementerDriver: state.getItem(repoFull, issue.number)?.lastDriver || config.runtime.implementerDriver,
-      });
-
-      if (gateB.rateLimited) {
-        await editIssueLabels(repoConfig.owner, repoConfig.name, issue.number, {
-          remove: [config.labels.inProgress],
+      if (reuseCachedGateB) {
+        gateBCyclesUsed = verifyCycle;
+        gateB = {
+          passed: false,
+          malformed: false,
+          rateLimited: false,
+          verdict: priorState.gateBVerdict,
+          driver: priorState.gateBDriver || config.runtime.verifierDriver,
+          model: priorState.gateBModel || null,
+        };
+        log.info("checkpoint_reuse_gate_b_verdict", {
+          cycle: verifyCycle,
+          defects: gateB.verdict?.defects?.length ?? 0,
         });
-        state.upsertItem(repoFull, issue.number, { stage: "paused_rate_limit" });
-        return { status: "rate_limited", issue: issue.number };
-      }
+      } else {
+        state.upsertItem(repoFull, issue.number, {
+          stage: "gate_a_passed",
+          changedFiles: diffSummary.changedFiles,
+          linesChanged: diffSummary.linesChanged,
+          gateADiffHash: hashDiffSummary(diffSummary),
+          gateAResults: {
+            passed: true,
+            results: (gateA?.results ?? []).map((r) => ({
+              name: r.name,
+              passed: r.passed,
+              durationMs: r.durationMs,
+            })),
+          },
+        });
 
-      if (gateB.passed) {
+        // Gate B: Independent read-only Verifier
         updateIssuePipeline(repoFull, issue.number, {
-          reworkNote: null,
-          gateBSummary: null,
-          gateBDefects: [],
+          phase: "gate_b",
+          currentStep: `Gate B (${config.runtime.verifierDriver}) verifying diff — cycle ${verifyCycle}`,
         });
-        break;
+        gateBCyclesUsed = verifyCycle;
+        gateB = await runGateB({
+          config,
+          repoConfig,
+          state,
+          logger: log,
+          issue,
+          gateA,
+          diffSummary,
+          worktreePath: wt.worktreePath,
+          baseRepoPath: wt.basePath,
+          implementerDriver: state.getItem(repoFull, issue.number)?.lastDriver || config.runtime.implementerDriver,
+        });
+
+        if (gateB.rateLimited) {
+          await editIssueLabels(repoConfig.owner, repoConfig.name, issue.number, {
+            remove: [config.labels.inProgress],
+          });
+          state.upsertItem(repoFull, issue.number, { stage: "paused_rate_limit" });
+          return { status: "rate_limited", issue: issue.number };
+        }
+
+        if (gateB.passed) {
+          state.upsertItem(repoFull, issue.number, {
+            gateBVerdict: null,
+            gateBDiffHash: null,
+            gateBDriver: null,
+            gateBModel: null,
+          });
+          updateIssuePipeline(repoFull, issue.number, {
+            reworkNote: null,
+            gateBSummary: null,
+            gateBDefects: [],
+          });
+          break;
+        }
       }
 
       // Never blame valid code or re-run Gate A when every verifier returned malformed JSON
@@ -703,14 +748,23 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
         issue: String(d?.issue || "").slice(0, 180),
       }));
       gateBDefectsCaught += defectHighlights.length;
-      for (const d of defectHighlights.slice(0, 2)) {
-        if (["blocker", "major"].includes(d.severity.toLowerCase()) && d.issue) {
-          lessonsStore.addLesson(repoFull, {
-            source: "gate_b",
-            rule: d.file ? `${d.file}: ${d.issue}` : d.issue,
-            issueNumber: issue.number,
-          });
+      if (!reuseCachedGateB) {
+        for (const d of defectHighlights.slice(0, 2)) {
+          if (["blocker", "major"].includes(d.severity.toLowerCase()) && d.issue) {
+            lessonsStore.addLesson(repoFull, {
+              source: "gate_b",
+              rule: d.file ? `${d.file}: ${d.issue}` : d.issue,
+              issueNumber: issue.number,
+            });
+          }
         }
+        state.upsertItem(repoFull, issue.number, {
+          stage: "gate_b_rework",
+          gateBDiffHash: hashDiffSummary(diffSummary),
+          gateBVerdict: gateB.verdict,
+          gateBDriver: gateB.driver || null,
+          gateBModel: gateB.model || null,
+        });
       }
 
       log.warn("gate_b_rejected_rework", {
@@ -816,6 +870,8 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
       prNumber: pr.number,
       prUrl: pr.url,
       verifierPassed: true,
+      reason: "",
+      shepherdRetries: 0,
       changedFiles: diffSummary.changedFiles,
       linesChanged: diffSummary.linesChanged,
     });

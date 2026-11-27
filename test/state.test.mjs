@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { computeDiffHash, resolveResumeStage } from "../src/orchestrator.mjs";
+import { computeDiffHash, resolveResumeStage, selectBootResumeItems } from "../src/orchestrator.mjs";
 import { StateStore } from "../src/state.mjs";
 
 test("StateStore persists checkpoints atomically and tracks cooldown expiration", () => {
@@ -61,5 +61,60 @@ test("resolveResumeStage jumps straight to gate_b on matching diff hash and resp
       changedFilesCount: 1,
     }),
     "implementing"
+  );
+});
+
+test("resolveResumeStage skips Gate B verifier when gate_b_rework verdict matches diff hash", () => {
+  const hash = computeDiffHash("diff --git a/a.ts b/a.ts\n+const y = 2;");
+  const verdict = {
+    verdict: "FAIL",
+    summary: "5 defects found",
+    criteria: [],
+    defects: [{ severity: "major", file: "a.ts", line: 1, issue: "Missing check" }],
+  };
+
+  assert.equal(
+    resolveResumeStage({
+      resumed: true,
+      existingItem: {
+        stage: "gate_b_rework",
+        gateBDiffHash: hash,
+        gateBVerdict: verdict,
+        implCompleted: true,
+      },
+      currentDiffHash: hash,
+      changedFilesCount: 1,
+    }),
+    "gate_b_rework"
+  );
+
+  // If the fixer already modified files before restart, diff hash changes -> re-run Gate A
+  assert.equal(
+    resolveResumeStage({
+      resumed: true,
+      existingItem: {
+        stage: "gate_b_rework",
+        gateBDiffHash: hash,
+        gateBVerdict: verdict,
+        implCompleted: true,
+      },
+      currentDiffHash: computeDiffHash("fixer edited files"),
+      changedFilesCount: 1,
+    }),
+    "gate_a"
+  );
+
+  // Boot resume prioritizes gate_b_rework ahead of gate_a_passed and implementing
+  const resumed = selectBootResumeItems(
+    [
+      { issueNumber: 1, stage: "implementing", updatedAt: "2026-11-27T01:00:00Z" },
+      { issueNumber: 2, stage: "gate_a_passed", updatedAt: "2026-11-27T01:01:00Z" },
+      { issueNumber: 3, stage: "gate_b_rework", updatedAt: "2026-11-27T00:59:00Z" },
+    ],
+    3
+  );
+  assert.deepEqual(
+    resumed.map((i) => i.issueNumber),
+    [3, 2, 1]
   );
 });

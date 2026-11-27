@@ -3,6 +3,7 @@ import {
   Activity,
   Bot,
   CheckCircle2,
+  Clock,
   Cpu,
   ExternalLink,
   GitBranch,
@@ -62,12 +63,23 @@ interface LivePipeline {
   issueNumber: number;
   title: string;
   tier: string;
-  phase: "implementing" | "gate_a" | "gate_b" | "creating_pr" | "awaiting_deploy";
+  phase:
+    | "implementing"
+    | "gate_a"
+    | "gate_b"
+    | "creating_pr"
+    | "pr_review"
+    | "pr_gate_b"
+    | "deploying"
+    | "monitoring_deploy"
+    | "deployed"
+    | "awaiting_deploy";
   currentStep: string;
   activeDriver?: string | null;
   activeModel?: string | null;
   activeRole?: string | null;
   securityElevated?: boolean;
+  prFixTriggered?: boolean;
   reworkNote?: string | null;
   gateBSummary?: string | null;
   gateBDefects?: Array<{ severity: string; file?: string; issue: string }>;
@@ -718,6 +730,8 @@ export function App() {
     };
   }, [loadPlanAndStatus, loadLiveStatus, loadLogs, loadShell, loadEvals]);
 
+  const [pipelineClockMs, setPipelineClockMs] = useState(() => Date.now());
+
   const hasActiveExecution = Boolean(
     (status?.activeRuns && status.activeRuns.length > 0) ||
     status?.activeRun ||
@@ -730,6 +744,26 @@ export function App() {
     const liveTimer = window.setInterval(() => void loadLiveStatus(), intervalMs);
     return () => window.clearInterval(liveTimer);
   }, [hasActiveExecution, loadLiveStatus]);
+
+  useEffect(() => {
+    if (!hasActiveExecution) return;
+    setPipelineClockMs(Date.now());
+    const tick = window.setInterval(() => setPipelineClockMs(Date.now()), 1000);
+    return () => window.clearInterval(tick);
+  }, [hasActiveExecution]);
+
+  const formatElapsedDuration = (startedAt?: string) => {
+    if (!startedAt) return "0s";
+    const start = Date.parse(startedAt);
+    if (!Number.isFinite(start)) return "0s";
+    const totalSec = Math.max(0, Math.floor((pipelineClockMs - start) / 1000));
+    const hrs = Math.floor(totalSec / 3600);
+    const mins = Math.floor((totalSec % 3600) / 60);
+    const secs = totalSec % 60;
+    if (hrs > 0) return `${hrs}h ${String(mins).padStart(2, "0")}m ${String(secs).padStart(2, "0")}s`;
+    if (mins > 0) return `${mins}m ${String(secs).padStart(2, "0")}s`;
+    return `${secs}s`;
+  };
 
   useEffect(() => {
     if (autoScroll && logBoxRef.current) {
@@ -777,7 +811,7 @@ export function App() {
       body: JSON.stringify({ repo }),
     });
     const data = await res.json();
-    flash(res.ok ? `Started PR shepherd on ${repo}` : data.error || "Failed to start");
+    flash(res.ok ? `Started PR Pilot on ${repo}` : data.error || "Failed to start");
     await loadLogs();
   };
 
@@ -1191,10 +1225,9 @@ export function App() {
               <button
                 type="button"
                 onClick={handleShepherd}
-                disabled={slotsFull}
                 className="min-h-9 rounded-lg border border-white/10 bg-[#111827] px-3 py-1.5 text-xs font-semibold text-slate-200 transition hover:border-white/25 hover:bg-[#1a243b] disabled:opacity-45"
               >
-                Shepherd PRs
+                PR Pilot
               </button>
               <button
                 type="button"
@@ -1326,7 +1359,13 @@ export function App() {
                 openPrIssues: (status?.trackedItems || [])
                   .filter((it) => it.stage === "pr_open" || it.stage === "ready_for_review")
                   .map((it) => it.prNumber || it.issueNumber),
+                creatingPrCount: livePipelines.filter((p) => p.phase === "creating_pr").length,
+                prReviewCount: (status?.trackedItems || []).filter(
+                  (it) => it.stage === "pr_open" || it.stage === "ready_for_review"
+                ).length,
+                prGateBCount: livePipelines.filter((p) => p.phase === "pr_gate_b").length,
                 deployingCount: (status?.trackedItems || []).filter((it) => it.stage === "merged").length,
+                monitoringCount: (status?.trackedItems || []).filter((it) => it.stage === "monitoring_deploy").length,
                 deployedCount: (status?.trackedItems || []).filter((it) => it.stage === "deployed").length,
                 evalRuns: evalsData?.evals?.totalRuns ?? 0,
                 firstPassPct: evalsData?.evals?.firstPassRatePct ?? 0,
@@ -1456,7 +1495,12 @@ export function App() {
                     (w.issueNumber == null && livePipelines.length === 1)
                 );
                 const selectedPipelineLogs = logs
-                  .filter((entry) => String(entry.issue ?? "") === selectedIssueStr)
+                  .filter(
+                    (entry) =>
+                      String(entry.issue ?? "") === selectedIssueStr ||
+                      (typeof entry.target === "string" &&
+                        entry.target.includes(`-issue-${selectedIssueStr}/`))
+                  )
                   .slice(-200);
 
                 return (
@@ -1483,14 +1527,36 @@ export function App() {
                     </div>
                     <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-2">
                       {livePipelines.map((p) => {
-                        const stages = [
-                          { id: "implementing", label: "1. Implement" },
-                          { id: "gate_a", label: "2. Gate A" },
-                          { id: "gate_b", label: "3. Gate B" },
-                          { id: "creating_pr", label: "4. Open PR" },
-                          { id: "awaiting_deploy", label: "5. Deploy" },
-                        ] as const;
-                        const curIdx = stages.findIndex((s) => s.id === p.phase);
+                        const showPrGateAB =
+                          p.phase === "pr_gate_b" ||
+                          Boolean(p.prFixTriggered) ||
+                          /resolving \d+ review|after (?:review|conflict|CI) fix|Gate B \(Independent Verifier\) on/i.test(
+                            p.currentStep || ""
+                          );
+                        const stages = showPrGateAB
+                          ? ([
+                              { id: "implementing", label: "1. Implement" },
+                              { id: "gate_a", label: "2. Gate A" },
+                              { id: "gate_b", label: "3. Gate B" },
+                              { id: "creating_pr", label: "4. Open PR" },
+                              { id: "pr_review", label: "5. PR Review" },
+                              { id: "pr_gate_b", label: "6. Gate A + B" },
+                              { id: "deploying", label: "7. PR Merge" },
+                              { id: "monitoring_deploy", label: "8. Monitor" },
+                              { id: "deployed", label: "9. Deployed" },
+                            ] as const)
+                          : ([
+                              { id: "implementing", label: "1. Implement" },
+                              { id: "gate_a", label: "2. Gate A" },
+                              { id: "gate_b", label: "3. Gate B" },
+                              { id: "creating_pr", label: "4. Open PR" },
+                              { id: "pr_review", label: "5. PR Review" },
+                              { id: "deploying", label: "6. PR Merge" },
+                              { id: "monitoring_deploy", label: "7. Monitor" },
+                              { id: "deployed", label: "8. Deployed" },
+                            ] as const);
+                        const normalizedPhase = p.phase === "awaiting_deploy" ? "pr_review" : p.phase;
+                        const curIdx = stages.findIndex((s) => s.id === normalizedPhase);
                         const isSelected = activeSelectedPipeline.key === p.key;
                         const selectThis = () => {
                           setSelectedPipelineKey(p.key);
@@ -1545,6 +1611,13 @@ export function App() {
                                   )}
                                 </div>
                               </div>
+                              <span
+                                title={p.startedAt ? `Started at ${new Date(p.startedAt).toLocaleTimeString()}` : "Elapsed pipeline duration"}
+                                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-cyan-400/30 bg-cyan-500/10 px-2 py-1 font-mono text-[11px] font-semibold tabular-nums text-cyan-200"
+                              >
+                                <Clock className="h-3 w-3 shrink-0 text-cyan-300" aria-hidden="true" />
+                                {formatElapsedDuration(p.startedAt)}
+                              </span>
                             </div>
 
                             <div
@@ -1555,7 +1628,7 @@ export function App() {
                               <span className="min-w-0 truncate">{p.currentStep}</span>
                             </div>
 
-                            <div className="mt-3.5 grid grid-cols-5 gap-1.5">
+                            <div className={`mt-3.5 grid gap-1.5 ${showPrGateAB ? "grid-cols-3" : "grid-cols-4"}`}>
                               {stages.map((st, idx) => {
                                 const isDone = idx < curIdx;
                                 const isActive = idx === curIdx;
@@ -1950,7 +2023,7 @@ export function App() {
                             </div>
                           )}
 
-                          {!it.deferred && ["implementing", "gate_a_passed", "paused_rate_limit"].includes(it.stage) &&
+                          {!it.deferred && ["implementing", "gate_a_passed", "gate_b_rework", "paused_rate_limit"].includes(it.stage) &&
                             !livePipelines.some((p) => p.issueNumber === it.issueNumber) && (
                               <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/[0.08] px-3 py-2 text-xs">
                                 <span className="text-amber-200">

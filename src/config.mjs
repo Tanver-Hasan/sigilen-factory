@@ -50,6 +50,7 @@ export function loadConfig(configPath = path.join(FACTORY_ROOT, "config", "repos
     reposVolume: process.env.FACTORY_REPOS_VOLUME || "verifyx-factory-repos",
     pnpmVolume: process.env.FACTORY_PNPM_VOLUME || "verifyx-factory-pnpm-store",
     authVolume: process.env.FACTORY_AUTH_VOLUME || "verifyx-factory-agent-auth",
+    cacheVolume: process.env.FACTORY_CACHE_VOLUME || "verifyx-factory-build-cache",
     implementerDriver: process.env.FACTORY_IMPLEMENTER_DRIVER || "claude",
     implementerFailover: process.env.FACTORY_IMPLEMENTER_FAILOVER || "antigravity,cursor,devin",
     verifierDriver: process.env.FACTORY_VERIFIER_DRIVER || "cursor",

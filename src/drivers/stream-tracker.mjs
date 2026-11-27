@@ -28,6 +28,8 @@ export function getLiveAgentsSnapshot() {
 
 export function startIssuePipeline({ repo, issueNumber, title, tier }) {
   const key = `${repo}#${issueNumber}`;
+  const existing = activePipelines.get(key);
+  const now = new Date().toISOString();
   activePipelines.set(key, {
     key,
     repo,
@@ -36,8 +38,8 @@ export function startIssuePipeline({ repo, issueNumber, title, tier }) {
     tier,
     phase: "implementing",
     currentStep: "Preparing worktree & starting implementer",
-    startedAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
+    startedAt: existing?.startedAt || now,
+    updatedAt: now,
     checks: [],
   });
 }
@@ -64,6 +66,74 @@ export function upsertPipelineCheck(repo, issueNumber, check) {
 
 export function finishIssuePipeline(repo, issueNumber) {
   activePipelines.delete(`${repo}#${issueNumber}`);
+}
+
+const PIPELINE_HOLD_STAGES = new Set(["pr_open", "ready_for_review", "merged", "monitoring_deploy"]);
+const PIPELINE_RELEASE_STAGES = new Set(["deployed", "deploy_failed", "blocked"]);
+const POST_PR_PHASES = new Set([
+  "creating_pr",
+  "pr_review",
+  "deploying",
+  "monitoring_deploy",
+  "awaiting_deploy",
+  "deployed",
+]);
+
+export function pipelinePhaseForTrackedItem(item) {
+  if (item?.stage === "deployed") return "deployed";
+  if (item?.stage === "monitoring_deploy") return "monitoring_deploy";
+  if (item?.stage === "merged") return "deploying";
+  return "pr_review";
+}
+
+export function pipelineStepForTrackedItem(item) {
+  const pr = item?.prNumber ? `PR #${item.prNumber}` : "PR";
+  if (item?.stage === "deployed") return `${pr} deployed and verified`;
+  if (item?.stage === "monitoring_deploy") return `${pr} deployed — monitoring live post-deploy probes`;
+  if (item?.stage === "merged") return `${pr} merged — deploying to production`;
+  if (item?.stage === "ready_for_review") return `${pr} in review — waiting to merge and deploy`;
+  if (item?.devinReview?.cleared === false) {
+    return `${pr} opened — PR review comments must be resolved`;
+  }
+  if (item?.devinReview?.cleared === true) {
+    return `${pr} opened — PR review clear (no comments), ready to merge & deploy`;
+  }
+  return `${pr} opened — waiting for a Devin review with no comments`;
+}
+
+/**
+ * Keep a pipeline card for issues whose PR is open, in review, merged, or
+ * monitoring post-deploy probes. Drop the card once deploy finishes or the item is blocked.
+ * Coding phases (implement / gates) are left alone.
+ */
+export function syncPipelinesWithTrackedItems(items = []) {
+  for (const item of items) {
+    if (!item?.repo || !Number.isInteger(item.issueNumber)) continue;
+    const key = `${item.repo}#${item.issueNumber}`;
+    const existing = activePipelines.get(key);
+    if (PIPELINE_HOLD_STAGES.has(item.stage)) {
+      const coding = existing && !POST_PR_PHASES.has(existing.phase);
+      if (coding) continue;
+      if (!existing) {
+        startIssuePipeline({
+          repo: item.repo,
+          issueNumber: item.issueNumber,
+          title: item.title || "",
+          tier: item.tier || "standard",
+        });
+      }
+      updateIssuePipeline(item.repo, item.issueNumber, {
+        phase: pipelinePhaseForTrackedItem(item),
+        currentStep: pipelineStepForTrackedItem(item),
+        activeDriver: item.lastDriver || existing?.activeDriver || null,
+        activeModel: item.lastModel || existing?.activeModel || null,
+      });
+      continue;
+    }
+    if (PIPELINE_RELEASE_STAGES.has(item.stage) && existing && POST_PR_PHASES.has(existing.phase)) {
+      finishIssuePipeline(item.repo, item.issueNumber);
+    }
+  }
 }
 
 function summarizeToolInput(toolName, input) {
@@ -110,10 +180,17 @@ function summarizeToolOutput(raw) {
  * In-flight Doom-Loop Circuit Breaker: detects when a worker repeats the exact same
  * shell/edit tool call N consecutive times without making progress.
  */
-export function createDoomLoopDetector({ threshold = 4 } = {}) {
+export function createDoomLoopDetector({ threshold = 4, editThreshold = 8 } = {}) {
   let lastSig = "";
   let streak = 0;
   const ignoreTools = new Set(["read_file", "read", "glob", "grep", "list_dir", "find_by_name"]);
+  const editTools = new Set([
+    "edit",
+    "edit_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "str_replace_editor",
+  ]);
 
   return {
     record(toolName, target = "") {
@@ -130,8 +207,9 @@ export function createDoomLoopDetector({ threshold = 4 } = {}) {
         lastSig = sig;
         streak = 1;
       }
+      const limit = editTools.has(normTool) ? Math.max(threshold, editThreshold) : threshold;
       return {
-        tripped: streak >= threshold,
+        tripped: streak >= limit,
         count: streak,
         signature: sig,
       };

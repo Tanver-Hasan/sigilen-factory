@@ -14,6 +14,7 @@ services:
     volumes:
       - verifyx-factory-agent-auth:/agent-home
       - verifyx-factory-pnpm-store:/pnpm-store
+      - verifyx-factory-build-cache:/cache
     entrypoint: ["bash"]
 
   # Flue 2.3 Durable Factory Control Plane + Local Web UI (http://127.0.0.1:3000)
@@ -38,6 +39,7 @@ services:
       FACTORY_REPOS_VOLUME: verifyx-factory-repos
       FACTORY_PNPM_VOLUME: verifyx-factory-pnpm-store
       FACTORY_AUTH_VOLUME: verifyx-factory-agent-auth
+      FACTORY_CACHE_VOLUME: verifyx-factory-build-cache
       FACTORY_CRON_ENABLED: ${FACTORY_CRON_ENABLED:-true}
       FACTORY_REPO: ${FACTORY_REPO:-VerifyX}
       FACTORY_EPIC: ${FACTORY_EPIC:-541}
@@ -74,3 +76,5 @@ volumes:
     name: verifyx-factory-agent-auth
   verifyx-factory-state:
     name: verifyx-factory-state
+  verifyx-factory-build-cache:
+    name: verifyx-factory-build-cache

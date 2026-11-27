@@ -14,6 +14,7 @@ description: Cloudflare platform guidance for VerifyX using the official `cf` CL
 ## Strict Read-Only Safety Rule (Mandatory)
 - **NEVER** run `cf deploy`, `wrangler deploy`, `wrangler secret put`, `cf workers deploy`, or remote D1 write migrations (`--remote`) from a factory worker. Production deploys go through GitHub Actions (`deploy.yml`, `deploy-signer.yml`, `deploy-vault.yml`) after PR merge.
 - Only use **read-only** `cf` / Cloudflare MCP calls with `CLOUDFLARE_READONLY_API_TOKEN` to inspect deployments, script versions, bindings, routes, WAF rules, and Workers Observability logs.
+- The Cloudflare API MCP server is code mode at `https://mcp.cloudflare.com/mcp`. Discover endpoints with `search()`, then call them with `execute()` and `cloudflare.request()`. Do not expect one MCP tool per API endpoint.
 
 ## VerifyX Worker Fleet & Two-Vault Separation
 - **Core Workers:** `verifyx-platform-idp` (`idp.verify.tanver.xyz`), `verifyx-customer-auth` (`{tenant}.verifyx.tanver.xyz`), `verifyx-customer-cp` (`api.verify.tanver.xyz`), `verifyx-operator-cp` (`api.ninjapanel.verifyx.tanver.xyz`), `verifyx-agent-core`, `verifyx-agent-gateway` (`agt.verifyx.tanver.xyz`).

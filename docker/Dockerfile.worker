@@ -62,14 +62,16 @@ ENV PATH="/usr/local/go/bin:/agent-home/.local/bin:${PATH}"
 
 # Non-root user with dedicated /agent-home (mounted as persistent auth volume)
 RUN useradd -m -u 1001 -d /agent-home -s /bin/bash factory \
-  && mkdir -p /agent-home /pnpm-store /workspace /opt/factory/vendor \
-  && chown -R factory:factory /agent-home /pnpm-store /workspace /opt/factory
+  && mkdir -p /agent-home /pnpm-store /cache /workspace /opt/factory/vendor \
+  && chown -R factory:factory /agent-home /pnpm-store /cache /workspace /opt/factory
 
 COPY docker/worker-entrypoint.sh /usr/local/bin/worker-entrypoint.sh
 RUN sed -i 's/\r$//' /usr/local/bin/worker-entrypoint.sh && chmod +x /usr/local/bin/worker-entrypoint.sh
 
 # Layer 3: Non-overridable enterprise managed settings (root-owned, read-only for worker user)
-RUN mkdir -p /etc/claude-code
+# Also mark all worktrees safe for git inside non-root worker containers.
+RUN mkdir -p /etc/claude-code \
+  && git config --system --add safe.directory '*'
 COPY config/managed-settings.json /etc/claude-code/managed-settings.json
 RUN chmod 0644 /etc/claude-code/managed-settings.json
 
@@ -108,8 +110,32 @@ RUN if [ "${INSTALL_ANTIGRAVITY_CLI}" = "true" ]; then \
 
 ENV HOME=/agent-home
 ENV PNPM_STORE_DIR=/pnpm-store
+ENV NODE_COMPILE_CACHE=/cache/node-compile
+ENV NODE_OPTIONS=--max-old-space-size=3584
+ENV UV_THREADPOOL_SIZE=8
+ENV XDG_CACHE_HOME=/cache/xdg
+ENV npm_config_cache=/cache/npm
+ENV npm_config_prefer_offline=true
+ENV COREPACK_HOME=/cache/corepack
+ENV TURBO_CACHE_DIR=/cache/turbo
+ENV VITE_CACHE_DIR=/cache/vite
+ENV GOCACHE=/cache/go-build
+ENV GOMODCACHE=/cache/go-mod
+ENV UV_CACHE_DIR=/cache/uv
+ENV PIP_CACHE_DIR=/cache/pip
 ENV CI=true
 EXPOSE 3000
+
+# Devin CLI. Install as root into /usr/local/bin so the agent-auth volume
+# mounted over /agent-home does not hide the binary.
+USER root
+RUN curl -fsSL https://cli.devin.ai/install.sh -o /tmp/devin-install.sh \
+ && sed -i '/COMPILED_BIN_NAME" setup$/d' /tmp/devin-install.sh \
+ && HOME=/root bash /tmp/devin-install.sh \
+ && install -m 755 "$(readlink -f /root/.local/bin/devin)" /usr/local/bin/devin \
+ && rm -rf /tmp/devin-install.sh /root/.local/share/devin /root/.local/bin/devin \
+ && devin --version
+USER factory
 
 ENTRYPOINT ["/usr/local/bin/worker-entrypoint.sh"]
 CMD ["bash"]

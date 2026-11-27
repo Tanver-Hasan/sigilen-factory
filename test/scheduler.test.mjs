@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { parseDependencies, planBacklog, selectModelTier } from "../src/scheduler.mjs";
+import { runRollingWorkerPool } from "../src/orchestrator.mjs";
 
 const LABELS = {
   queued: "factory:queued",
@@ -132,4 +133,38 @@ test("selectModelTier routes security/P0/P1 to high, docs to fast, rest to stand
   assert.equal(selectModelTier(["security", "priority:P3"]), "high");
   assert.equal(selectModelTier(["documentation", "priority:P3"]), "fast");
   assert.equal(selectModelTier(["priority:P2", "dashboard"]), "standard");
+});
+
+test("runRollingWorkerPool refills freed slots immediately without waiting for slowest task", async () => {
+  const queue = [
+    { number: 1, delayMs: 80, driver: "claude" },
+    { number: 2, delayMs: 15, driver: "cursor" },
+    { number: 3, delayMs: 15, driver: "antigravity" },
+  ];
+  const timeline = [];
+  let cursorIdx = 0;
+
+  const { results, hitRateLimit } = await runRollingWorkerPool({
+    maxParallel: 2,
+    maxItems: 3,
+    claimNext: async () => {
+      if (cursorIdx >= queue.length) return null;
+      const item = queue[cursorIdx++];
+      return { issue: { number: item.number }, delayMs: item.delayMs, driver: item.driver };
+    },
+    runTask: async ({ issue, delayMs }) => {
+      timeline.push(`start:${issue.number}`);
+      await new Promise((r) => setTimeout(r, delayMs));
+      timeline.push(`end:${issue.number}`);
+      return { status: "pr_open", issue: issue.number };
+    },
+  });
+
+  assert.equal(hitRateLimit, false);
+  assert.equal(results.length, 3);
+  // Task 3 must start BEFORE slow task 1 ends (proves rolling pool, not wave barrier)
+  assert.ok(
+    timeline.indexOf("start:3") < timeline.indexOf("end:1"),
+    `Expected start:3 before end:1, got ${timeline.join(" -> ")}`
+  );
 });

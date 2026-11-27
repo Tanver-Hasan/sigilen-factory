@@ -11,7 +11,7 @@ import {
   useSkill,
 } from "@flue/runtime";
 import { FACTORY_ROOT } from "../config.mjs";
-import { cloudflareApiMcp, cloudflareDocsMcp } from "../connections/mcp.ts";
+import { awsApiMcp, cloudflareApiMcp, cloudflareDocsMcp } from "../connections/mcp.ts";
 import { validateDeploymentTool } from "../tools/deploy-validator.ts";
 import {
   factoryStatusTool,
@@ -65,11 +65,14 @@ export function FactoryDirector() {
   useSkill(typescriptCodexSkill);
   useSkill(verifyDeployedTaskSkill);
 
-  // MCP Servers: always connect Cloudflare Docs MCP; connect Cloudflare Code-Mode API MCP
-  // only when a dedicated read-only token is configured.
+  // MCP Servers: always connect Cloudflare Docs MCP. The API connection is the
+  // official code-mode server (search and execute) and is attached when a token is saved.
   useMcpConnection(cloudflareDocsMcp);
   if (process.env.CLOUDFLARE_READONLY_API_TOKEN) {
     useMcpConnection(cloudflareApiMcp);
+  }
+  if (process.env.AWS_MCP_ACCESS_TOKEN) {
+    useMcpConnection(awsApiMcp);
   }
 
   // Durable & inspection tools
@@ -87,7 +90,7 @@ export function FactoryDirector() {
     "1. For status or backlog questions, call `plan_epic` or `factory_status` (never guess issue numbers or progress).",
     "2. When receiving a GitHub PR review or CI webhook signal, call `shepherd_prs` immediately for that repository.",
     "3. When asked to work on an Epic or receiving a scheduled/queued trigger, call `run_factory_pass` (default maxSubtasks=1 per turn so progress streams cleanly and survives restarts).",
-    "4. After a PR merges and deploys — or whenever asked to check a live service — activate the `verify-deployed-task` skill and call `validate_deployment` (plus read-only Cloudflare MCP if connected).",
+    "4. After a PR merges and deploys — or whenever asked to check a live service — activate the `verify-deployed-task` skill and call `validate_deployment` (plus read-only Cloudflare MCP if connected). For AWS troubleshooting, use the AWS MCP code-mode tool `aws___run_script` when that server is connected.",
     "5. Respect all VerifyX safety boundaries: never mutate production Cloudflare resources, never claim a PR was merged unless tool output confirms `auto_merged`, and clearly report parked/escalated/rate-limited items.",
     "6. Keep summaries concise, structured, and actionable.",
   ].join("\n");

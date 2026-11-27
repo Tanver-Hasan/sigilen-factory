@@ -6,11 +6,14 @@
 repo: VerifyX
 max_latency_ms: 2500
 require_https_hsts: true
+# Names are keys in src/deploy-check.mjs (VERIFYX_SERVICES), not package names.
+# customer-cp is the customer control plane at https://api.verify.tanver.xyz.
+# customer-console is the customer console at https://manage.verify.tanver.xyz.
 services:
   - name: platform-idp
     enabled: true
-  - name: control-plane
+  - name: customer-cp
     enabled: true
-  - name: console
+  - name: customer-console
     enabled: true
 

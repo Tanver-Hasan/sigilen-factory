@@ -21,3 +21,14 @@ export const cloudflareApiMcp = defineMcpConnection({
   auth: () => process.env.CLOUDFLARE_READONLY_API_TOKEN || "",
   optional: true,
 });
+
+/**
+ * Official AWS MCP server in code mode (`aws___run_script` plus a fixed helper set).
+ * Authenticated with a short-lived bearer token, refreshed from the saved sign-in session.
+ */
+export const awsApiMcp = defineMcpConnection({
+  name: "aws_mcp",
+  url: process.env.AWS_MCP_URL || "https://aws-mcp.us-east-1.api.aws/mcp",
+  auth: () => process.env.AWS_MCP_ACCESS_TOKEN || "",
+  optional: true,
+});

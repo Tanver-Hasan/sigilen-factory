@@ -4,6 +4,48 @@ import { extractFinalJson } from "./gates.mjs";
 import { createIssue, fetchRepoIssuesSnapshot, linkSubIssue } from "./github.mjs";
 import { ensureBaseRepo } from "./worktree.mjs";
 
+const OWNER_INSTRUCTION_RE =
+  /\b(do not|don't|dont|never|ensure|must not|do not worry|not worry|upper limit)\b/i;
+
+export function isOwnerInstruction(text) {
+  const value = String(text || "").trim();
+  return value.length >= 8 && value.length <= 600 && OWNER_INSTRUCTION_RE.test(value);
+}
+
+export function instructionConfirmation(text) {
+  const value = String(text || "").trim();
+  return `Recorded. I will follow this instruction:\n\n> ${value}`;
+}
+
+/** Append a visible confirmation for owner instructions that never received a reply. */
+export function confirmUnansweredInstructions(messages = []) {
+  const next = messages.map((message) => ({ ...message }));
+  let changed = false;
+  let index = next.length - 1;
+  const pending = [];
+  while (index >= 0 && next[index].role === "user") {
+    pending.unshift(next[index]);
+    index -= 1;
+  }
+  for (const message of pending) {
+    if (!isOwnerInstruction(message.text)) continue;
+    const quoted = message.text.trim();
+    const already = next.some(
+      (item) => item.role === "assistant" && item.model === "instruction" && String(item.text || "").includes(quoted)
+    );
+    if (already) continue;
+    next.push({
+      ts: new Date().toISOString(),
+      role: "assistant",
+      text: instructionConfirmation(quoted),
+      driver: "system",
+      model: "instruction",
+    });
+    changed = true;
+  }
+  return { messages: next, changed };
+}
+
 export function formatGithubSnapshotForPlanner(snapshot) {
   if (!snapshot) return "";
   const lines = [
@@ -349,6 +391,16 @@ export async function runPlannerChatTurn({
     () => null
   );
   const githubContext = githubSnapshot ? `\n\n${formatGithubSnapshotForPlanner(githubSnapshot)}` : "";
+  const ownerInstructions = [
+    ...new Set(
+      messages
+        .filter((message) => message.role === "user" && isOwnerInstruction(message.text))
+        .map((message) => message.text.trim())
+    ),
+  ];
+  const instructionContext = ownerInstructions.length
+    ? `\n\n## Binding owner instructions\nFollow every item below. Do not drop or narrow the work because of Cloudflare subscription or quota limits unless the owner says to.\n${ownerInstructions.map((line) => `- ${line}`).join("\n")}`
+    : "";
 
   const prompt = [
     `You are the Frontier Research & Architecture Planner for **${repoFull}** (AI-Native SDLC Phase 1 & 2).`,
@@ -371,6 +423,7 @@ export async function runPlannerChatTurn({
     "```",
     "5. If the owner is only asking research questions or exploring options, respond in crisp Markdown WITHOUT needing to emit the JSON block yet.",
     githubContext,
+    instructionContext,
     draftContext,
     "",
     "## Conversation History",

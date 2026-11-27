@@ -6,12 +6,17 @@ export interface SdlcDiagramStageMetrics {
   draftSubtasks: number;
   queuedCount: number;
   implementingIssues: number[];
-  verifyingIssues: number[];
+  gateAIssues: number[];
+  gateBIssues: number[];
   securityElevatedCount: number;
   secBlocks: number;
   secPassed: number;
   openPrIssues: number[];
+  creatingPrCount?: number;
+  prReviewCount?: number;
+  prGateBCount?: number;
   deployingCount: number;
+  monitoringCount?: number;
   deployedCount: number;
   evalRuns: number;
   firstPassPct: number;
@@ -37,23 +42,32 @@ interface StageNode {
   workspaceLabel: string;
   x: number;
   y: number;
+  w: number;
   accent: string;
   accentBg: string;
   live: boolean;
   badge: string;
   liveIssues?: number[];
+  subSteps?: Array<{ label: string; active: boolean; count: number; color: string }>;
 }
 
 export function SdlcLiveDiagram({ metrics, onOpenWorkspace }: SdlcLiveDiagramProps) {
-  const [selectedStep, setSelectedStep] = useState<number>(1);
+  const [selectedStep, setSelectedStep] = useState<number>(3);
   const [hoveredStep, setHoveredStep] = useState<number | null>(null);
 
-  const nodeW = 148;
-  const nodeH = 92;
+  const defaultW = 136;
+  const wideW = 188;
+  const nodeH = 96;
   const nodeY = 82;
-  const gap = 22;
+  const gap = 18;
   const startX = 16;
-  const posX = (idx: number) => startX + idx * (nodeW + gap);
+  const widths = [defaultW, defaultW, wideW, defaultW, wideW, wideW, defaultW];
+  const posX = (idx: number) =>
+    startX + widths.slice(0, idx).reduce((sum, w) => sum + w + gap, 0);
+
+  const buildLiveIssues = Array.from(
+    new Set([...metrics.implementingIssues, ...metrics.gateAIssues, ...metrics.gateBIssues])
+  );
 
   const stages: StageNode[] = [
     {
@@ -73,6 +87,7 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace }: SdlcLiveDiagramPro
       workspaceLabel: "Open Research Chat",
       x: posX(0),
       y: nodeY,
+      w: widths[0],
       accent: "#a78bfa",
       accentBg: "rgba(139, 92, 246, 0.16)",
       live: metrics.planBusy || metrics.planMessages > 0,
@@ -95,6 +110,7 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace }: SdlcLiveDiagramPro
       workspaceLabel: "Open Draft Plan & Approval",
       x: posX(1),
       y: nodeY,
+      w: widths[1],
       accent: "#818cf8",
       accentBg: "rgba(99, 102, 241, 0.16)",
       live: metrics.draftSubtasks > 0 || metrics.queuedCount > 0,
@@ -103,98 +119,118 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace }: SdlcLiveDiagramPro
     {
       step: 3,
       title: "3. Build",
-      subtitle: "Parallel Agents",
-      artifact: "Docker · Multi-LLM",
-      summary: "Autonomous parallel coding inside ephemeral hardened Docker worktrees with multi-LLM distribution.",
+      subtitle: "Impl → Gate A → Gate B",
+      artifact: "Generator / :ro Verifier",
+      summary: "Anthropic Evaluator-Optimizer build loop: isolated :rw Implementer, batched deterministic Gate A CI, and independent :ro Gate B Verifier.",
       whatHappens: [
-        "Selects up to 4 non-overlapping eligible issues (area-overlap guard prevents parallel merge conflicts).",
-        "Checks Claude Opus first; when 2+ subscriptions are healthy, distributes parallel tasks across Claude Opus, Antigravity, Cursor (Grok 4.7 High), and Devin with automatic rate-limit failover.",
-        "Injects auto-distilled Repo Lessons ({{REPO_LESSONS}}) and parent Epic context into every implementer prompt.",
+        "Generator (Implementer): Runs up to 4 parallel non-overlapping issues inside hardened :rw Docker worktrees across Claude Opus, Cursor (Grok 4.7 High), Antigravity (Gemini 4 Neon High), and Devin with auto-distilled Repo Lessons injected.",
+        "Gate A (Deterministic CI): Runs in a single batched container (smart install skip, migration-numbers, threat-model-check, affected typecheck, changed-files-only vp lint & vp fmt, affected tests) with up to 3 targeted fixer retries.",
+        "Gate B (Independent :ro Verifier): Launches a separate read-only (:ro) container on an independent high-tier LLM family (antigravity → claude/cursor/devin) to verify every acceptance criterion and diff; fail-closed JSON defects loop back to Implementer + Gate A (up to 2 rework cycles).",
       ],
-      toolsAndModels: ["Claude Opus / Antigravity / Cursor Grok 4.7 High / Devin", "Git worktrees (/data/worktrees)", "Playwright + Cloudflare MCP"],
+      toolsAndModels: [
+        "Implementer (:rw): Claude Opus / Grok 4.7 High / Gemini 4 Neon High",
+        "Gate A (CI): Single-Container Batched Vite+ (vp) & pnpm 12",
+        "Gate B (:ro Verifier): Cross-LLM High-Tier Read-Only Verifier",
+      ],
       guardrails: [
-        "Docker --cap-drop=ALL, no-new-privileges, pids-limit=256, non-root user",
-        "Non-overridable /etc/claude-code/managed-settings.json denies wrangler deploy, force-push, printenv, curl|bash",
+        "Strict Anthropic Generator/Evaluator separation: :ro Verifier cannot edit files or grade its own code",
+        "Docker --cap-drop=ALL, no-new-privileges, pids-limit=256, non-root user + managed-settings.json denylist",
+        "Fail-closed Gate B JSON verdict: any blocker/major defect or failed criterion forces rework + Gate A re-verification",
       ],
-      storedAt: "Isolated git branch (factory/issue-<N>-*) + /state/state.json checkpoints",
-      workspaceLabel: "Open Build Workspace",
+      storedAt: "Isolated git branch (factory/issue-<N>-*) + /state/state.json (gate_a_passed / gate_b_passed)",
+      workspaceLabel: "Open Build & Live Pipelines",
       x: posX(2),
       y: nodeY,
+      w: widths[2],
       accent: "#60a5fa",
       accentBg: "rgba(59, 130, 246, 0.16)",
-      live: metrics.implementingIssues.length > 0,
-      badge: metrics.implementingIssues.length > 0 ? `${metrics.implementingIssues.length} coding` : "idle",
-      liveIssues: metrics.implementingIssues,
+      live: buildLiveIssues.length > 0,
+      badge: buildLiveIssues.length > 0 ? `${buildLiveIssues.length} active` : "idle",
+      liveIssues: buildLiveIssues,
+      subSteps: [
+        { label: "Impl", active: metrics.implementingIssues.length > 0, count: metrics.implementingIssues.length, color: "#60a5fa" },
+        { label: "Gate A", active: metrics.gateAIssues.length > 0, count: metrics.gateAIssues.length, color: "#22d3ee" },
+        { label: "Gate B", active: metrics.gateBIssues.length > 0, count: metrics.gateBIssues.length, color: "#14b8a6" },
+      ],
     },
     {
       step: 4,
-      title: "4. Test & Sec",
-      subtitle: "Gate A + Gate B-Sec",
-      artifact: "0-Token · CF Skills",
-      summary: "Dual-gate verification combining deterministic CI, 0-token secret/supply-chain scan, and independent security review.",
+      title: "4. Security",
+      subtitle: "Gate B-Sec & Audit",
+      artifact: "0-Token · Multi-LLM",
+      summary: "Dedicated security layer: Pre-Gate B 0-token secret/supply-chain scanner plus elevated Multi-LLM Gate B-Sec ensemble on sensitive diffs.",
       whatHappens: [
-        "Gate A runs deterministic checks (migration numbers, threat-model check, affected typecheck, vp lint, vp fmt, affected tests) with up to 3 targeted fixer retries.",
-        "Pre-Gate B 0-Token Security Scanner checks added lines for leaked secrets/PATs/PEMs, postinstall scripts, and unauthorized edits to pnpm-workspace.yaml / .npmrc / CLAUDE.md.",
-        "Gate B-Sec runs an independent read-only verifier in a :ro container; on sensitive paths it attaches cloudflare-security-review, VerifyX/security-audit, and threat-model-review.",
+        "Pre-Gate B 0-Token Security Scanner inspects added lines for leaked secrets/PATs/PEMs, postinstall scripts, and unauthorized edits to pnpm-workspace.yaml / .npmrc / CLAUDE.md before invoking any verifier LLM.",
+        "On security-sensitive paths (auth/OAuth/OIDC, crypto, migrations, Workers/wrangler, permissions, or security label), elevates Gate B to a parallel Multi-LLM ensemble.",
+        "Attaches cloudflare-security-review, VerifyX/security-audit, and threat-model-review skills, merging reviewer verdicts fail-closed and logging every event to /state/audit.jsonl.",
       ],
-      toolsAndModels: ["Vite+ (vp) & pnpm 12", "Deterministic 0-Token Security Gate", "Independent Read-Only Verifier (Gate B-Sec)"],
+      toolsAndModels: ["Deterministic 0-Token Security Scanner", "Multi-LLM Gate B-Sec Ensemble (:ro)", "Cloudflare & VerifyX Security Skills"],
       guardrails: [
-        "Fail-closed JSON verdict (any blocker/major defect forces rework + Gate A re-verification)",
+        "Fail-closed ensemble: if ANY reviewer flags a blocker/major defect or FAIL, the PR is blocked",
         "Protects VoidZero/pnpm 12 allowBuilds & minimumReleaseAge supply-chain rules",
-        "Logs every block and Gate B-Sec verdict to /state/audit.jsonl",
+        "Append-only security audit trail persisted at /state/audit.jsonl",
       ],
-      storedAt: "PR Verification Table + append-only /state/audit.jsonl",
+      storedAt: "PR Security Evidence Table + append-only /state/audit.jsonl",
       workspaceLabel: "Open Security Pipeline & Audit",
       x: posX(3),
       y: nodeY,
-      accent: "#22d3ee",
-      accentBg: "rgba(6, 182, 212, 0.16)",
-      live: metrics.verifyingIssues.length > 0,
+      w: widths[3],
+      accent: "#14b8a6",
+      accentBg: "rgba(20, 184, 166, 0.16)",
+      live: metrics.securityElevatedCount > 0 || metrics.gateBIssues.length > 0,
       badge:
-        metrics.verifyingIssues.length > 0
-          ? `${metrics.verifyingIssues.length} ${metrics.securityElevatedCount > 0 ? "Gate B-Sec" : "verifying"}`
+        metrics.securityElevatedCount > 0
+          ? `${metrics.securityElevatedCount} Gate B-Sec`
           : `${metrics.secPassed} pass · ${metrics.secBlocks} blk`,
-      liveIssues: metrics.verifyingIssues,
+      liveIssues: metrics.securityElevatedCount > 0 ? metrics.gateBIssues : undefined,
     },
     {
       step: 5,
-      title: "5. PR & Devin",
-      subtitle: "CI · Devin Review",
-      artifact: "Shepherd · Auto-Fix",
-      summary: "Opens PR, runs GitHub Actions CI + Devin Review, and automatically addresses feedback & conflicts.",
+      title: "5. PR Review",
+      subtitle: "Open → Review → Merge",
+      artifact: "Cursor · Devin · CI",
+      summary: "Opens PR, runs CI + Cursor Bugbot / Devin Review, automatically resolves comments & merge conflicts, and auto-merges when clean.",
       whatHappens: [
         "Opens the Pull Request with full Gate A + Gate B-Sec evidence tables.",
-        "GitHub Actions self-hosted runners execute Verify / Checks while Devin Review inspects the PR and posts inline comments.",
-        "If Devin Review or CI reports issues, PR Shepherd automatically triggers a Build/Fixer pass in a worktree, re-runs Gate A, pushes fixes, resolves threads, and re-runs CI — plus deterministically resolves threat-model conflicts (0 tokens) — before auto-merging into Stage 6 Deploy.",
+        "GitHub Actions self-hosted runners execute Verify / Checks while Cursor Bugbot and Devin Review inspect the PR.",
+        "If Cursor Bugbot, Devin Review, Copilot, human reviewers, or CI report issues — or if main advances with merge conflicts — PR Pilot checks out the PR branch, fixes every finding + conflict + CI failure, re-runs Gate A + Gate B (Independent Verifier), pushes, resolves all threads, and auto-merges into Stage 6 PR Merge once 0 comments remain.",
       ],
-      toolsAndModels: ["GitHub Actions Self-Hosted Runners", "Devin Review Bot", "PR Shepherd + 0-Token Threat-Model 3-Way Merger"],
+      toolsAndModels: ["GitHub Actions Self-Hosted Runners", "Devin Review, Cursor Bugbot & Any PR Reviewer", "PR Pilot Auto-Fixer + Gate B Re-Verifier"],
       guardrails: [
-        "Never auto-merges PRs labeled needs-owner-approval or with unresolved review threads",
-        "Threat-model auto-merger fails closed on conflicting scalar edits and validates with threat-model.mjs check",
+        "Every PR Pilot code fix must pass Gate A + Gate B (Independent :ro Verifier) before pushing",
+        "Never auto-merges PRs labeled needs-owner-approval or with unresolved review threads / comments",
+        "Recognizes passing Devin Review GitHub status checks with 0 comments and fails closed on any unresolved thread",
       ],
       storedAt: "GitHub Pull Request, CI Check Runs & Review Threads",
       workspaceLabel: "Open Build & Open PRs",
       x: posX(4),
       y: nodeY,
+      w: widths[4],
       accent: "#f472b6",
       accentBg: "rgba(244, 114, 182, 0.16)",
-      live: metrics.openPrIssues.length > 0,
-      badge: metrics.openPrIssues.length > 0 ? `${metrics.openPrIssues.length} open PR` : "0 open PRs",
+      live: metrics.openPrIssues.length > 0 || (metrics.creatingPrCount ?? 0) > 0,
+      badge: metrics.openPrIssues.length > 0 ? `${metrics.openPrIssues.length} in review` : "0 open PRs",
       liveIssues: metrics.openPrIssues,
+      subSteps: [
+        { label: "Open", active: (metrics.creatingPrCount ?? 0) > 0, count: metrics.creatingPrCount ?? 0, color: "#f472b6" },
+        { label: "Review", active: (metrics.prReviewCount ?? metrics.openPrIssues.length) > 0, count: metrics.prReviewCount ?? metrics.openPrIssues.length, color: "#ec4899" },
+        { label: "Gate B", active: (metrics.prGateBCount ?? 0) > 0, count: metrics.prGateBCount ?? 0, color: "#a78bfa" },
+        { label: "Merge", active: metrics.deployingCount > 0, count: 0, color: "#34d399" },
+      ],
     },
     {
       step: 6,
-      title: "6. Deploy",
-      subtitle: "Deploy & Canary",
-      artifact: "deploy* · Live Probes",
-      summary: "Post-merge deployment watcher that verifies live production health before advancing the queue.",
+      title: "6. PR Merge",
+      subtitle: "PR Merge → Monitor → Live",
+      artifact: "deploy* · Canary Probes",
+      summary: "Post-merge deployment runner, live canary monitoring, and final Deployed verification before advancing the queue.",
       whatHappens: [
-        "Detects both auto-merged and human-merged PRs and polls GitHub Actions deploy* workflows on main.",
-        "If deploy* fails, fetches runner logs and classifies 3 ways: Transient (5xx/timeout) → auto-reruns failed jobs; Code/Config/Migration → auto-files a P0 remediation issue with logs so Build opens a verified fix PR; Auth/Subscription/Quota → pauses cleanly without burning agent tokens.",
-        "Once deploy* succeeds, runs live post-deploy HTTP/OIDC/JWKS canary probes from config/bands.yaml and posts the PASS/FAIL latency table to the GitHub issue.",
+        "Deploy: Detects merged PRs and tracks GitHub Actions deploy* workflows on main.",
+        "Failure Recovery: Fetches runner logs and classifies 3 ways — Transient (5xx/timeout) auto-reruns once; Code/Config/Migration auto-files a P0 remediation issue with logs; Auth/Quota pauses cleanly with 0 tokens burned.",
+        "Monitor Deploy → Deployed: Once deploy* succeeds, runs live HTTP/OIDC/JWKS canary probes from config/bands.yaml, posts the PASS/FAIL latency table to GitHub, and marks the issue Deployed.",
       ],
       toolsAndModels: [
-        "Shepherd Deploy Watcher & 3-Way Classifier",
+        "PR Pilot Deploy Watcher & 3-Way Classifier",
         "gh run view --log-failed & gh run rerun --failed",
         "Live HTTP/OIDC/JWKS Canary Probes + Read-Only cf CLI",
       ],
@@ -203,14 +239,25 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace }: SdlcLiveDiagramPro
         "Code / wrangler / migration error → auto-files P0 remediation issue with runner logs so Build opens a verified fix PR",
         "Subscription / billing quota / Cloudflare auth error → pauses cleanly with 0 agent tokens burned",
       ],
-      storedAt: "GitHub Issue Deploy Comment + /state/state.json (deployed stage)",
+      storedAt: "GitHub Issue Deploy Comment + /state/state.json (monitoring_deploy → deployed)",
       workspaceLabel: "Open Deployment Watcher",
       x: posX(5),
       y: nodeY,
+      w: widths[5],
       accent: "#34d399",
       accentBg: "rgba(16, 185, 129, 0.16)",
-      live: metrics.deployingCount > 0,
-      badge: metrics.deployingCount > 0 ? `${metrics.deployingCount} deploying` : `${metrics.deployedCount} live`,
+      live: metrics.deployingCount > 0 || (metrics.monitoringCount ?? 0) > 0,
+      badge:
+        (metrics.monitoringCount ?? 0) > 0
+          ? `${metrics.monitoringCount} monitoring`
+          : metrics.deployingCount > 0
+            ? `${metrics.deployingCount} deploying`
+            : `${metrics.deployedCount} deployed`,
+      subSteps: [
+        { label: "PR Merge", active: metrics.deployingCount > 0, count: metrics.deployingCount, color: "#34d399" },
+        { label: "Monitor", active: (metrics.monitoringCount ?? 0) > 0, count: metrics.monitoringCount ?? 0, color: "#22d3ee" },
+        { label: "Live", active: metrics.deployedCount > 0, count: metrics.deployedCount, color: "#10b981" },
+      ],
     },
     {
       step: 7,
@@ -232,6 +279,7 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace }: SdlcLiveDiagramPro
       workspaceLabel: "Open Evals & Control Bands",
       x: posX(6),
       y: nodeY,
+      w: widths[6],
       accent: "#fbbf24",
       accentBg: "rgba(245, 158, 11, 0.16)",
       live: metrics.maintainDrift || metrics.lessonsCount > 0,
@@ -240,7 +288,7 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace }: SdlcLiveDiagramPro
   ];
 
   const activeStage = stages.find((s) => s.step === selectedStep) || stages[0];
-  const totalWidth = posX(6) + nodeW + 16; // 1200
+  const totalWidth = posX(6) + widths[6] + 16; // 1192
 
   return (
     <div className="flex flex-col gap-5">
@@ -270,10 +318,10 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace }: SdlcLiveDiagramPro
 
         <div className="w-full overflow-x-auto">
           <svg
-            viewBox={`0 0 ${totalWidth} 290`}
-            className="h-auto min-w-[860px] w-full select-none"
+            viewBox={`0 0 ${totalWidth} 296`}
+            className="h-auto min-w-[880px] w-full select-none"
             role="img"
-            aria-label="Interactive 7-stage AI-Native SDLC diagram from Plan, Design, Build, Test and Security Audit, PR and Devin Review, Deploy, and Evals and Maintain"
+            aria-label="Interactive 7-stage Anthropic AI-Native SDLC diagram from Plan, Design, Build with embedded Gate A and Gate B Verifier, Security, PR and Devin Review, Deploy, and Evals and Maintain"
           >
             <defs>
               <marker id="sdlc-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
@@ -298,7 +346,7 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace }: SdlcLiveDiagramPro
 
             {/* LOOP 0 (Top Outer Orange/Amber Arc): Stage 6 Deploy Failure -> Stage 3 Build (Auto-File P0 Fix PR) */}
             <path
-              d={`M ${posX(5) + 74} ${nodeY} L ${posX(5) + 74} 24 Q ${posX(5) + 74} 14 ${posX(5) + 60} 14 L ${posX(2) + 58} 14 Q ${posX(2) + 44} 14 ${posX(2) + 44} 24 L ${posX(2) + 44} ${nodeY - 4}`}
+              d={`M ${posX(5) + 71} ${nodeY} L ${posX(5) + 71} 24 Q ${posX(5) + 71} 14 ${posX(5) + 57} 14 L ${posX(2) + 58} 14 Q ${posX(2) + 44} 14 ${posX(2) + 44} 24 L ${posX(2) + 44} ${nodeY - 4}`}
               fill="none"
               stroke="#fb923c"
               strokeWidth="2.3"
@@ -313,7 +361,7 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace }: SdlcLiveDiagramPro
 
             {/* LOOP 1 (Top Inner Pink Arc): Stage 5 PR & Devin -> Stage 3 Build (Devin / CI auto-fix & re-verify) */}
             <path
-              d={`M ${posX(4) + 74} ${nodeY} L ${posX(4) + 74} 54 Q ${posX(4) + 74} 44 ${posX(4) + 60} 44 L ${posX(2) + 114} 44 Q ${posX(2) + 100} 44 ${posX(2) + 100} 54 L ${posX(2) + 100} ${nodeY - 4}`}
+              d={`M ${posX(4) + 71} ${nodeY} L ${posX(4) + 71} 54 Q ${posX(4) + 71} 44 ${posX(4) + 57} 44 L ${posX(2) + 144} 44 Q ${posX(2) + 130} 44 ${posX(2) + 130} 54 L ${posX(2) + 130} ${nodeY - 4}`}
               fill="none"
               stroke="#f472b6"
               strokeWidth="2.3"
@@ -321,15 +369,15 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace }: SdlcLiveDiagramPro
               className="sdlc-flow-line"
               markerEnd="url(#sdlc-arrow-pr)"
             />
-            <rect x={posX(2) + 120} y="33" width="308" height="22" rx="11" fill="#0b101b" stroke="#f472b6" strokeOpacity="0.65" strokeWidth="1.2" />
-            <text x={posX(2) + 274} y="47.5" textAnchor="middle" fill="#fbcfe8" fontSize="9.8" fontWeight="600" fontFamily="var(--font-mono)">
+            <rect x={posX(2) + 146} y="33" width="308" height="22" rx="11" fill="#0b101b" stroke="#f472b6" strokeOpacity="0.65" strokeWidth="1.2" />
+            <text x={posX(2) + 300} y="47.5" textAnchor="middle" fill="#fbcfe8" fontSize="9.8" fontWeight="600" fontFamily="var(--font-mono)">
               ↺ Devin / CI Issues → Auto-Trigger Build &amp; Re-Verify
             </text>
 
             {/* Forward connectors between stages 1 -> 7 */}
             {stages.slice(0, -1).map((st, idx) => {
               const next = stages[idx + 1];
-              const x1 = st.x + nodeW;
+              const x1 = st.x + st.w;
               const y1 = st.y + nodeH / 2;
               const x2 = next.x - 4;
               const y2 = next.y + nodeH / 2;
@@ -353,7 +401,7 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace }: SdlcLiveDiagramPro
 
             {/* LOOP 2 (Inner Cyan/Blue Arc): Stage 7 Evals & SLO -> Stage 3 Build (Next GitHub Issue + Learned Lessons) */}
             <path
-              d={`M ${posX(6) + 56} ${nodeY + nodeH} L ${posX(6) + 56} 206 Q ${posX(6) + 56} 220 ${posX(6) + 42} 220 L ${posX(2) + 88} 220 Q ${posX(2) + 74} 220 ${posX(2) + 74} 206 L ${posX(2) + 74} ${nodeY + nodeH + 5}`}
+              d={`M ${posX(6) + 52} ${nodeY + nodeH} L ${posX(6) + 52} 210 Q ${posX(6) + 52} 224 ${posX(6) + 38} 224 L ${posX(2) + 108} 224 Q ${posX(2) + 94} 224 ${posX(2) + 94} 210 L ${posX(2) + 94} ${nodeY + nodeH + 5}`}
               fill="none"
               stroke="#38bdf8"
               strokeWidth="2.4"
@@ -361,14 +409,14 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace }: SdlcLiveDiagramPro
               className="sdlc-flow-line"
               markerEnd="url(#sdlc-arrow-fast)"
             />
-            <rect x="574" y="208" width="356" height="23" rx="11.5" fill="#0b101b" stroke="#38bdf8" strokeOpacity="0.65" strokeWidth="1.2" />
-            <text x="752" y="223" textAnchor="middle" fill="#bae6fd" fontSize="10.2" fontWeight="600" fontFamily="var(--font-mono)">
+            <rect x="574" y="212" width="356" height="23" rx="11.5" fill="#0b101b" stroke="#38bdf8" strokeOpacity="0.65" strokeWidth="1.2" />
+            <text x="752" y="227" textAnchor="middle" fill="#bae6fd" fontSize="10.2" fontWeight="600" fontFamily="var(--font-mono)">
               ↺ Autonomous Loop: Next GitHub Issue + Learned Lessons
             </text>
 
             {/* LOOP 3 (Outer Violet Arc): Stage 7 Evals & Unclear Issues -> Stage 1 Plan */}
             <path
-              d={`M ${posX(6) + 96} ${nodeY + nodeH} L ${posX(6) + 96} 252 Q ${posX(6) + 96} 266 ${posX(6) + 82} 266 L ${posX(0) + 88} 266 Q ${posX(0) + 74} 266 ${posX(0) + 74} 252 L ${posX(0) + 74} ${nodeY + nodeH + 5}`}
+              d={`M ${posX(6) + 92} ${nodeY + nodeH} L ${posX(6) + 92} 256 Q ${posX(6) + 92} 270 ${posX(6) + 78} 270 L ${posX(0) + 85} 270 Q ${posX(0) + 71} 270 ${posX(0) + 71} 256 L ${posX(0) + 71} ${nodeY + nodeH + 5}`}
               fill="none"
               stroke="#a78bfa"
               strokeWidth="2.2"
@@ -376,8 +424,8 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace }: SdlcLiveDiagramPro
               className="sdlc-flow-line"
               markerEnd="url(#sdlc-arrow-loop)"
             />
-            <rect x="372" y="254" width="456" height="23" rx="11.5" fill="#0b101b" stroke="#a78bfa" strokeOpacity="0.65" strokeWidth="1.2" />
-            <text x="600" y="269" textAnchor="middle" fill="#ddd6fe" fontSize="10.2" fontWeight="600" fontFamily="var(--font-mono)">
+            <rect x="372" y="258" width="456" height="23" rx="11.5" fill="#0b101b" stroke="#a78bfa" strokeOpacity="0.65" strokeWidth="1.2" />
+            <text x="600" y="273" textAnchor="middle" fill="#ddd6fe" fontSize="10.2" fontWeight="600" fontFamily="var(--font-mono)">
               ↺ Plan &amp; Research Escalation: Unclear Issue Auto-Clarify · Maintain Drift
             </text>
 
@@ -385,6 +433,7 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace }: SdlcLiveDiagramPro
             {stages.map((st) => {
               const isSelected = selectedStep === st.step;
               const isHovered = hoveredStep === st.step;
+              const w = st.w;
               return (
                 <g
                   key={st.step}
@@ -408,7 +457,7 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace }: SdlcLiveDiagramPro
                     <rect
                       x="-3.5"
                       y="-3.5"
-                      width={nodeW + 7}
+                      width={w + 7}
                       height={nodeH + 7}
                       rx="16"
                       fill="none"
@@ -422,7 +471,7 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace }: SdlcLiveDiagramPro
                   <rect
                     x="0"
                     y="0"
-                    width={nodeW}
+                    width={w}
                     height={nodeH}
                     rx="13"
                     fill={isSelected ? "#162038" : isHovered ? "#131c30" : "#0e1525"}
@@ -430,25 +479,61 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace }: SdlcLiveDiagramPro
                     strokeWidth={isSelected ? 1.8 : isHovered || st.live ? 1.4 : 1}
                   />
 
-                  <rect x="12" y="0" width={nodeW - 24} height="2.5" rx="1.25" fill={st.accent} opacity={isSelected || st.live || isHovered ? 0.95 : 0.45} />
+                  <rect x="12" y="0" width={w - 24} height="2.5" rx="1.25" fill={st.accent} opacity={isSelected || st.live || isHovered ? 0.95 : 0.45} />
 
-                  <circle cx="14" cy="20" r="3.8" fill={st.live ? st.accent : "#475569"} />
-                  <text x="23" y="24" fill="#f8fafc" fontSize="11.5" fontWeight="700" fontFamily="var(--font-sans)">
+                  <circle cx="14" cy="19" r="3.8" fill={st.live ? st.accent : "#475569"} />
+                  <text x="23" y="23" fill="#f8fafc" fontSize="11.5" fontWeight="700" fontFamily="var(--font-sans)">
                     {st.title}
                   </text>
 
-                  <text x="11" y="42" fill="#94a3b8" fontSize="10" fontFamily="var(--font-sans)">
+                  <text x="11" y="39" fill="#94a3b8" fontSize="9.8" fontFamily="var(--font-sans)">
                     {st.subtitle}
                   </text>
 
-                  <text x="11" y="59" fill={st.accent} fontSize="9.2" fontFamily="var(--font-mono)">
-                    {st.artifact}
-                  </text>
+                  {st.subSteps ? (
+                    <g transform="translate(8, 46)">
+                      {st.subSteps.map((sub, sIdx) => {
+                        const isFour = st.subSteps!.length > 3;
+                        const pillW = isFour ? 41 : 54;
+                        const pillGap = isFour ? 3 : 5;
+                        const px = sIdx * (pillW + pillGap);
+                        return (
+                          <g key={sub.label} transform={`translate(${px}, 0)`}>
+                            <rect
+                              x="0"
+                              y="0"
+                              width={pillW}
+                              height="19"
+                              rx="6"
+                              fill={sub.active ? "rgba(56, 189, 248, 0.16)" : "rgba(255, 255, 255, 0.04)"}
+                              stroke={sub.active ? sub.color : "rgba(148, 163, 184, 0.2)"}
+                              strokeWidth={sub.active ? 1.2 : 0.8}
+                            />
+                            <circle cx="7.5" cy="9.5" r="2.3" fill={sub.active ? sub.color : "#475569"} />
+                            <text
+                              x="13"
+                              y="12.5"
+                              fill={sub.active ? "#f8fafc" : "#94a3b8"}
+                              fontSize="8.4"
+                              fontWeight="700"
+                              fontFamily="var(--font-mono)"
+                            >
+                              {sub.label}{sub.count > 0 ? ` ${sub.count}` : ""}
+                            </text>
+                          </g>
+                        );
+                      })}
+                    </g>
+                  ) : (
+                    <text x="11" y="59" fill={st.accent} fontSize="9.2" fontFamily="var(--font-mono)">
+                      {st.artifact}
+                    </text>
+                  )}
 
-                  <rect x="9" y="67" width={nodeW - 18} height="18" rx="9" fill={st.live ? st.accentBg : "rgba(255,255,255,0.04)"} />
+                  <rect x="9" y="71" width={w - 18} height="18" rx="9" fill={st.live ? st.accentBg : "rgba(255,255,255,0.04)"} />
                   <text
-                    x={nodeW / 2}
-                    y="79"
+                    x={w / 2}
+                    y="83"
                     textAnchor="middle"
                     fill={st.live ? "#f8fafc" : "#94a3b8"}
                     fontSize="9.2"

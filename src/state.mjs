@@ -4,6 +4,7 @@ import path from "node:path";
 const EMPTY_STATE = {
   version: 1,
   driverCooldowns: {},
+  driverHealth: {},
   items: {},
 };
 
@@ -20,6 +21,7 @@ export class StateStore {
       return {
         version: 1,
         driverCooldowns: parsed.driverCooldowns ?? {},
+        driverHealth: parsed.driverHealth ?? {},
         items: parsed.items ?? {},
       };
     } catch {
@@ -103,6 +105,7 @@ export class StateStore {
     if (!this.data.driverCooldowns) return [];
     const expired = [];
     for (const [name, entry] of Object.entries(this.data.driverCooldowns)) {
+      if (entry?.reason === "subscription_rate_limit") continue;
       if (!entry?.until || Date.parse(entry.until) <= nowMs) {
         delete this.data.driverCooldowns[name];
         const health = this.data.driverHealth?.[name];

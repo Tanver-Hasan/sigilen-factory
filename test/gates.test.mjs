@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
-import { extractFinalJson, validateVerifierVerdict } from "../src/gates.mjs";
+import { extractFailureSummary, extractFinalJson, validateVerifierVerdict } from "../src/gates.mjs";
 import { summarizeCiRollup } from "../src/shepherd.mjs";
 
 test("extractFinalJson extracts last fenced JSON block and fails closed on invalid text", () => {
@@ -78,4 +80,55 @@ test("summarizeCiRollup detects pending, missing required check, failure, and su
   );
   assert.equal(failed.state, "FAILURE");
   assert.equal(failed.failedChecks.length, 1);
+});
+
+test("extractFailureSummary surfaces FAIL/AssertionError/timeout lines above verbose JSON app logs", () => {
+  const noisy = Array.from({ length: 120 }, (_, i) =>
+    JSON.stringify({ level: "warn", time: 1795735544000 + i, msg: `noisy route log ${i}` })
+  ).join("\n");
+  const raw = [
+    "FAIL packages/management/src/routes.test.ts > SCIM route > returns 200",
+    "AssertionError: expected 500 to be 200",
+    noisy,
+    "ERROR: Gate A check 'affected-test' timed out after 300s",
+  ].join("\n");
+  const summary = extractFailureSummary(raw, 1500);
+  assert.match(summary, /=== EXTRACTED FAILURE SUMMARY ===/);
+  assert.match(summary, /FAIL packages\/management\/src\/routes\.test\.ts/);
+  assert.match(summary, /AssertionError: expected 500 to be 200/);
+  assert.match(summary, /timed out after 300s/);
+  assert.ok(!summary.includes("noisy route log 50"));
+});
+
+test("extractFailureSummary keeps the last failing test when earlier FAIL lines are stderr", () => {
+  const early = Array.from(
+    { length: 8 },
+    (_, i) => `FAIL packages/control-plane/src/noise-${i}.test.ts > logs expected stderr`
+  );
+  const raw = [
+    ...early,
+    "expected stderr from the handler, not an assertion",
+    "FAIL packages/management/src/lib/tenant-event-log.test.ts > recordTenantEvent > does not block",
+    "AssertionError: expected true to be false",
+    " Test Files  1 failed | 12 passed (13)",
+    "      Tests  1 failed | 40 passed (41)",
+  ].join("\n");
+  const summary = extractFailureSummary(raw, 2500);
+  assert.match(summary, /tenant-event-log\.test\.ts/);
+  assert.match(summary, /expected true to be false/);
+  assert.equal(summary.includes("noise-0.test.ts"), false);
+  assert.ok(summary.indexOf("tenant-event-log.test.ts") < summary.indexOf("EXTRACTED FAILURE SUMMARY"));
+});
+
+test("worker image, sandbox, and VerifyX Gate A commands enforce git safe.directory='*'", () => {
+  const root = path.resolve(import.meta.dirname, "..");
+  const dockerfile = fs.readFileSync(path.join(root, "docker/Dockerfile.worker"), "utf8");
+  const sandbox = fs.readFileSync(path.join(root, "src/drivers/sandbox.mjs"), "utf8");
+  const gates = fs.readFileSync(path.join(root, "src/gates.mjs"), "utf8");
+  const repos = JSON.parse(fs.readFileSync(path.join(root, "config/repos.json"), "utf8"));
+
+  assert.match(dockerfile, /git config --system --add safe\.directory '\*'/);
+  assert.match(sandbox, /GIT_CONFIG_KEY_0=safe\.directory/);
+  assert.match(gates, /GIT_CONFIG_KEY_0=safe\.directory/);
+  assert.match(repos.repos.VerifyX.gateAPrepareCmd, /safe\.directory=\*/);
 });

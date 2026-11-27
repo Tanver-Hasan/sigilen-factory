@@ -59,6 +59,22 @@ test("evaluateMergePolicy waits when CI, verifier, or review threads are incompl
   assert.equal(res.action, "wait");
 });
 
+test("evaluateMergePolicy waits until Devin review has no comments", () => {
+  const res = evaluateMergePolicy({
+    mergePolicy: { ...config.mergePolicy, mode: "auto-all-verified" },
+    repoConfig: verifyx,
+    issueLabels: ["documentation", "priority:P3"],
+    changedFiles: ["docs/guide.md"],
+    linesChanged: 10,
+    ciGreen: true,
+    verifierPassed: true,
+    unresolvedThreads: 0,
+    devinReviewClear: false,
+  });
+  assert.equal(res.action, "wait");
+  assert.ok(res.reasons.includes("devin_review_not_clear"));
+});
+
 test("evaluateMergePolicy respects human-only mode", () => {
   const res = evaluateMergePolicy({
     mergePolicy: { ...config.mergePolicy, mode: "human-only" },

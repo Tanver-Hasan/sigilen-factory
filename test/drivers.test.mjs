@@ -6,9 +6,10 @@ import test from "node:test";
 import { loadConfig } from "../src/config.mjs";
 import { buildAntigravityInvocation } from "../src/drivers/antigravity.mjs";
 import { buildClaudeInvocation } from "../src/drivers/claude.mjs";
-import { buildDriverInvocation, invokeAgent, isRateLimitError, selectDistributedDrivers } from "../src/drivers/index.mjs";
+import { buildDriverInvocation, invokeAgent, isDriverMissingError, isRateLimitError, selectDistributedDrivers } from "../src/drivers/index.mjs";
 import { buildWorkerAuthEnvArgs } from "../src/drivers/sandbox.mjs";
-import { createWorkerStreamTracker, getLiveAgentsSnapshot } from "../src/drivers/stream-tracker.mjs";
+import { createWorkerStreamTracker, finishIssuePipeline, getLiveAgentsSnapshot, startIssuePipeline, syncPipelinesWithTrackedItems } from "../src/drivers/stream-tracker.mjs";
+import { extractOAuthUrl } from "../src/drivers/oauth-login.mjs";
 import { StateStore } from "../src/state.mjs";
 
 test("buildWorkerAuthEnvArgs forwards subscription/cursor/read-only-CF tokens without leaking write or director keys", () => {
@@ -297,7 +298,7 @@ test("selectDistributedDrivers prioritizes Claude Opus first and distributes par
     res2.assignments.map((a) => a.primary),
     ["antigravity", "cursor", "devin"]
   );
-  assert.equal(buildDriverInvocation("devin", { prompt: "hi", model: "default", readOnly: false }).command, "devin");
+  assert.equal(buildDriverInvocation("devin", { prompt: "hi", model: "default", readOnly: false }).command, "bash");
 
   // Least-busy distribution for sequential Resume (Auto): if antigravity is busy, pick idle cursor next
   const res3 = selectDistributedDrivers({
@@ -307,4 +308,107 @@ test("selectDistributedDrivers prioritizes Claude Opus first and distributes par
     activeDriverCounts: { antigravity: 1, cursor: 0, devin: 1 },
   });
   assert.equal(res3.assignments[0].primary, "cursor");
+});
+
+test("isDriverMissingError matches a worker entrypoint exec failure", () => {
+  assert.equal(
+    isDriverMissingError({ code: 127, stdout: "", stderr: "/usr/local/bin/worker-entrypoint.sh: line 61: exec: devin: not found" }),
+    true
+  );
+  assert.equal(isDriverMissingError({ code: 0, stdout: "OK", stderr: "" }), false);
+});
+
+test("extractOAuthUrl parses Cursor and Claude headless OAuth URLs cleanly", () => {
+  assert.equal(
+    extractOAuthUrl(
+      "Open a browser and navigate to this link: https://cursor.com/loginDeepControl?challenge=abc&uuid=123\n"
+    ),
+    "https://cursor.com/loginDeepControl?challenge=abc&uuid=123"
+  );
+  assert.equal(
+    extractOAuthUrl(
+      "\x1B[36mIf the browser didn't open, visit:\nhttps://claude.ai/oauth/authorize?code_challenge=xyz\x1B[0m\nPaste code here > "
+    ),
+    "https://claude.ai/oauth/authorize?code_challenge=xyz"
+  );
+  assert.equal(
+    extractOAuthUrl(
+      "Visit https://app.devin.ai/auth/cli/continue?state=abc&code_challenge=xyz to sign in, then copy the code and paste it below.\n"
+    ),
+    "https://app.devin.ai/auth/cli/continue?state=abc&code_challenge=xyz"
+  );
+  assert.equal(extractOAuthUrl("no link here"), null);
+});
+
+test("buildDevinInvocation uses the headless CLI session, not an API key", () => {
+  const inv = buildDriverInvocation("devin", {
+    prompt: "Reply OK",
+    model: "default",
+    readOnly: true,
+  });
+  assert.equal(inv.command, "bash");
+  assert.equal(inv.args[0], "-c");
+  assert.match(inv.args[1], /--process-model/);
+  assert.match(inv.args[1], /in-process/);
+  assert.match(inv.args[1], /--permission-mode/);
+  assert.match(inv.args[1], /--prompt-file/);
+  assert.match(inv.args[1], /auto/);
+  assert.doesNotMatch(inv.args[1], /--yes/);
+  assert.doesNotMatch(inv.args[1], /--output-format/);
+  assert.equal(inv.stdin, "Reply OK");
+});
+
+test("open PRs stay on the active pipeline until deploy, then the slot is released", () => {
+  const repo = "hold/pipeline-test";
+  const issueNumber = 99001;
+  finishIssuePipeline(repo, issueNumber);
+  try {
+    syncPipelinesWithTrackedItems([
+      {
+        repo,
+        issueNumber,
+        title: "Hold until deploy",
+        stage: "pr_open",
+        prNumber: 42,
+        lastDriver: "cursor",
+        lastModel: "grok-4.7-high",
+      },
+    ]);
+    const held = getLiveAgentsSnapshot().pipelines.find((p) => p.repo === repo && p.issueNumber === issueNumber);
+    assert.equal(held?.phase, "pr_review");
+    assert.match(held?.currentStep || "", /PR #42 opened/);
+    assert.equal(held?.activeDriver, "cursor");
+
+    startIssuePipeline({ repo, issueNumber: 99002, title: "still coding", tier: "standard" });
+    syncPipelinesWithTrackedItems([
+      { repo, issueNumber: 99002, title: "still coding", stage: "implementing" },
+    ]);
+    const coding = getLiveAgentsSnapshot().pipelines.find((p) => p.issueNumber === 99002);
+    assert.equal(coding?.phase, "implementing");
+
+    syncPipelinesWithTrackedItems([
+      { repo, issueNumber, title: "Hold until deploy", stage: "merged", prNumber: 42 },
+    ]);
+    const merging = getLiveAgentsSnapshot().pipelines.find((p) => p.issueNumber === issueNumber);
+    assert.equal(merging?.phase, "deploying");
+    assert.match(merging?.currentStep || "", /deploying to production/);
+
+    syncPipelinesWithTrackedItems([
+      { repo, issueNumber, title: "Hold until deploy", stage: "monitoring_deploy", prNumber: 42 },
+    ]);
+    const monitoring = getLiveAgentsSnapshot().pipelines.find((p) => p.issueNumber === issueNumber);
+    assert.equal(monitoring?.phase, "monitoring_deploy");
+    assert.match(monitoring?.currentStep || "", /monitoring live post-deploy/);
+
+    syncPipelinesWithTrackedItems([
+      { repo, issueNumber, title: "Hold until deploy", stage: "deployed", prNumber: 42 },
+    ]);
+    assert.equal(
+      getLiveAgentsSnapshot().pipelines.some((p) => p.issueNumber === issueNumber),
+      false
+    );
+  } finally {
+    finishIssuePipeline(repo, issueNumber);
+    finishIssuePipeline(repo, 99002);
+  }
 });

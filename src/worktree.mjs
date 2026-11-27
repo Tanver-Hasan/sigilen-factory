@@ -2,6 +2,16 @@ import fs from "node:fs";
 import path from "node:path";
 import { runCmd, runCmdOrThrow } from "./exec.mjs";
 
+const worktreeRefCounts = new Map();
+
+export function getWorktreeRefCount(worktreePath) {
+  return worktreeRefCounts.get(path.resolve(String(worktreePath || ""))) || 0;
+}
+
+export function resetWorktreeRefCounts() {
+  worktreeRefCounts.clear();
+}
+
 export function slugify(text, maxLen = 36) {
   return String(text || "task")
     .toLowerCase()
@@ -14,27 +24,59 @@ export function buildBranchName(issueNumber, title) {
   return `factory/issue-${issueNumber}-${slugify(title)}`;
 }
 
-function gitAuthArgs() {
+export function gitAuthArgs() {
   if (!process.env.GH_TOKEN) return [];
   return ["-c", "credential.helper=!gh auth git-credential"];
 }
+
+export async function checkoutPrBranch(worktreePath, headRefName) {
+  if (!headRefName) return;
+  await runCmdOrThrow(
+    "git",
+    [...gitAuthArgs(), "fetch", "origin", `+refs/heads/${headRefName}:refs/remotes/origin/${headRefName}`],
+    {
+      cwd: worktreePath,
+      timeoutMs: 60_000,
+    }
+  );
+  await runCmdOrThrow("git", ["checkout", "-B", headRefName, `origin/${headRefName}`], {
+    cwd: worktreePath,
+    timeoutMs: 30_000,
+  });
+  await ensureWorkerOwnership(worktreePath, { force: true });
+}
+
+const FETCH_TTL_MS = 30_000;
+const inFlightBaseFetches = new Map();
+const lastBaseFetchAt = new Map();
 
 /**
  * Worker containers run as non-root `factory` (uid/gid 1001) while the orchestrator
  * container runs as root (uid 0). Ensure cloned repos and worktrees are owned by
  * the worker uid/gid so workers can write files and run `pnpm install`.
+ * Skips recursive chown when the directory is already owned by the worker uid
+ * (avoids walking 100k+ files in `node_modules` on every resume).
  */
-async function ensureWorkerOwnership(targetPath) {
+export async function ensureWorkerOwnership(targetPath, { force = false } = {}) {
   if (typeof process.getuid !== "function" || process.getuid() !== 0) return;
   if (!targetPath || !fs.existsSync(targetPath)) return;
-  const uid = process.env.FACTORY_WORKER_UID || "1001";
-  const gid = process.env.FACTORY_WORKER_GID || "1001";
+  const uid = Number.parseInt(process.env.FACTORY_WORKER_UID || "1001", 10);
+  const gid = Number.parseInt(process.env.FACTORY_WORKER_GID || "1001", 10);
+  if (!force) {
+    try {
+      const st = fs.statSync(targetPath);
+      if (st.uid === uid && st.gid === gid) return;
+    } catch {
+      // Fall through to chown
+    }
+  }
   await runCmd("chown", ["-R", `${uid}:${gid}`, targetPath], { timeoutMs: 120_000 });
 }
 
 /**
  * Maintain a warm local checkout of the target repo and spawn isolated worktrees
  * per subtask so concurrent or sequential runs never contaminate main.
+ * Coalesces concurrent fetches and skips redundant fetches within a 30s TTL.
  */
 export async function ensureBaseRepo(reposDir, repoConfig) {
   fs.mkdirSync(reposDir, { recursive: true });
@@ -45,12 +87,34 @@ export async function ensureBaseRepo(reposDir, repoConfig) {
     await runCmdOrThrow("git", [...gitAuthArgs(), "clone", cloneUrl, basePath], {
       timeoutMs: 10 * 60 * 1000,
     });
-  } else {
-    await runCmdOrThrow("git", [...gitAuthArgs(), "-C", basePath, "fetch", "origin", "--prune"], {
-      timeoutMs: 5 * 60 * 1000,
-    });
+    lastBaseFetchAt.set(basePath, Date.now());
+    await ensureWorkerOwnership(basePath, { force: true });
+    return basePath;
   }
-  await ensureWorkerOwnership(basePath);
+
+  const now = Date.now();
+  const lastFetch = lastBaseFetchAt.get(basePath) || 0;
+  if (now - lastFetch >= FETCH_TTL_MS) {
+    let fetchPromise = inFlightBaseFetches.get(basePath);
+    if (!fetchPromise) {
+      fetchPromise = runCmdOrThrow(
+        "git",
+        [...gitAuthArgs(), "-C", basePath, "fetch", "origin", "--prune"],
+        { timeoutMs: 5 * 60 * 1000 }
+      )
+        .then(() => {
+          lastBaseFetchAt.set(basePath, Date.now());
+        })
+        .finally(() => {
+          inFlightBaseFetches.delete(basePath);
+        });
+      inFlightBaseFetches.set(basePath, fetchPromise);
+    }
+    await fetchPromise;
+    await ensureWorkerOwnership(path.join(basePath, ".git"), { force: true });
+  } else {
+    await ensureWorkerOwnership(basePath);
+  }
   return basePath;
 }
 
@@ -62,8 +126,12 @@ export async function createIssueWorktree({ reposDir, worktreesDir, repoConfig, 
   const worktreePath = path.join(worktreesDir, `${repoConfig.name}-issue-${issueNumber}`);
   const baseRef = `origin/${repoConfig.defaultBranch}`;
 
+  const refKey = path.resolve(worktreePath);
+  const acquireRef = () => worktreeRefCounts.set(refKey, (worktreeRefCounts.get(refKey) || 0) + 1);
+
   if (fs.existsSync(worktreePath)) {
     await ensureWorkerOwnership(worktreePath);
+    acquireRef();
     // Resume existing worktree cleanly if present
     return { basePath, worktreePath, branch, resumed: true };
   }
@@ -86,15 +154,30 @@ export async function createIssueWorktree({ reposDir, worktreesDir, repoConfig, 
 
   await ensureWorkerOwnership(worktreePath);
   await ensureWorkerOwnership(path.join(basePath, ".git"));
+  acquireRef();
   return { basePath, worktreePath, branch, resumed: false };
 }
 
-export async function removeIssueWorktree(basePath, worktreePath) {
-  if (!worktreePath || !fs.existsSync(worktreePath)) return;
+export async function removeIssueWorktree(basePath, worktreePath, { force = false, logger = null } = {}) {
+  if (!worktreePath) return { removed: false, reason: "missing_path" };
+  const refKey = path.resolve(worktreePath);
+  const currentRefs = worktreeRefCounts.get(refKey) || 0;
+  const remaining = Math.max(0, currentRefs - 1);
+  if (remaining > 0) {
+    worktreeRefCounts.set(refKey, remaining);
+    if (!force) {
+      logger?.warn("worktree_collision_prevented", { worktreePath, remainingHolders: remaining });
+      return { removed: false, reason: "still_in_use", remaining };
+    }
+  } else {
+    worktreeRefCounts.delete(refKey);
+  }
+  if (!fs.existsSync(worktreePath)) return { removed: false, reason: "not_found" };
   await runCmd("git", ["-C", basePath, "worktree", "remove", "--force", worktreePath], {
     timeoutMs: 60_000,
   });
   await runCmd("git", ["-C", basePath, "worktree", "prune"], { timeoutMs: 30_000 });
+  return { removed: true };
 }
 
 export async function getDiffSummary(worktreePath, defaultBranch = "main") {

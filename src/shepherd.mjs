@@ -3,9 +3,9 @@ import { sendFactoryAlert } from "./alerts.mjs";
 import { renderPrompt } from "./config.mjs";
 import { assessDevinReview, normalizeDevinReviewComments } from "./devin-review.mjs";
 import { invokeAgent } from "./drivers/index.mjs";
-import { syncPipelinesWithTrackedItems } from "./drivers/stream-tracker.mjs";
+import { syncPipelinesWithTrackedItems, updateIssuePipeline } from "./drivers/stream-tracker.mjs";
 import { runCmd } from "./exec.mjs";
-import { extractFinalJson, runGateA } from "./gates.mjs";
+import { extractFinalJson, runGateA, runGateB } from "./gates.mjs";
 import { LessonsAndEvalsStore } from "./lessons.mjs";
 import {
   commentOnIssue,
@@ -27,9 +27,12 @@ import { runMaintainCheck } from "./maintain.mjs";
 import { evaluateMergePolicy } from "./policy.mjs";
 import { tryResolveThreatModelConflict } from "./threat-model-merge.mjs";
 import {
+  checkoutPrBranch,
   commitAndPush,
   createIssueWorktree,
+  ensureWorkerOwnership,
   getDiffSummary,
+  gitAuthArgs,
   removeIssueWorktree,
 } from "./worktree.mjs";
 
@@ -160,14 +163,7 @@ async function runDevinPullRequestReview({ config, repoConfig, state, logger, pr
       issueNumber,
       title: saved?.title || `pr-${pr.number}`,
     });
-    await runCmd("git", ["fetch", "origin", pr.headRefName], {
-      cwd: wt.worktreePath,
-      timeoutMs: 60_000,
-    });
-    await runCmd("git", ["checkout", "-B", pr.headRefName, `origin/${pr.headRefName}`], {
-      cwd: wt.worktreePath,
-      timeoutMs: 30_000,
-    });
+    await checkoutPrBranch(wt.worktreePath, pr.headRefName);
     const diff = await getDiffSummary(wt.worktreePath, repoConfig.defaultBranch || "main");
     const prompt = renderPrompt("devin-review", {
       ISSUE_NUMBER: issueNumber,
@@ -212,13 +208,88 @@ async function runDevinPullRequestReview({ config, repoConfig, state, logger, pr
   }
 }
 
+const IGNORED_PR_COMMENT_AUTHORS = new Set([
+  "cloudflare-workers-and-pages",
+  "cloudflare-workers-and-pages[bot]",
+  "vercel",
+  "vercel[bot]",
+  "netlify",
+  "netlify[bot]",
+  "codecov",
+  "codecov[bot]",
+  "github-actions",
+  "github-actions[bot]",
+]);
+
+const IGNORED_PR_COMMENT_MARKERS = [
+  /<!--\s*factory-shepherd:/i,
+  /^###\s*Factory\s+(Blocked|Auto-Closed|PR|Review)/i,
+  /<!--\s*BUGBOT_REVIEW\s*-->/i,
+  /^Cursor Bugbot has reviewed your changes/i,
+  /Devin Review has reviewed/i,
+];
+
+/**
+ * Collect all unresolved PR feedback from ANY provider (Cursor Bugbot, Devin Review,
+ * Copilot, CodeRabbit, human reviewers):
+ *  - Inline review threads (`pr.reviewThreads`) that are unresolved and not outdated
+ *  - Non-inline `CHANGES_REQUESTED` review bodies (`pr.reviews`) not yet addressed
+ *  - Substantive top-level PR comments (`pr.comments`) not yet addressed
+ */
+export function collectActionablePrFeedback(pr, addressedFeedbackIds = []) {
+  const addressed = new Set(Array.isArray(addressedFeedbackIds) ? addressedFeedbackIds : []);
+
+  const unresolvedThreads = (pr?.reviewThreads?.nodes ?? []).filter(
+    (t) => !t.isResolved && !t.isOutdated
+  );
+
+  const actionableComments = [];
+
+  for (const rev of pr?.reviews?.nodes ?? []) {
+    const id = rev?.id;
+    const body = String(rev?.body || "").trim();
+    if (!id || addressed.has(id)) continue;
+    if (String(rev?.state || "").toUpperCase() !== "CHANGES_REQUESTED") continue;
+    if (body.length < 15) continue;
+    if (IGNORED_PR_COMMENT_MARKERS.some((re) => re.test(body))) continue;
+    actionableComments.push({
+      id,
+      kind: "review_body",
+      author: rev?.author?.login || "reviewer",
+      body,
+      createdAt: rev?.submittedAt || null,
+    });
+  }
+
+  for (const c of pr?.comments?.nodes ?? []) {
+    const id = c?.id;
+    const body = String(c?.body || "").trim();
+    const author = String(c?.author?.login || "").trim();
+    if (!id || addressed.has(id)) continue;
+    if (IGNORED_PR_COMMENT_AUTHORS.has(author.toLowerCase())) continue;
+    if (body.length < 20) continue;
+    if (IGNORED_PR_COMMENT_MARKERS.some((re) => re.test(body))) continue;
+    actionableComments.push({
+      id,
+      kind: "pr_comment",
+      author: author || "reviewer",
+      body,
+      createdAt: c?.createdAt || null,
+    });
+  }
+
+  return { unresolvedThreads, actionableComments };
+}
+
 /**
  * Inspect all open factory PRs for a repo:
  *  - If CI failed -> fix in worktree, re-run Gate A, push.
- *  - If Devin Review / Cursor / human left unresolved threads -> address & resolve.
+ *  - If Devin Review / Cursor / human left unresolved threads or PR comments -> address & resolve.
  *  - Require a Devin review of this commit with no comments before merge.
- *  - If green + 0 unresolved threads + Devin clear -> auto-merge (low risk) OR park at factory:ready-for-review.
+ *  - If green + 0 unresolved feedback + Devin clear -> auto-merge (low risk) OR park at factory:ready-for-review.
  */
+const inFlightPrPilotKeys = new Set();
+
 export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const lessonsStore = config?.runtime?.stateFile
@@ -228,15 +299,43 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
   const outcomes = [];
 
   for (const prSummary of openPrs) {
+    const prKey = `${repoFull}#${prSummary.number}`;
+    if (inFlightPrPilotKeys.has(prKey)) {
+      logger.info("pr_pilot_already_in_flight", { repo: repoFull, pr: prSummary.number });
+      outcomes.push({ pr: prSummary.number, action: "pr_pilot_in_progress" });
+      continue;
+    }
+    inFlightPrPilotKeys.add(prKey);
+    try {
     const pr = await fetchPrDetails(repoConfig.owner, repoConfig.name, prSummary.number);
     if (!pr || pr.state !== "OPEN") continue;
 
-    const issueNumber = parseIssueNumberFromPr(pr.headRefName, prSummary.title);
-    const saved = issueNumber ? state.getItem(repoFull, issueNumber) : null;
+    let issueNumber = parseIssueNumberFromPr(pr.headRefName, prSummary.title);
+    let saved = issueNumber ? state.getItem(repoFull, issueNumber) : null;
+    if (!saved && typeof state?.listItems === "function") {
+      const matched = state
+        .listItems()
+        .find(
+          (it) =>
+            it.repo === repoFull &&
+            (it.prNumber === pr.number || (pr.headRefName && it.branch === pr.headRefName))
+        );
+      if (matched) {
+        saved = matched;
+        issueNumber = matched.issueNumber;
+      }
+    }
     const ci = summarizeCiRollup(pr, repoConfig.requiredCiChecks);
-    const unresolvedThreads = (pr.reviewThreads?.nodes ?? []).filter(
-      (t) => !t.isResolved && !t.isOutdated
+    const { unresolvedThreads, actionableComments } = collectActionablePrFeedback(
+      pr,
+      saved?.addressedFeedbackIds || []
     );
+    const totalUnresolvedFeedback = unresolvedThreads.length + actionableComments.length;
+
+    const prLogger =
+      typeof logger?.child === "function"
+        ? logger.child({ repo: repoFull, issue: issueNumber, pr: pr.number })
+        : logger;
 
     logger.info("shepherd_pr_inspect", {
       repo: repoFull,
@@ -245,6 +344,7 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
       ciState: ci.state,
       mergeable: pr.mergeable || "UNKNOWN",
       unresolvedThreads: unresolvedThreads.length,
+      actionableComments: actionableComments.length,
     });
 
     // 0. Zero-token deterministic auto-resolver for threat-model conflicts
@@ -257,21 +357,14 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
         title: saved?.title || `pr-${pr.number}`,
       });
       try {
-        await runCmd("git", ["fetch", "origin", pr.headRefName], {
-          cwd: wt.worktreePath,
-          timeoutMs: 60_000,
-        });
-        await runCmd("git", ["checkout", "-B", pr.headRefName, `origin/${pr.headRefName}`], {
-          cwd: wt.worktreePath,
-          timeoutMs: 30_000,
-        });
+        await checkoutPrBranch(wt.worktreePath, pr.headRefName);
         const conflictRes = await tryResolveThreatModelConflict({
           worktreePath: wt.worktreePath,
           baseBranch: repoConfig.defaultBranch || "main",
-          logger,
+          logger: prLogger,
         });
         if (conflictRes.resolved) {
-          const pushRes = await runCmd("git", ["push", "--no-verify", "origin", pr.headRefName], {
+          const pushRes = await runCmd("git", [...gitAuthArgs(), "push", "--no-verify", "origin", pr.headRefName], {
             cwd: wt.worktreePath,
             timeoutMs: 60_000,
           });
@@ -310,23 +403,33 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
       continue;
     }
 
-    // 1. Handle CI failures or unresolved review threads (Devin Review / Cursor / human)
-    if (ci.state === "FAILURE" || unresolvedThreads.length > 0) {
+    // 1. Handle CI failures, unresolved review threads / PR comments (Devin Review / Cursor / Copilot / human), or merge conflicts
+    if (ci.state === "FAILURE" || totalUnresolvedFeedback > 0 || pr.mergeable === "CONFLICTING") {
       if (!issueNumber) continue;
 
       const retries = (saved?.shepherdRetries ?? 0) + 1;
       if (retries > config.budgets.maxFixRetries) {
+        if (saved?.stage === "blocked") {
+          outcomes.push({ pr: pr.number, issue: issueNumber, action: "already_blocked" });
+          continue;
+        }
+        const detail =
+          ci.state === "FAILURE"
+            ? `CI failed (${ci.failedChecks.join(", ") || "checks failing"})`
+            : totalUnresolvedFeedback > 0
+              ? `${totalUnresolvedFeedback} unresolved review item(s)`
+              : "unresolved merge conflicts";
+        const blockReason = `Factory PR #${pr.number} exceeded PR Pilot fix retries (${config.budgets.maxFixRetries}): ${detail}. Marking \`${config.labels.blocked}\` for human review.`;
         await editIssueLabels(repoConfig.owner, repoConfig.name, issueNumber, {
           add: [config.labels.blocked],
           remove: [config.labels.inProgress],
         });
-        await commentOnIssue(
-          repoConfig.owner,
-          repoConfig.name,
-          issueNumber,
-          `Factory PR #${pr.number} exceeded shepherd fix retries (${config.budgets.maxFixRetries}). Marking \`${config.labels.blocked}\` for human review.`
-        );
-        state.upsertItem(repoFull, issueNumber, { stage: "blocked", shepherdRetries: retries });
+        await commentOnIssue(repoConfig.owner, repoConfig.name, issueNumber, blockReason);
+        state.upsertItem(repoFull, issueNumber, {
+          stage: "blocked",
+          shepherdRetries: retries,
+          reason: blockReason,
+        });
         outcomes.push({ pr: pr.number, issue: issueNumber, action: "blocked" });
         continue;
       }
@@ -340,7 +443,35 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
       });
 
       try {
-        if (unresolvedThreads.length > 0) {
+        await checkoutPrBranch(wt.worktreePath, pr.headRefName);
+
+        let conflictedFiles = [];
+        if (pr.mergeable === "CONFLICTING") {
+          const baseBranch = repoConfig.defaultBranch || "main";
+          await runCmd(
+            "git",
+            [...gitAuthArgs(), "fetch", "origin", `+refs/heads/${baseBranch}:refs/remotes/origin/${baseBranch}`],
+            {
+              cwd: wt.worktreePath,
+              timeoutMs: 60_000,
+            }
+          );
+          await runCmd("git", ["merge", "--no-commit", "--no-ff", `origin/${baseBranch}`], {
+            cwd: wt.worktreePath,
+            timeoutMs: 60_000,
+          });
+          await ensureWorkerOwnership(wt.worktreePath, { force: true });
+          const unmergedRes = await runCmd("git", ["diff", "--name-only", "--diff-filter=U"], {
+            cwd: wt.worktreePath,
+            timeoutMs: 15_000,
+          });
+          conflictedFiles = unmergedRes.stdout
+            .split(/\r?\n/)
+            .map((f) => f.trim())
+            .filter(Boolean);
+        }
+
+        if (totalUnresolvedFeedback > 0) {
           for (const t of unresolvedThreads.slice(0, 3)) {
             const firstBody = String(t.comments?.nodes?.[0]?.body || "").split("\n").find((l) => l.trim().length > 15) || "";
             if (firstBody) {
@@ -351,23 +482,59 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
               });
             }
           }
+          for (const c of actionableComments.slice(0, 2)) {
+            const firstLine = String(c.body || "").split("\n").find((l) => l.trim().length > 15) || "";
+            if (firstLine) {
+              lessonsStore?.addLesson(repoFull, {
+                source: "pr_review",
+                rule: `${c.author}: ${firstLine}`,
+                issueNumber,
+              });
+            }
+          }
+          const feedbackPayload = [
+            ...unresolvedThreads.map((t) => ({ kind: "thread", ...t })),
+            ...actionableComments,
+          ];
+          const conflictNote =
+            conflictedFiles.length > 0
+              ? `\n\n## Merge Conflicts with origin/${repoConfig.defaultBranch || "main"}\nAlso resolve all git conflict markers (<<<<<<< / ======= / >>>>>>>) in these files before finishing:\n${conflictedFiles.map((f) => `- ${f}`).join("\n")}`
+              : "";
+          let ciFailureNote = "";
+          if (ci.state === "FAILURE") {
+            const ciLogs = await fetchFailedRunLogs(repoConfig.owner, repoConfig.name, pr.headRefOid);
+            ciFailureNote = `\n\n## GitHub Actions CI Failures\nAlso fix these failing CI checks in the same pass:\n${ci.failedChecks.join("\n")}${ciLogs ? `\n\n${ciLogs}` : ""}`;
+          }
+          const priorFeedbackNote = saved?.lastShepherdFeedback
+            ? `\n\n## Previous Attempt Failure (MUST FIX THIS TIME)\nYour previous shepherd attempt was rejected with the following feedback — address every item below in addition to the PR comments:\n${saved.lastShepherdFeedback}`
+            : "";
           const prompt = renderPrompt("review-shepherd", {
             PR_NUMBER: pr.number,
             ISSUE_NUMBER: issueNumber,
             ISSUE_TITLE: saved?.title || prSummary.title,
-            REVIEW_THREADS_JSON: JSON.stringify(unresolvedThreads, null, 2),
+            REVIEW_THREADS_JSON:
+              JSON.stringify(feedbackPayload, null, 2) + conflictNote + ciFailureNote + priorFeedbackNote,
           });
 
           const res = await invokeAgent({
             config,
             state,
-            logger,
+            logger: prLogger,
             role: "fixer",
             tier: "standard",
             prompt,
             worktreePath: wt.worktreePath,
             baseRepoPath: wt.basePath,
             readOnly: false,
+            onDriverStart: ({ driver, model, role }) =>
+              updateIssuePipeline(repoFull, issueNumber, {
+                phase: "pr_review",
+                prFixTriggered: true,
+                activeDriver: driver,
+                activeModel: model || "default",
+                activeRole: role,
+                currentStep: `PR #${pr.number} — ${driver} resolving ${totalUnresolvedFeedback} review item(s)${conflictedFiles.length > 0 ? " + conflict" : ""}${ci.state === "FAILURE" ? " + CI failure" : ""}`,
+              }),
           });
 
           if (res.rateLimited) {
@@ -392,7 +559,12 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
             continue;
           }
 
-          if (parsed?.made_code_changes) {
+          if (parsed?.made_code_changes || conflictedFiles.length > 0 || ci.state === "FAILURE") {
+            updateIssuePipeline(repoFull, issueNumber, {
+              phase: "pr_gate_b",
+              prFixTriggered: true,
+              currentStep: `PR #${pr.number} — running Gate A after review fix`,
+            });
             const diff = await getDiffSummary(wt.worktreePath, repoConfig.defaultBranch);
             const gateA = await runGateA({
               config,
@@ -401,26 +573,255 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
               worktreePath: wt.worktreePath,
               baseRepoPath: wt.basePath,
               changedFiles: diff.changedFiles,
-              logger,
+              logger: prLogger,
             });
             if (!gateA.passed) {
-              state.upsertItem(repoFull, issueNumber, { shepherdRetries: retries });
+              const failedStep = gateA.results?.find((r) => !r.passed);
+              const gateAFailNote = `Gate A failed (${failedStep?.name || "check"}):\n${String(failedStep?.output || "").slice(-1500)}`;
+              state.upsertItem(repoFull, issueNumber, {
+                shepherdRetries: retries,
+                lastShepherdFeedback: gateAFailNote,
+              });
               outcomes.push({ pr: pr.number, issue: issueNumber, action: "shepherd_gate_a_failed" });
               continue;
             }
+            updateIssuePipeline(repoFull, issueNumber, {
+              phase: "pr_gate_b",
+              currentStep: `PR #${pr.number} — running Gate B (Independent Verifier) on review fix`,
+            });
+            let gateB = await runGateB({
+              config,
+              repoConfig,
+              state,
+              logger: prLogger,
+              issue: {
+                number: issueNumber,
+                title: saved?.title || prSummary.title || `Issue #${issueNumber}`,
+                body: saved?.body || "",
+                labels: saved?.labels ?? [],
+              },
+              gateA,
+              diffSummary: diff,
+              worktreePath: wt.worktreePath,
+              baseRepoPath: wt.basePath,
+              implementerDriver: res.driver || null,
+            });
+            if (gateB.rateLimited) {
+              outcomes.push({ pr: pr.number, issue: issueNumber, action: "rate_limited" });
+              continue;
+            }
+            if (!gateB.passed && !gateB.malformed) {
+              // Run 1 immediate in-worktree Gate B rework turn so we don't discard valid progress
+              prLogger.warn("shepherd_gate_b_rework_start", {
+                pr: pr.number,
+                defects: gateB.verdict?.defects?.length ?? 0,
+              });
+              updateIssuePipeline(repoFull, issueNumber, {
+                phase: "pr_gate_b",
+                currentStep: `PR #${pr.number} — reworking ${gateB.verdict?.defects?.length ?? 0} Gate B defect(s) in-place`,
+              });
+              const reworkPrompt = renderPrompt("fixer", {
+                ISSUE_NUMBER: issueNumber,
+                ISSUE_TITLE: saved?.title || prSummary.title || `Issue #${issueNumber}`,
+                FAILURE_STAGE: `PR #${pr.number} Shepherd Gate B (Independent Verifier)`,
+                FAILURE_DETAILS: JSON.stringify(gateB.verdict, null, 2),
+                PREVIOUS_ATTEMPTS: "(in-worktree shepherd rework)",
+                ISSUE_BODY: saved?.body || "",
+              });
+              const reworkRes = await invokeAgent({
+                config,
+                state,
+                logger: prLogger,
+                role: "fixer",
+                tier: "standard",
+                prompt: reworkPrompt,
+                worktreePath: wt.worktreePath,
+                baseRepoPath: wt.basePath,
+                readOnly: false,
+              });
+              if (!reworkRes.rateLimited) {
+                const reworkDiff = await getDiffSummary(wt.worktreePath, repoConfig.defaultBranch);
+                const reworkGateA = await runGateA({
+                  config,
+                  repoConfig,
+                  issue: { number: issueNumber, labels: saved?.labels ?? [] },
+                  worktreePath: wt.worktreePath,
+                  baseRepoPath: wt.basePath,
+                  changedFiles: reworkDiff.changedFiles,
+                  logger: prLogger,
+                });
+                if (reworkGateA.passed) {
+                  gateB = await runGateB({
+                    config,
+                    repoConfig,
+                    state,
+                    logger: prLogger,
+                    issue: {
+                      number: issueNumber,
+                      title: saved?.title || prSummary.title || `Issue #${issueNumber}`,
+                      body: saved?.body || "",
+                      labels: saved?.labels ?? [],
+                    },
+                    gateA: reworkGateA,
+                    diffSummary: reworkDiff,
+                    worktreePath: wt.worktreePath,
+                    baseRepoPath: wt.basePath,
+                    implementerDriver: reworkRes.driver || res.driver || null,
+                  });
+                }
+              }
+            }
+            if (gateB.rateLimited) {
+              outcomes.push({ pr: pr.number, issue: issueNumber, action: "rate_limited" });
+              continue;
+            }
+            if (!gateB.passed) {
+              logger.warn("shepherd_gate_b_rejected", {
+                repo: repoFull,
+                pr: pr.number,
+                issue: issueNumber,
+                summary: gateB.verdict?.summary?.slice(0, 240) || "Gate B rejected shepherd fix",
+              });
+              state.upsertItem(repoFull, issueNumber, {
+                shepherdRetries: retries,
+                lastShepherdFeedback: JSON.stringify(gateB.verdict || {}, null, 2).slice(0, 3500),
+              });
+              outcomes.push({ pr: pr.number, issue: issueNumber, action: "shepherd_gate_b_failed" });
+              continue;
+            }
+            updateIssuePipeline(repoFull, issueNumber, {
+              phase: "pr_review",
+              currentStep: `PR #${pr.number} — Gate B passed, pushing verified fix & resolving threads`,
+            });
             await commitAndPush(
               wt.worktreePath,
               pr.headRefName,
               `fix(#${issueNumber}): address PR #${pr.number} review feedback`
             );
+            state.upsertItem(repoFull, issueNumber, { lastShepherdFeedback: "" });
           }
 
+          const inlineThreadIds = new Set(unresolvedThreads.map((t) => t.id));
+          const topLevelReplies = [];
           for (const act of parsed?.thread_actions ?? []) {
             if (!act.thread_id || !act.reply) continue;
-            await replyToReviewThread(act.thread_id, act.reply);
-            if (act.resolve && act.disposition !== "needs_owner_approval") {
-              await resolveReviewThread(act.thread_id);
+            if (inlineThreadIds.has(act.thread_id)) {
+              await replyToReviewThread(act.thread_id, act.reply);
+              if (act.resolve && act.disposition !== "needs_owner_approval") {
+                await resolveReviewThread(act.thread_id);
+              }
+            } else {
+              topLevelReplies.push(`- **${act.disposition || "addressed"}**: ${act.reply}`);
             }
+          }
+          if (actionableComments.length > 0) {
+            const summaryBody = [
+              "<!-- factory-shepherd:addressed -->",
+              `Addressed ${actionableComments.length} PR review comment(s):`,
+              ...(topLevelReplies.length > 0
+                ? topLevelReplies
+                : [parsed?.summary || "Updated PR and verified Gate A checks."]),
+            ].join("\n");
+            await commentOnIssue(repoConfig.owner, repoConfig.name, pr.number, summaryBody);
+            const mergedAddressed = Array.from(
+              new Set([...(saved?.addressedFeedbackIds || []), ...actionableComments.map((c) => c.id)])
+            ).slice(-100);
+            state.upsertItem(repoFull, issueNumber, { addressedFeedbackIds: mergedAddressed });
+          }
+        } else if (conflictedFiles.length > 0) {
+          const prompt = renderPrompt("fixer", {
+            ISSUE_NUMBER: issueNumber,
+            ISSUE_TITLE: saved?.title || prSummary.title,
+            FAILURE_STAGE: `Git Merge Conflicts with origin/${repoConfig.defaultBranch || "main"}`,
+            FAILURE_DETAILS: `Resolve all git merge conflict markers (<<<<<<< / ======= / >>>>>>>) in:\n${conflictedFiles.map((f) => `- ${f}`).join("\n")}\nPreserve both main's changes and this PR's changes cleanly.`,
+            PREVIOUS_ATTEMPTS: "(none)",
+            ISSUE_BODY: saved?.body || "",
+          });
+          const res = await invokeAgent({
+            config,
+            state,
+            logger: prLogger,
+            role: "fixer",
+            tier: "standard",
+            prompt,
+            worktreePath: wt.worktreePath,
+            baseRepoPath: wt.basePath,
+            readOnly: false,
+            onDriverStart: ({ driver, model, role }) =>
+              updateIssuePipeline(repoFull, issueNumber, {
+                phase: "pr_review",
+                prFixTriggered: true,
+                activeDriver: driver,
+                activeModel: model || "default",
+                activeRole: role,
+                currentStep: `PR #${pr.number} — ${driver} resolving ${unresolvedThreads.length} review thread(s)${conflictedFiles.length > 0 ? " + merge conflict" : ""}`,
+              }),
+          });
+          if (res.rateLimited) {
+            outcomes.push({ pr: pr.number, issue: issueNumber, action: "rate_limited" });
+            continue;
+          }
+          updateIssuePipeline(repoFull, issueNumber, {
+            phase: "pr_gate_b",
+            prFixTriggered: true,
+            currentStep: `PR #${pr.number} — running Gate A after conflict fix`,
+          });
+          const diff = await getDiffSummary(wt.worktreePath, repoConfig.defaultBranch);
+          const gateA = await runGateA({
+            config,
+            repoConfig,
+            issue: { number: issueNumber, labels: saved?.labels ?? [] },
+            worktreePath: wt.worktreePath,
+            baseRepoPath: wt.basePath,
+            changedFiles: diff.changedFiles,
+            logger: prLogger,
+          });
+          if (gateA.passed) {
+            updateIssuePipeline(repoFull, issueNumber, {
+              phase: "pr_gate_b",
+              currentStep: `PR #${pr.number} — running Gate B (Independent Verifier) on conflict fix`,
+            });
+            const gateB = await runGateB({
+              config,
+              repoConfig,
+              state,
+              logger,
+              issue: {
+                number: issueNumber,
+                title: saved?.title || prSummary.title || `Issue #${issueNumber}`,
+                body: saved?.body || "",
+                labels: saved?.labels ?? [],
+              },
+              gateA,
+              diffSummary: diff,
+              worktreePath: wt.worktreePath,
+              baseRepoPath: wt.basePath,
+              implementerDriver: res.driver || null,
+            });
+            if (gateB.rateLimited) {
+              outcomes.push({ pr: pr.number, issue: issueNumber, action: "rate_limited" });
+              continue;
+            }
+            if (!gateB.passed) {
+              logger.warn("shepherd_gate_b_rejected", {
+                repo: repoFull,
+                pr: pr.number,
+                issue: issueNumber,
+                summary: gateB.verdict?.summary?.slice(0, 240) || "Gate B rejected conflict fix",
+              });
+              state.upsertItem(repoFull, issueNumber, { shepherdRetries: retries });
+              outcomes.push({ pr: pr.number, issue: issueNumber, action: "shepherd_gate_b_failed" });
+              continue;
+            }
+            updateIssuePipeline(repoFull, issueNumber, {
+              phase: "pr_review",
+              currentStep: `PR #${pr.number} — Gate B passed, pushing resolved branch`,
+            });
+            await commitAndPush(
+              wt.worktreePath,
+              pr.headRefName,
+              `fix(#${issueNumber}): resolve merge conflicts with ${repoConfig.defaultBranch || "main"}`
+            );
           }
         } else if (ci.state === "FAILURE") {
           const ciLogs = await fetchFailedRunLogs(repoConfig.owner, repoConfig.name, pr.headRefOid);
@@ -445,7 +846,7 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
           const res = await invokeAgent({
             config,
             state,
-            logger,
+            logger: prLogger,
             role: "fixer",
             tier: "fast",
             prompt,
@@ -457,6 +858,11 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
             outcomes.push({ pr: pr.number, issue: issueNumber, action: "rate_limited" });
             continue;
           }
+          updateIssuePipeline(repoFull, issueNumber, {
+            phase: "pr_gate_b",
+            prFixTriggered: true,
+            currentStep: `PR #${pr.number} — running Gate A after CI fix`,
+          });
           const diff = await getDiffSummary(wt.worktreePath, repoConfig.defaultBranch);
           const gateA = await runGateA({
             config,
@@ -465,9 +871,49 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
             worktreePath: wt.worktreePath,
             baseRepoPath: wt.basePath,
             changedFiles: diff.changedFiles,
-            logger,
+            logger: prLogger,
           });
           if (gateA.passed) {
+            updateIssuePipeline(repoFull, issueNumber, {
+              phase: "pr_gate_b",
+              currentStep: `PR #${pr.number} — running Gate B (Independent Verifier) on CI fix`,
+            });
+            const gateB = await runGateB({
+              config,
+              repoConfig,
+              state,
+              logger,
+              issue: {
+                number: issueNumber,
+                title: saved?.title || prSummary.title || `Issue #${issueNumber}`,
+                body: saved?.body || "",
+                labels: saved?.labels ?? [],
+              },
+              gateA,
+              diffSummary: diff,
+              worktreePath: wt.worktreePath,
+              baseRepoPath: wt.basePath,
+              implementerDriver: res.driver || null,
+            });
+            if (gateB.rateLimited) {
+              outcomes.push({ pr: pr.number, issue: issueNumber, action: "rate_limited" });
+              continue;
+            }
+            if (!gateB.passed) {
+              logger.warn("shepherd_gate_b_rejected", {
+                repo: repoFull,
+                pr: pr.number,
+                issue: issueNumber,
+                summary: gateB.verdict?.summary?.slice(0, 240) || "Gate B rejected CI fix",
+              });
+              state.upsertItem(repoFull, issueNumber, { shepherdRetries: retries });
+              outcomes.push({ pr: pr.number, issue: issueNumber, action: "shepherd_gate_b_failed" });
+              continue;
+            }
+            updateIssuePipeline(repoFull, issueNumber, {
+              phase: "pr_review",
+              currentStep: `PR #${pr.number} — Gate B passed, pushing verified CI fix`,
+            });
             await commitAndPush(
               wt.worktreePath,
               pr.headRefName,
@@ -487,6 +933,15 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
     // 2. CI is green and review threads are clear. Devin must have reviewed this
     // commit and left no comments before merge or deploy.
     const devinAssessment = assessDevinReview({ pr, saved });
+    if (
+      devinAssessment.status === "clear" &&
+      issueNumber &&
+      (saved?.devinReview?.headOid !== pr.headRefOid || !saved?.devinReview?.cleared)
+    ) {
+      const cleared = { headOid: pr.headRefOid, cleared: true, commentCount: 0, pending: false, comments: [] };
+      state.upsertItem(repoFull, issueNumber, { devinReview: cleared });
+      if (saved) saved.devinReview = cleared;
+    }
     if (devinAssessment.status !== "clear") {
       if (!issueNumber) {
         outcomes.push({ pr: pr.number, issue: issueNumber, action: "devin_review_pending" });
@@ -496,7 +951,7 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
         config,
         repoConfig,
         state,
-        logger,
+        logger: prLogger,
         pr,
         issueNumber,
         saved,
@@ -650,6 +1105,9 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
         action: "ready_for_review",
         reasons: decision.reasons,
       });
+    }
+    } finally {
+      inFlightPrPilotKeys.delete(prKey);
     }
   }
 
@@ -812,6 +1270,11 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
         }
       } else {
         const links = deploy.runs.map((r) => `- ${r.name}: ${r.htmlUrl}`).join("\n");
+        state.upsertItem(repoFull, item.issueNumber, { stage: "monitoring_deploy" });
+        updateIssuePipeline(repoFull, item.issueNumber, {
+          phase: "monitoring_deploy",
+          currentStep: `PR #${item.prNumber} deployed — monitoring live canary probes`,
+        });
         let canarySummary = "";
         if (process.env.FACTORY_POST_DEPLOY_CANARY !== "false") {
           const canary = await runMaintainCheck({
@@ -833,6 +1296,10 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
           `### Post-Merge Deployment Verified (PR #${item.prNumber})\n\n${links || "No deploy workflow triggered for this change."}${canarySummary}\n\n_Deployment healthy; factory continuing to the next backlog item._`
         ).catch(() => {});
         state.upsertItem(repoFull, item.issueNumber, { stage: "deployed" });
+        updateIssuePipeline(repoFull, item.issueNumber, {
+          phase: "deployed",
+          currentStep: `PR #${item.prNumber} deployed and verified`,
+        });
         lessonsStore?.recordEvalRun({
           repo: repoFull,
           issueNumber: item.issueNumber,

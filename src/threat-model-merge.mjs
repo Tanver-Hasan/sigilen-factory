@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { runCmd } from "./exec.mjs";
+import { gitAuthArgs } from "./worktree.mjs";
 
 export const THREAT_MODEL_JSON_PATH = "architecture/threat-model/threats.json";
 export const THREAT_MODEL_MD_PATH = "architecture/threat-model/REGISTER.md";
@@ -229,10 +230,14 @@ export async function tryResolveThreatModelConflict({
   baseBranch = "main",
   logger,
 }) {
-  const fetchRes = await runCmd("git", ["fetch", "origin", baseBranch], {
-    cwd: worktreePath,
-    timeoutMs: 60_000,
-  });
+  const fetchRes = await runCmd(
+    "git",
+    [...gitAuthArgs(), "fetch", "origin", `+refs/heads/${baseBranch}:refs/remotes/origin/${baseBranch}`],
+    {
+      cwd: worktreePath,
+      timeoutMs: 60_000,
+    }
+  );
   if (fetchRes.code !== 0) {
     return { resolved: false, reason: "git_fetch_failed" };
   }

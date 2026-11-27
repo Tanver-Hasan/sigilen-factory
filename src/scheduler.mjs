@@ -192,7 +192,8 @@ export function planBacklog({
 }
 
 export function selectModelTier(labels = []) {
-  const set = new Set(labels);
+  const list = Array.isArray(labels) ? labels : Array.isArray(labels?.labels) ? labels.labels : [];
+  const set = new Set(list);
   if (
     set.has("priority:P0") ||
     set.has("priority:P1") ||

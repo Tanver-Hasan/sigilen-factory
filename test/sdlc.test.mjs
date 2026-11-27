@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { resolveServiceSpec } from "../src/deploy-check.mjs";
 import { LessonsAndEvalsStore } from "../src/lessons.mjs";
 import { loadControlBands, runMaintainCheck } from "../src/maintain.mjs";
 import { buildPlannerRuntimeConfig, checkIssueReadiness } from "../src/planner.mjs";
@@ -98,6 +99,16 @@ test("loadControlBands parses config/bands.yaml and runMaintainCheck detects bre
   assert.equal(res.ok, false);
   assert.equal(res.breaches.length, 1);
   assert.equal(res.breaches[0].service, "control-plane");
+});
+
+test("enabled control-band names resolve to live VerifyX probe targets", () => {
+  const bands = loadControlBands();
+  const names = bands.services.filter((svc) => svc.enabled).map((svc) => svc.name);
+  assert.deepEqual(names, ["platform-idp", "customer-cp", "customer-console"]);
+  for (const name of names) {
+    const spec = resolveServiceSpec({ service: name, tenant: null });
+    assert.equal(spec.origin.startsWith("https://"), true);
+  }
 });
 
 test("classifyDeployFailure distinguishes auth/subscription, transient, and code/config deploy errors", () => {

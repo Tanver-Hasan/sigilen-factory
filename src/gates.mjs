@@ -3,6 +3,7 @@ import { invokeAgent } from "./drivers/index.mjs";
 import { runInSandbox } from "./drivers/sandbox.mjs";
 import { updateIssuePipeline, upsertPipelineCheck } from "./drivers/stream-tracker.mjs";
 import { checkForbiddenGateFiles } from "./policy.mjs";
+import { renderAffectedTestCommand } from "./scoped-tests.mjs";
 import {
   buildSecurityReviewInstructions,
   combineSecurityVerdicts,
@@ -117,68 +118,87 @@ export function extractFailureSummary(rawOutput, maxChars = 5000) {
     .trim();
   if (!text) return "";
   const lines = text.split(/\r?\n/);
-  const isNoisyJsonLog = (l) => /^\s*\{"(?:level|ts|time)":/.test(l);
-  const isFailureSignal = (l) =>
-    !isNoisyJsonLog(l) &&
-    /(?:^ERROR: Gate A check|\bFAIL\s+\S|\bAssertionError\b|\bTypeError:|\bReferenceError:|\bSyntaxError:|\berror TS\d+:|\bTest Files\b|\bFailed Tests\b|^\s*[×❯✕]\s+|^\s*Expected:|^\s*Received:|^\s*-\s+Expected|\+\s+Received|timed out after|ratchet|baseline)/i.test(
-      l
-    );
+  const isNoisyJsonLog = (line) => /^\s*\{"(?:level|ts|time)":/.test(line);
+  const testFileIn = (line) =>
+    line.match(/\b((?:packages|apps|src|test)\/[a-zA-Z0-9._/-]+\.(?:test|spec)\.[cm]?[jt]sx?)\b/)?.[1] || "";
 
-  const failingFiles = [];
-  const failingFileSeen = new Set();
-  const highlights = [];
-  const seen = new Set();
+  const failIdx = [];
+  const assertIdx = [];
+  const otherIdx = [];
+  const alwaysIdx = [];
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    if (!isFailureSignal(line)) continue;
-    for (const m of line.matchAll(/\b((?:packages|apps|src|test)\/[a-zA-Z0-9._/-]+\.(?:test|spec)\.[cm]?[jt]sx?)\b/g)) {
-      if (!failingFileSeen.has(m[1])) {
-        failingFileSeen.add(m[1]);
-        failingFiles.push(m[1]);
-      }
-    }
-    for (let j = i; j <= Math.min(lines.length - 1, i + 1); j++) {
-      const candidate = lines[j];
-      if (!candidate.trim() || isNoisyJsonLog(candidate)) continue;
-      if (!seen.has(candidate)) {
-        seen.add(candidate);
-        highlights.push(candidate);
-      }
-    }
-    if (highlights.length >= 45) break;
+    if (isNoisyJsonLog(line)) continue;
+    if (/timed out after/i.test(line) || /^ERROR: Gate A check/.test(line)) alwaysIdx.push(i);
+    else if (/^\s*FAIL\s+\S/.test(line) || /Failed Tests/.test(line)) failIdx.push(i);
+    else if (/^\s*AssertionError:/.test(line) || /^\s*error TS\d+:/.test(line)) assertIdx.push(i);
+    else if (/^\s*(?:TypeError|ReferenceError|SyntaxError):/.test(line)) otherIdx.push(i);
   }
 
-  const cleanTailLines = lines.filter((l) => !isNoisyJsonLog(l));
-  const tailSource = cleanTailLines.length > 0 ? cleanTailLines.join("\n") : text;
+  let chosen = failIdx.slice(-3);
+  if (chosen.length === 0) chosen = assertIdx.slice(-2);
+  if (chosen.length === 0) chosen = otherIdx.slice(-2);
+  chosen = [...new Set([...chosen, ...alwaysIdx])].sort((a, b) => a - b);
 
-  if (highlights.length === 0) {
-    return tailSource.slice(-maxChars);
+  const highlights = [];
+  const seen = new Set();
+  const failingFiles = [];
+  const failingFileSeen = new Set();
+  const pushLine = (line) => {
+    if (!line.trim() || isNoisyJsonLog(line) || seen.has(line)) return;
+    seen.add(line);
+    highlights.push(line);
+  };
+
+  for (let n = 0; n < chosen.length; n++) {
+    const start = chosen[n];
+    const next = chosen[n + 1] ?? Math.min(lines.length, start + 24);
+    const end = Math.min(next, start + 24, lines.length);
+    for (let j = start; j < end; j++) pushLine(lines[j]);
+    const file = testFileIn(lines[start] || "");
+    if (file && !failingFileSeen.has(file)) {
+      failingFileSeen.add(file);
+      failingFiles.push(file);
+    }
   }
 
+  for (const line of lines) {
+    if (/^\s*(?:Test Files|Tests)\b/.test(line)) pushLine(line);
+  }
+
+  const cleanTail = lines.filter((line) => line.trim() && !isNoisyJsonLog(line)).join("\n");
+  if (highlights.length === 0) return cleanTail.slice(-maxChars);
+
+  const filesNewestFirst = [...failingFiles].reverse();
   const fileHeader =
-    failingFiles.length > 0
-      ? `=== FAILING TEST FILES (Re-run only these) ===\n${failingFiles
+    filesNewestFirst.length > 0
+      ? `=== FAILING TEST FILES (Re-run only these) ===\n${filesNewestFirst
           .slice(0, 8)
-          .map((f) => `- ${f}  (verify with: vp test ${f})`)
+          .map((file) => `- ${file}  (verify with: vp test ${file})`)
           .join("\n")}\n\n`
       : "";
-
-  const summaryBlock = `${fileHeader}=== EXTRACTED FAILURE SUMMARY ===\n${highlights.join("\n")}`.slice(
-    0,
-    Math.floor(maxChars * 0.6)
-  );
-  const remaining = Math.max(400, maxChars - summaryBlock.length - 24);
-  const tailBlock = `=== TAIL OUTPUT ===\n${tailSource.slice(-remaining)}`;
-  return `${summaryBlock}\n\n${tailBlock}`.slice(0, maxChars);
+  const summary = `${fileHeader}=== EXTRACTED FAILURE SUMMARY ===\n${highlights.join("\n")}`;
+  const tail = `\n\n=== TAIL OUTPUT ===\n${cleanTail.slice(-600)}`;
+  return `${summary}${tail}`.slice(0, maxChars);
 }
 
-export function isInfraGateFailure(text = "") {
+const HEAVY_GATE_CHECKS_RE = /^(?:affected-typecheck|affected-test|affected-audits|typecheck|test)$/i;
+
+export function isSuspiciouslyFastGateFailure(checkName, durationMs, passed) {
+  return !passed && Number(durationMs) >= 0 && Number(durationMs) < 200 && HEAVY_GATE_CHECKS_RE.test(String(checkName || ""));
+}
+
+export function isInfraGateFailure(text = "", { checkName = "", durationMs = null, passed = false } = {}) {
+  if (durationMs !== null && isSuspiciouslyFastGateFailure(checkName, durationMs, passed)) {
+    return true;
+  }
   const s = String(text || "");
   return (
     /\b(?:SIGKILL|SIGTERM|ENOMEM|EAGAIN|ECONNRESET|ETIMEDOUT|EAI_AGAIN)\b/i.test(s) ||
     /failed to create new OS thread|JavaScript heap out of memory|fatal error: runtime: out of memory|pthread_create failed|Killed\s*$/im.test(
       s
-    )
+    ) ||
+    /ENOENT.*(?:vf-pkg-plan\.json|node_modules)|No such file or directory.*vf-pkg-plan\.json/i.test(s)
   );
 }
 
@@ -223,7 +243,9 @@ export async function runGateA({
 
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const gateAPrefix = cycle > 1 ? "Re-verify Gate A (after Gate B fix)" : "Gate A";
-  const checks = repoConfig.gateACommands ?? [];
+  const checks = (repoConfig.gateACommands ?? []).map((check) =>
+    check.name === "affected-test" ? { ...check, cmd: renderAffectedTestCommand() } : check
+  );
   const manifestChanged = (changedFiles ?? []).some((f) =>
     /(?:^|\/)(?:package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|go\.mod|go\.sum)$/.test(f)
   );
@@ -236,7 +258,11 @@ export async function runGateA({
   // Batch install (skipped when node_modules already exists and no manifest changed) + all Gate A checks
   // into a SINGLE Docker container invocation to eliminate 7x cold container startup overhead.
   const b64 = (s) => Buffer.from(String(s || ""), "utf8").toString("base64");
-  const scriptLines = ["set +e", "set -uo pipefail"];
+  const scriptLines = [
+    "set +e",
+    "set -uo pipefail",
+    "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'",
+  ];
 
   if (repoConfig.installCmd) {
     const isGoInstall = /\bgo\s+mod\b/.test(repoConfig.installCmd);
@@ -258,7 +284,13 @@ export async function runGateA({
 
   if (repoConfig.gateAPrepareCmd) {
     scriptLines.push(
-      `bash -euo pipefail -c "$(printf '%s' '${b64(repoConfig.gateAPrepareCmd)}' | base64 -d)" || true`
+      `echo "@@GATE_START:gate-a-prepare@@"`,
+      `_t0=$(date +%s%3N 2>/dev/null || echo 0)`,
+      `bash -euo pipefail -c "$(printf '%s' '${b64(repoConfig.gateAPrepareCmd)}' | base64 -d)"`,
+      `_rc=$?`,
+      `_t1=$(date +%s%3N 2>/dev/null || echo 0)`,
+      `echo "@@GATE_DONE:gate-a-prepare:$_rc:$((_t1-_t0))@@"`,
+      `if [ "$_rc" -ne 0 ]; then exit "$_rc"; fi`
     );
   }
 
@@ -376,12 +408,22 @@ export async function runGateA({
           durationMs: dur,
         });
         logger?.info("gate_a_check_done", { check: name, passed, durationMs: dur });
+        if (isSuspiciouslyFastGateFailure(name, dur, passed)) {
+          logger?.warn("gate_a_infra_anomaly", {
+            check: name,
+            issue: issue.number,
+            durationMs: dur,
+            reason: "sub_200ms_heavy_check_failure",
+            outputPreview: out.slice(-400),
+          });
+        }
       }
       if (name !== "install" || !passed) {
         results.push({
           name,
           passed,
           durationMs: dur,
+          infraAnomaly: isSuspiciouslyFastGateFailure(name, dur, passed),
           output: passed ? out.slice(-600) : extractFailureSummary(out, 5000),
         });
       }

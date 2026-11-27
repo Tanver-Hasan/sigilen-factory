@@ -267,6 +267,29 @@ export async function invokeAgent({
       signal.addEventListener("abort", onExternalAbort, { once: true });
     }
     let doomLoopInfo = null;
+    let idleTimedOut = false;
+    const idleTimeoutSec = Math.max(
+      60,
+      Number.parseInt(process.env.FACTORY_WORKER_IDLE_TIMEOUT_SEC || "180", 10) || 180
+    );
+    const idleTimeoutMs = idleTimeoutSec * 1000;
+    let idleTimer = null;
+    const resetIdleTimer = () => {
+      if (!useStreamJson) return;
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        idleTimedOut = true;
+        logger?.warn("worker_idle_timeout", {
+          driver: driverName,
+          role,
+          workerId,
+          idleTimeoutSec,
+        });
+        abortController.abort();
+      }, idleTimeoutMs);
+      idleTimer.unref?.();
+    };
+
     const tracker = createWorkerStreamTracker({
       workerId,
       driver: driverName,
@@ -280,7 +303,14 @@ export async function invokeAgent({
       },
     });
 
+    const isShortRole = role === "fixer" || role === "verifier";
+    const defaultRoleMin = isShortRole
+      ? Math.min(config.budgets.stepTimeoutMin, Number.parseInt(process.env.FACTORY_FIXER_TIMEOUT_MIN || "12", 10) || 12)
+      : Math.min(config.budgets.stepTimeoutMin, 20);
+    const stepTimeoutMs = Math.max(5, defaultRoleMin) * 60 * 1000;
+
     let result;
+    resetIdleTimer();
     try {
       result = await sandboxRunner({
         runtime: config.runtime,
@@ -291,11 +321,21 @@ export async function invokeAgent({
         stdin: inv.stdin,
         readOnly,
         allowGithubCli,
-        timeoutMs: config.budgets.stepTimeoutMin * 60 * 1000,
-        onStdoutLine: useStreamJson ? tracker.handleLine : null,
+        timeoutMs: stepTimeoutMs,
+        onStdoutLine: useStreamJson
+          ? (line) => {
+              // Ignore thinking-delta heartbeats so a stalled "thinking" stream still
+              // trips the 3-min idle watchdog and auto-fails over to a healthy driver.
+              if (!/"type"\s*:\s*"thinking"/.test(line)) {
+                resetIdleTimer();
+              }
+              tracker.handleLine(line);
+            }
+          : null,
         signal: abortController.signal,
       });
     } finally {
+      if (idleTimer) clearTimeout(idleTimer);
       signal?.removeEventListener?.("abort", onExternalAbort);
       tracker.finish(result?.code ?? 1);
     }
@@ -334,6 +374,17 @@ export async function invokeAgent({
         role,
         count: doomLoopInfo.count,
         signature: doomLoopInfo.signature,
+      });
+      rateLimitedAll = false;
+      continue;
+    }
+
+    if (idleTimedOut || result.timedOut) {
+      logger?.warn(idleTimedOut ? "driver_idle_timeout_failover" : "driver_timeout_failover", {
+        driver: driverName,
+        role,
+        idleTimeoutSec: idleTimedOut ? idleTimeoutSec : undefined,
+        stepTimeoutMin: Math.round(stepTimeoutMs / 60_000),
       });
       rateLimitedAll = false;
       continue;

@@ -13,6 +13,11 @@ const FACTORY_LABEL_SPECS = [
     color: "b60205",
     description: "Factory exhausted retries or hit a blocker",
   },
+  {
+    name: "maintain:drift",
+    color: "d93f0b",
+    description: "Production control-band drift detected by Phase 6 Maintain",
+  },
 ];
 
 async function ghGraphql(query, variables = {}) {
@@ -483,6 +488,24 @@ export async function fetchPrDetails(owner, name, prNumber) {
               }
             }
           }
+          reviews(first: 30) {
+            nodes {
+              id
+              author { login }
+              state
+              body
+              submittedAt
+              commit { oid }
+            }
+          }
+          comments(last: 30) {
+            nodes {
+              id
+              author { login }
+              body
+              createdAt
+            }
+          }
         }
       }
     }
@@ -524,6 +547,27 @@ export async function fetchPrDetails(owner, name, prNumber) {
   }
 
   return pr;
+}
+
+export async function postPullRequestReview(owner, name, prNumber, { commitId, body, comments = [], event = "COMMENT" }) {
+  const payload = {
+    commit_id: commitId,
+    body: body || "",
+    event,
+    comments: comments
+      .filter((comment) => comment?.path && comment?.body && Number.isInteger(comment.line) && comment.line > 0)
+      .map((comment) => ({
+        path: comment.path,
+        line: comment.line,
+        side: "RIGHT",
+        body: comment.body,
+      })),
+  };
+  await runCmdOrThrow(
+    "gh",
+    ["api", "--method", "POST", `repos/${owner}/${name}/pulls/${prNumber}/reviews`, "--input", "-"],
+    { timeoutMs: 60_000, input: JSON.stringify(payload) }
+  );
 }
 
 export async function replyToReviewThread(threadId, body) {

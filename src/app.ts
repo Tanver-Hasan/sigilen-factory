@@ -265,6 +265,79 @@ function buildLiveAgentsWithStartingRuns(state: StateStore) {
     pipelines,
   };
 }
+
+let slotRefillTimer: ReturnType<typeof setTimeout> | null = null;
+function scheduleImmediateSlotRefill(reason: string) {
+  if (process.env.FACTORY_CRON_ENABLED !== "true") return;
+  if (slotRefillTimer) return;
+  slotRefillTimer = setTimeout(() => {
+    slotRefillTimer = null;
+    try {
+      const config = loadConfig();
+      const maxSlots = config.runtime.concurrency || 2;
+      const state = getSharedStateStore();
+      syncPipelinesWithTrackedItems(state.listItems());
+      const reservedForDeploy = (getLiveAgentsSnapshot().pipelines || []).filter(
+        (p) => p.phase === "awaiting_deploy"
+      ).length;
+      if (activeRuns.length + reservedForDeploy >= maxSlots) return;
+
+      const focus = getFocusTarget();
+      const repoConfig = getRepoConfig(config, focus.repo || "VerifyX");
+      const runEntry: ActiveRun = {
+        id: `refill-${Date.now().toString(36)}`,
+        kind: "pass",
+        repo: `${repoConfig.owner}/${repoConfig.name}`,
+        epic: focus.epic,
+        driver: "auto",
+        startedAt: new Date().toISOString(),
+      };
+      activeRuns.push(runEntry);
+      logger.info("immediate_slot_refill_start", {
+        reason,
+        repo: runEntry.repo,
+        epic: runEntry.epic,
+        activeRuns: activeRuns.length,
+        reservedForDeploy,
+        maxSlots,
+      });
+
+      void (async () => {
+        let processedAny = false;
+        try {
+          const out = await runFactoryPass({
+            config,
+            repoConfig,
+            epicNumber: runEntry.epic,
+            requireQueuedLabel: false,
+            maxSubtasks: 1,
+            concurrency: 1,
+            state: getSharedStateStore(),
+            logger,
+          });
+          processedAny = Boolean(out?.results && out.results.length > 0);
+        } catch (err) {
+          logger.error("immediate_slot_refill_failed", {
+            reason,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        } finally {
+          const idx = activeRuns.findIndex((r) => r.id === runEntry.id);
+          if (idx >= 0) activeRuns.splice(idx, 1);
+          if (processedAny) {
+            scheduleImmediateSlotRefill("refill_completed");
+          }
+        }
+      })();
+    } catch (err) {
+      logger.warn("immediate_slot_refill_skipped", {
+        reason,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }, 1500);
+  slotRefillTimer.unref?.();
+}
 let sharedStateStore: StateStore | null = null;
 function getSharedStateStore() {
   if (!sharedStateStore) {
@@ -703,6 +776,7 @@ app.post("/api/run", async (c) => {
     } finally {
       const idx = activeRuns.findIndex((r) => r.id === runEntry.id);
       if (idx >= 0) activeRuns.splice(idx, 1);
+      scheduleImmediateSlotRefill("manual_pass_done");
     }
   })();
 
@@ -711,17 +785,17 @@ app.post("/api/run", async (c) => {
 
 app.post("/api/shepherd", async (c) => {
   const config = loadConfig();
-  const maxSlots = config.runtime.concurrency || 2;
-  if (activeRuns.length >= maxSlots) {
-    return c.json({ error: `All ${maxSlots} parallel slots are busy`, activeRuns }, 409);
-  }
   const body = (await c.req.json().catch(() => ({}))) as { repo?: string };
   const repoKey = body.repo || process.env.FACTORY_REPO || "VerifyX";
   const repoConfig = getRepoConfig(config, repoKey);
+  const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+  if (activeRuns.some((r) => r.kind === "shepherd" && r.repo === repoFull)) {
+    return c.json({ error: `PR Pilot is already running for ${repoFull}`, activeRuns }, 409);
+  }
   const runEntry: ActiveRun = {
     id: `shep-${Date.now().toString(36)}`,
     kind: "shepherd",
-    repo: `${repoConfig.owner}/${repoConfig.name}`,
+    repo: repoFull,
     epic: null,
     driver: "auto",
     startedAt: new Date().toISOString(),
@@ -773,7 +847,12 @@ async function submitOwnerApproval({
     remove: [config.labels.needsApproval, config.labels.blocked],
   });
 
-  state.upsertItem(repoFull, issueNumber, { stage: "approved" });
+  const prevItem = state.getItem(repoFull, issueNumber);
+  state.upsertItem(repoFull, issueNumber, {
+    stage: prevItem?.prNumber ? "pr_open" : "approved",
+    shepherdRetries: 0,
+    reason: "",
+  });
   logger.info("owner_approval_submitted", { repo: repoFull, issue: issueNumber, triggerRun });
 
   const existingItem = state.getItem(repoFull, issueNumber);
@@ -825,6 +904,7 @@ async function submitOwnerApproval({
         releaseGlobalIssueClaim(repoFull, issueNumber);
         const idx = activeRuns.findIndex((r) => r.id === runEntry.id);
         if (idx >= 0) activeRuns.splice(idx, 1);
+        scheduleImmediateSlotRefill("approval_pass_done");
       }
     })();
   }
@@ -985,6 +1065,7 @@ app.post("/api/issues/:number/resume", async (c) => {
         releaseGlobalIssueClaim(repoFull, issueNumber);
         const idx = activeRuns.findIndex((r) => r.id === runEntry.id);
         if (idx >= 0) activeRuns.splice(idx, 1);
+        scheduleImmediateSlotRefill("resume_pass_done");
       }
     })();
 
@@ -1918,6 +1999,8 @@ app.post("/api/maintain/check", async (c) => {
     const report = await runMaintainCheck({
       repoConfig,
       autoCreateIssues: Boolean(body.autoCreateIssues),
+      state: getSharedStateStore(),
+      activePipelineIssues: (getLiveAgentsSnapshot().pipelines || []).map((p) => p.issueNumber),
       logger,
     });
     return c.json({ ok: report.ok, ...report });
@@ -2003,17 +2086,45 @@ if (process.env.FACTORY_CRON_ENABLED === "true") {
   const runDirectPass = async (triggerReason: string) => {
     const config = loadConfig();
     const maxSlots = config.runtime.concurrency || 2;
-    if (activeRuns.length >= maxSlots) {
-      logger.info("cron_skipped_slots_full", { activeRuns: activeRuns.length, maxSlots });
-      return;
-    }
     const focus = getFocusTarget();
     const repoConfig = getRepoConfig(config, focus.repo);
+    const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
     const state = getSharedStateStore();
+    const codingRuns = activeRuns.filter((r) => r.kind !== "shepherd");
+
+    if (codingRuns.length >= maxSlots) {
+      logger.info("cron_skipped_slots_full", { activeRuns: codingRuns.length, maxSlots });
+      if (!activeRuns.some((r) => r.kind === "shepherd" && r.repo === repoFull)) {
+        const shepEntry: ActiveRun = {
+          id: `cron-shep-${Date.now().toString(36)}`,
+          kind: "shepherd",
+          repo: repoFull,
+          epic: null,
+          driver: "auto",
+          startedAt: new Date().toISOString(),
+        };
+        activeRuns.push(shepEntry);
+        let deployed = false;
+        try {
+          logger.info("cron_shepherd_only_start", { repo: focus.repo, reason: "coding_slots_full" });
+          const outcomes = await shepherdOpenPrs({ config, repoConfig, state, logger });
+          deployed = outcomes.some((outcome) => outcome.action === "deployed");
+          logger.info("cron_shepherd_only_complete", { repo: focus.repo, count: outcomes.length, deployed });
+        } catch (err) {
+          logger.error("cron_shepherd_only_failed", { error: err instanceof Error ? err.message : String(err) });
+        } finally {
+          const idx = activeRuns.findIndex((r) => r.id === shepEntry.id);
+          if (idx >= 0) activeRuns.splice(idx, 1);
+        }
+        if (deployed) await refillAfterDeploy(focus.repo);
+      }
+      return;
+    }
+
     const runEntry: ActiveRun = {
       id: `cron-${Date.now().toString(36)}`,
       kind: "pass",
-      repo: `${repoConfig.owner}/${repoConfig.name}`,
+      repo: repoFull,
       epic: focus.epic,
       driver: "auto",
       startedAt: new Date().toISOString(),
@@ -2026,7 +2137,7 @@ if (process.env.FACTORY_CRON_ENABLED === "true") {
         repoConfig,
         epicNumber: focus.epic,
         requireQueuedLabel: false,
-        maxSubtasks: maxSlots - activeRuns.length + 1,
+        maxSubtasks: maxSlots - codingRuns.length,
         onEpicAdvance: (nextEpic: number, title: string) => {
           setFocusTarget({ epic: nextEpic });
           pushShellMessage({
@@ -2102,6 +2213,8 @@ if (process.env.FACTORY_MAINTAIN_CRON_ENABLED !== "false") {
       await runMaintainCheck({
         repoConfig,
         autoCreateIssues: process.env.FACTORY_MAINTAIN_AUTO_CREATE_ISSUES !== "false",
+        state: getSharedStateStore(),
+        activePipelineIssues: (getLiveAgentsSnapshot().pipelines || []).map((p) => p.issueNumber),
         logger,
       });
     }
@@ -2234,6 +2347,7 @@ if (process.env.FACTORY_AUTO_PROBE !== "false") {
                   releaseGlobalIssueClaim(itemRepoFull, item.issueNumber);
                   const i = activeRuns.findIndex((r) => r.id === runEntry.id);
                   if (i >= 0) activeRuns.splice(i, 1);
+                  scheduleImmediateSlotRefill("boot_resume_done");
                 }
               })();
             });
