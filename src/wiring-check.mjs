@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { runCmd } from "./exec.mjs";
 
 // "Built but not wired" (e.g. #1161: a meter only called from tests, a helper with no route caller) is the most
@@ -32,9 +34,22 @@ export async function findUnwiredExports({ worktreePath, diff, run = runCmd, lim
     // git grep: 0 = found, 1 = nothing found; anything else means it could not check, which must not block.
     if (res.code !== 0 && res.code !== 1) continue;
     const users = String(res.stdout || "").split("\n").map((f) => f.trim()).filter((f) => f && f !== file && !TEST_FILE.test(f));
+    // A helper the module itself uses (exported only so tests can reach it) is wired through the module: only the top
+    // of an unused chain is reported (#1157: helpers of an imported module were flagged).
+    if (users.length === 0 && usedInOwnFile(worktreePath, file, name)) continue;
     if (users.length === 0) {
       findings.push({ file, name, detail: `\`${name}\` is exported from ${file} but nothing outside tests uses it. Wire it into the production path the issue needs (route, handler, dispatcher, binding) or remove it.` });
     }
   }
   return findings;
+}
+
+/** True when `name` appears in its own file beyond its definition (used by the module itself). */
+function usedInOwnFile(worktreePath, file, name) {
+  try {
+    const text = fs.readFileSync(path.join(worktreePath, file), "utf8").replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, "");
+    return (text.match(new RegExp(`(?<![\\w$])${name.replace(/[$]/g, "\\$")}(?![\\w$])`, "g")) || []).length >= 2;
+  } catch {
+    return false;
+  }
 }

@@ -41,3 +41,32 @@ test("wiring check never blocks when it cannot search (not a git checkout)", asy
 test("wiring check skips `export default` entry points (the platform calls them; nothing imports them)", () => {
   assert.deepEqual(addedExports("+++ b/packages/server/src/worker.ts\n+export default function handler() {}\n+export default class Entry {}\n"), []);
 });
+
+test("wiring check (#1157): helpers used by their own (imported) module are not flagged; an unused export still is", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vf-wire2-"));
+  const git = (...a) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...a], { cwd: dir, stdio: "pipe" }).toString();
+  try {
+    git("init", "-q");
+    fs.mkdirSync(path.join(dir, "packages/server/src/lib"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "packages/server/src/lib/d1-read-policy.ts"), [
+      "export const REPLICA_READ_TABLES = new Set(['users']);",
+      "// statementDestination is only mentioned in this comment elsewhere",
+      "export function statementDestination(sql) { return REPLICA_READ_TABLES.has(sql) ? 'replica' : 'primary'; }",
+      "export function withFlowReads(db) { return statementDestination(db); }",
+    ].join("\n"));
+    fs.writeFileSync(path.join(dir, "packages/server/src/index.ts"), "import { withFlowReads } from './lib/d1-read-policy.js';\nwithFlowReads('users');\n");
+    fs.writeFileSync(path.join(dir, "packages/server/src/lib/tenant-databases.ts"), "export function routedSessionBookmark() { return null; }\n");
+    const diff = [
+      "+++ b/packages/server/src/lib/d1-read-policy.ts",
+      "+export const REPLICA_READ_TABLES = new Set(['users']);",
+      "+export function statementDestination(sql) {}",
+      "+export function withFlowReads(db) {}",
+      "+++ b/packages/server/src/lib/tenant-databases.ts",
+      "+export function routedSessionBookmark() { return null; }",
+    ].join("\n");
+    const findings = await findUnwiredExports({ worktreePath: dir, diff });
+    assert.deepEqual(findings.map((f) => f.name), ["routedSessionBookmark"]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
