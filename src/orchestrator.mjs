@@ -154,10 +154,11 @@ export function resolveResumeStage({ resumed, existingItem, currentDiffHash, cha
   }
   if (
     existingItem.stage === "gate_b_rework" &&
-    existingItem.gateBDiffHash &&
-    existingItem.gateBDiffHash === currentDiffHash &&
     existingItem.gateBVerdict &&
-    typeof existingItem.gateBVerdict === "object"
+    typeof existingItem.gateBVerdict === "object" &&
+    // Unchanged diff, or a fixer interrupted mid-rework (redeploy/restart): its partial edits change the diff, but it
+    // must continue on the same Gate B defects rather than start the gates over.
+    ((existingItem.gateBDiffHash && existingItem.gateBDiffHash === currentDiffHash) || existingItem.interruptedAt)
   ) {
     return "gate_b_rework";
   }
@@ -418,6 +419,7 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
         currentDiffHash: currentHash,
         changedFilesCount: candidate.changedFiles.length,
       });
+      if (priorState?.interruptedAt) state.upsertItem(repoFull, issue.number, { interruptedAt: null });
       if (resolved === "gate_b_rework" || resolved === "gate_b" || resolved === "gate_a") {
         resumeDiffSummary = candidate;
         resumeStage = resolved;

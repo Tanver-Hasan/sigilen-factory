@@ -5,6 +5,7 @@ import path from "node:path";
 import { dispatch, observe, setProvider } from "@flue/runtime";
 import { createAgentRouter } from "@flue/runtime/routing";
 import { Cron } from "croner";
+import { saveCheckpoint } from "./checkpoint.mjs";
 import { runCmd } from "./exec.mjs";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
@@ -3201,12 +3202,44 @@ process.on("uncaughtException", (err) => {
 
 // Graceful shutdown: stop claiming work, reap worker containers so none keep editing worktrees
 // unsupervised, then exit within the platform's stop grace period. State is already durable.
+// Flue's server entry has its own SIGTERM handler that exits as soon as Flue has stopped. Any exit during shutdown
+// waits for the factory's own shutdown work (checkpointing active agents) first, so redeploys never lose agent work.
+const realExit = process.exit.bind(process);
+let shutdownWork: Promise<unknown> | null = null;
+process.exit = ((code?: number) => {
+  if (shutdownWork) {
+    void shutdownWork.finally(() => realExit(code));
+    return undefined as never;
+  }
+  return realExit(code);
+}) as typeof process.exit;
+
 function shutdown(signal: string) {
   if (shuttingDown) return;
   shuttingDown = true;
   logger.warn("factory_shutdown", { signal, activeRuns: activeRuns.length });
-  const reap = loadConfig().runtime.executionMode === "docker" ? cleanupOrphanWorkerContainers(logger) : Promise.resolve(0);
-  void Promise.race([reap, new Promise((resolve) => setTimeout(resolve, 8000))]).finally(() => process.exit(0));
+  shutdownWork = (async () => {
+    // 1. Keep every active agent's work: checkpoint its worktree and mark the issue interrupted, so the restart
+    //    continues where it stopped (an interrupted Gate B rework keeps its defect list).
+    const config = loadConfig();
+    const state = getSharedStateStore();
+    const active = (state.listItems?.() || []).filter((it: Record<string, any>) => ["implementing", "gate_a", "gate_b", "gate_b_rework", "gate_a_passed", "creating_pr"].includes(it.stage));
+    const saves = active.map(async (it: Record<string, any>) => {
+      const rc = getRepoConfig(config, String(it.repo).split("/").pop());
+      const worktreePath = path.join(config.runtime.worktreesDir, `${rc.name}-issue-${it.issueNumber}`);
+      state.upsertItem(it.repo, it.issueNumber, { interruptedAt: new Date().toISOString() });
+      if (!fs.existsSync(worktreePath)) return;
+      const r = await saveCheckpoint({ worktreePath, issueNumber: it.issueNumber }).catch(() => null);
+      if (r?.saved) state.upsertItem(it.repo, it.issueNumber, { checkpointSha: r.sha, checkpointAt: new Date().toISOString() });
+    });
+    const graceSec = Number(process.env.FACTORY_SHUTDOWN_CHECKPOINT_SEC) || 45;
+    await Promise.race([Promise.allSettled(saves), new Promise((r) => setTimeout(r, graceSec * 1000))]);
+    logger.warn("factory_shutdown_checkpointed", { issues: active.map((it: Record<string, any>) => it.issueNumber) });
+    // 2. Then stop the worker containers, so none keeps editing a worktree unsupervised.
+    const reap = config.runtime.executionMode === "docker" ? cleanupOrphanWorkerContainers(logger) : Promise.resolve(0);
+    await Promise.race([reap, new Promise((r) => setTimeout(r, 10_000))]);
+  })();
+  void shutdownWork.finally(() => setTimeout(() => realExit(0), 200));
 }
 process.once("SIGTERM", () => shutdown("SIGTERM"));
 process.once("SIGINT", () => shutdown("SIGINT"));

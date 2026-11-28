@@ -134,3 +134,14 @@ test("crash recovery: interrupted durable runs are resumed by the engine, not ca
   const app = fs.readFileSync(new URL("../src/app.ts", import.meta.url), "utf8");
   assert.match(app, /if \(!it\.durableIssueRun\) return true;\s+if \(durableOk\) return false;/, "start-up resume skips issues a durable run owns");
 });
+
+test("redeploy mid-fix: an interrupted Gate B rework resumes on its defect list, even though the fixer's partial edits changed the diff", async () => {
+  const { resolveResumeStage } = await import("../src/orchestrator.mjs");
+  const rework = { stage: "gate_b_rework", implCompleted: true, gateBDiffHash: "before-fix", gateBVerdict: { verdict: "FAIL", defects: [{ issue: "x" }] } };
+  assert.equal(resolveResumeStage({ resumed: true, existingItem: rework, currentDiffHash: "before-fix", changedFilesCount: 3 }), "gate_b_rework");
+  assert.equal(resolveResumeStage({ resumed: true, existingItem: rework, currentDiffHash: "partly-fixed", changedFilesCount: 3 }), "gate_a", "changed diff without an interruption: verify again");
+  assert.equal(resolveResumeStage({ resumed: true, existingItem: { ...rework, interruptedAt: "2026-11-28T04:00:00Z" }, currentDiffHash: "partly-fixed", changedFilesCount: 3 }), "gate_b_rework", "interrupted mid-fix: continue fixing the same defects");
+  const app = fs.readFileSync(new URL("../src/app.ts", import.meta.url), "utf8");
+  assert.match(app, /interruptedAt: new Date\(\)\.toISOString\(\)/, "shutdown marks active issues interrupted");
+  assert.match(app, /await saveCheckpoint\(\{ worktreePath, issueNumber: it\.issueNumber \}\)/, "and checkpoints their worktrees before stopping the agents");
+});
