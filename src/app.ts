@@ -36,6 +36,8 @@ import {
 import { createCoalescingRunner } from "./coalesce.mjs";
 import { FACTORY_ROOT, getRepoConfig, loadConfig } from "./config.mjs";
 import { listAttempts, listTranscripts, planQuality, readTranscript, summarizeAttempts, transcriptsDir } from "./evals.mjs";
+import { computeScorecard } from "./scorecard.mjs";
+import { readFindingStats } from "./finding-check.mjs";
 import { computeLeadTimeStats } from "./lead-time.mjs";
 import { regressionReport } from "./regression-suite.mjs";
 import { validateDeployedService } from "./deploy-check.mjs";
@@ -2192,6 +2194,19 @@ app.post("/api/drivers/:driver/oauth/cancel", (c) => {
   return c.json(cancelDriverOAuthLogin(driver));
 });
 
+// Per-stage scorecard: what each stage costs per shipped issue and how good its output is.
+app.get("/api/metrics/scorecard", (c) => {
+  const config = loadConfig();
+  const rc = getRepoConfig(config, getFocusTarget().repo);
+  const state = getSharedStateStore();
+  return c.json(
+    computeScorecard({
+      attempts: listAttempts(state, { repo: `${rc.owner}/${rc.name}`, limit: 500 }),
+      items: state.listItems().filter((it: Record<string, any>) => it.repo === `${rc.owner}/${rc.name}`),
+      findingStats: readFindingStats(config.runtime.stateFile),
+    })
+  );
+});
 app.get("/api/metrics/lead-time", (c) =>
   c.json({ stages: computeLeadTimeStats(getSharedStateStore().listItems()) })
 );
