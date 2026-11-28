@@ -1,4 +1,4 @@
-import { bestImplementerForPackages } from "./evals.mjs";
+import { bestImplementerForPackages, classifyBlock } from "./evals.mjs";
 import os from "node:os";
 import { ensureWarmWorktrees } from "./worktree.mjs";
 import { failureSummary, recordFailure, shouldStop } from "./fingerprints.mjs";
@@ -77,6 +77,8 @@ import { parseDependencies, planBacklog, selectModelTier } from "./scheduler.mjs
 import { beginAttempt, listAttempts, rankDriversByEvidence, setOutcome, updateAttempt } from "./evals.mjs";
 import { raceAttempts } from "./race.mjs";
 import { scanDiffSecurity } from "./security-gate.mjs";
+import { recordReplayCandidate, summarizeTrajectory } from "./replay-candidates.mjs";
+import { readAgentOutputs } from "./logger.mjs";
 import { shepherdOpenPrs } from "./shepherd.mjs";
 import { isTrustedAuthor, sanitizeUntrustedText } from "./untrusted-text.mjs";
 import {
@@ -1677,6 +1679,19 @@ async function markBlocked(config, repoConfig, issueNumber, state, detail, baseS
   });
   try {
     setOutcome(state, repoFull, issueNumber, "blocked", { blockedReason: String(detail || "").slice(0, 300) });
+    // A code-caused block becomes a regression case, with what the agent tried (from its saved output).
+    const blockClass = classifyBlock(String(detail || ""));
+    if (blockClass.blockClass === "code") {
+      const outputs = readAgentOutputs(issueNumber, { bytes: 60_000, limit: 3 });
+      recordReplayCandidate(config.runtime.stateFile, {
+        repo: repoFull,
+        issue: issueNumber,
+        blockKind: blockClass.blockKind,
+        reason: String(detail || "").slice(0, 400),
+        checkpointSha: state.getItem(repoFull, issueNumber)?.checkpointSha || null,
+        trajectory: outputs.length ? summarizeTrajectory(outputs.map((o) => o.tail).join("\n")) : null,
+      });
+    }
   } catch {
     // Non-fatal eval telemetry recording
   }

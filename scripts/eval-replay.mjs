@@ -26,6 +26,13 @@ if (!fs.existsSync(setFile)) {
 const set = JSON.parse(fs.readFileSync(setFile, "utf8"));
 const config = loadConfig();
 const repoConfig = getRepoConfig(config, set.repo || "VerifyX");
+// --include-candidates: also replay the issues whose runs blocked on their code (recorded by the factory).
+if (process.argv.includes("--include-candidates")) {
+  const { listReplayCandidates } = await import("../src/replay-candidates.mjs");
+  const extra = listReplayCandidates(config.runtime.stateFile, { repo: `${repoConfig.owner}/${repoConfig.name}` }).map((c) => c.issue);
+  set.issues = [...new Set([...(set.issues || []), ...extra])];
+  console.log(`replay: including ${extra.length} blocked-run candidate(s)`);
+}
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vf-replay-"));
 config.runtime.stateFile = path.join(tmp, "state.json");
 config.runtime.worktreesDir = path.join(tmp, "worktrees");
