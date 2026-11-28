@@ -315,6 +315,16 @@ new Cron("*/5 * * * *", { protect: true }, () => {
 });
 (globalThis as Record<string, unknown>).__vfSharedState = getSharedStateStore();
 
+// Leases left by the previous process are dropped before the durable engine starts: it re-delivers interrupted steps
+// within a second of starting, and a step that finds its issue still leased gives up as "already running".
+let bootClearedLeases = 0;
+try {
+  bootClearedLeases = getSharedStateStore().clearOrphanLeases({ self: LEASE_HOLDER });
+  if (bootClearedLeases > 0) logger.info("orphan_issue_leases_cleared", { count: bootClearedLeases, at: "startup" });
+} catch (err) {
+  logger.warn("orphan_issue_leases_clear_failed", { error: err instanceof Error ? err.message : String(err) });
+}
+
 // Claimed issues run as durable workflow runs once the engine is up (the step calls the pipeline directly, so this
 // never recurses); if it cannot start, pipelines keep running directly.
 const durableBoot: Promise<boolean> = bootDurable(logger, () => setDurableIssueRunner((args: Parameters<typeof runIssueDurably>[0]) => runIssueDurably(args))).catch((err) => {
@@ -3371,8 +3381,10 @@ if (process.env.FACTORY_AUTO_PROBE !== "false") {
         if (process.env.FACTORY_AUTO_RESUME_ON_BOOT !== "false") {
           // Leases survive process death for up to 2h; without clearing, resumes hit issue_leased_elsewhere
           // and durable pipelines exit immediately (active cards flash then disappear).
-          const clearedLeases = state.clearOrphanLeases?.({ self: LEASE_HOLDER }) ?? 0;
-          if (clearedLeases > 0) logger.info("orphan_issue_leases_cleared", { count: clearedLeases });
+          // Already done at start-up, before the engine started; repeated here for anything it missed.
+          const lateCleared = state.clearOrphanLeases?.({ self: LEASE_HOLDER }) ?? 0;
+          if (lateCleared > 0) logger.info("orphan_issue_leases_cleared", { count: lateCleared });
+          const clearedLeases = bootClearedLeases + lateCleared;
           const maxSlots = config.runtime.concurrency || 2;
           const freeSlots = Math.max(0, maxSlots - activeRuns.length);
           // Issues owned by a durable run are resumed by the engine (it re-delivers the interrupted step); only when the
