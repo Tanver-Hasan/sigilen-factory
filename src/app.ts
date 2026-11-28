@@ -5,6 +5,7 @@ import path from "node:path";
 import { dispatch, observe, setProvider } from "@flue/runtime";
 import { createAgentRouter } from "@flue/runtime/routing";
 import { Cron } from "croner";
+import { runCmd } from "./exec.mjs";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { FactoryDirector } from "./agents/factory-director.ts";
@@ -88,7 +89,7 @@ import { openStateStore, StateStore } from "./state.mjs";
 import { isCrossSiteWrite } from "./http-guard.ts";
 import { renderControlUiHtml } from "./ui.ts";
 import { ensureBaseRepo } from "./worktree.mjs";
-import { routeGitHubWebhook, verifyGitHubWebhookSignature } from "./webhook.ts";
+import { routeGitHubWebhook, senderMayQueue, verifyGitHubWebhookSignature } from "./webhook.ts";
 
 const logger = createLogger({ service: "verifyx-factory-flue" });
 loadCloudflareMcpAuth();
@@ -2809,6 +2810,15 @@ app.post("/webhooks/github", async (c) => {
     ).catch(() => {});
   }
   const directive = routeGitHubWebhook(eventName, payload, config.labels.queued);
+  // A queue label only starts work when the person who added it may triage the repository.
+  if (directive?.action === "factory_pass" && eventName === "issues") {
+    const repoFullName = String((payload.repository as { full_name?: string } | undefined)?.full_name || "");
+    const sender = payload.sender as { login?: string; type?: string } | undefined;
+    if (repoFullName && !(await senderMayQueue(repoFullName, sender, runCmd))) {
+      logger.warn("webhook_untrusted_queue_label", { repo: repoFullName, sender: sender?.login || "" });
+      return c.json({ ignored: true, reason: "the sender may not triage this repository" }, 200);
+    }
+  }
 
   if (!directive) {
     return c.json({ ignored: true, event: eventName }, 200);

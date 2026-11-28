@@ -268,7 +268,17 @@ export async function getDiffSummary(worktreePath, defaultBranch = "main") {
   return { changedFiles, linesChanged, diff, scanDiff: diffRes.stdout };
 }
 
+/** Branches the factory may push: under FACTORY_BRANCH_PREFIX (factory/), never main or master. */
+export function assertPushableBranch(branch) {
+  const prefix = process.env.FACTORY_BRANCH_PREFIX || "factory/";
+  const b = String(branch || "");
+  if (!b || b === "main" || b === "master" || !b.startsWith(prefix)) {
+    throw new Error(`Refusing to push "${b}": the factory only pushes its own branches (${prefix}*), never main or master`);
+  }
+}
+
 export async function commitAndPush(worktreePath, branch, commitMessage) {
+  assertPushableBranch(branch);
   await runCmdOrThrow("git", ["-C", worktreePath, "add", "-A"]);
   const status = await runCmdOrThrow("git", ["-C", worktreePath, "status", "--porcelain"]);
   if (status.stdout.trim().length > 0) {

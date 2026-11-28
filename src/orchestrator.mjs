@@ -294,6 +294,14 @@ export async function processSingleIssue(args) {
 async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, state, logger, stopAfter = null }) {
   // Strip text GitHub hides from humans but agents read in full (prompt-injection carrier).
   issue = { ...issue, body: sanitizeUntrustedText(issue.body) };
+  // Input guardrail: a secret pasted into the issue must not reach agent prompts, logs or transcripts.
+  const leaked = scanDiffSecurity({ diff: `${issue.title || ""}\n${issue.body || ""}`.split("\n").map((l) => `+${l}`).join("\n"), changedFiles: [] }).secretFindings;
+  if (leaked.length > 0) {
+    const repoFullG = `${repoConfig.owner}/${repoConfig.name}`;
+    await markBlocked(config, repoConfig, issue.number, state, `The issue text contains what looks like a secret (${leaked.map((f) => f.detail).join("; ").slice(0, 200)}). Remove it from the issue (and rotate it), then retry; the factory does not pass secrets to agents.`).catch(() => {});
+    logger?.warn?.("issue_contains_secret", { repo: repoFullG, issue: issue.number });
+    return { status: "blocked", issue: issue.number, reason: "secret_in_issue" };
+  }
   if (epic) epic = { ...epic, body: sanitizeUntrustedText(epic.body) };
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const commitMsg = `${issue.title.slice(0, 72)}\n\nCloses #${issue.number}`;

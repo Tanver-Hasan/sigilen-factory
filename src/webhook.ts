@@ -148,3 +148,20 @@ export function routeGitHubWebhook(
 
   return null;
 }
+
+/**
+ * Who may hand an issue to the factory by label (Foreman's trust check): GitHub sends "labeled" even for labels an issue
+ * template adds for any reporter, so the sender must hold triage permission or more on the repository. GitHub Apps
+ * (bots) are trusted except Dependabot.
+ */
+export async function senderMayQueue(
+  repoFull: string,
+  sender: { login?: string; type?: string } | undefined,
+  run: (cmd: string, args: string[], opts: { timeoutMs: number }) => Promise<{ code: number; stdout: string }>
+): Promise<boolean> {
+  const login = String(sender?.login || "");
+  if (!login) return false;
+  if (sender?.type === "Bot" || login.endsWith("[bot]")) return login !== "dependabot[bot]";
+  const res = await run("gh", ["api", `repos/${repoFull}/collaborators/${encodeURIComponent(login)}/permission`, "--jq", ".permission"], { timeoutMs: 15_000 }).catch(() => ({ code: 1, stdout: "" }));
+  return res.code === 0 && ["admin", "maintain", "write", "triage"].includes(String(res.stdout || "").trim());
+}

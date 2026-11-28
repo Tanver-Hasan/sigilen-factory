@@ -29,11 +29,14 @@ export async function findInstallationId({ appId, privateKey, repo = "", fetchIm
   return String(id);
 }
 
-export async function mintInstallationToken({ appId, privateKey, installationId, repo = "", fetchImpl = fetch }) {
+export async function mintInstallationToken({ appId, privateKey, installationId, repo = "", permissions = null, fetchImpl = fetch }) {
   const id = installationId || (await findInstallationId({ appId, privateKey, repo, fetchImpl }));
+  // Narrowed tokens (Foreman-style): only the listed permissions, only this repository.
+  const narrowed = permissions ? { permissions, ...(repo ? { repositories: [String(repo).split("/").pop()] } : {}) } : null;
   const res = await fetchImpl(`https://api.github.com/app/installations/${id}/access_tokens`, {
     method: "POST",
-    headers: appHeaders(appJwt(appId, privateKey)),
+    headers: { ...appHeaders(appJwt(appId, privateKey)), ...(narrowed ? { "content-type": "application/json" } : {}) },
+    ...(narrowed ? { body: JSON.stringify(narrowed) } : {}),
     signal: AbortSignal.timeout(15_000),
   });
   if (!res.ok) throw new Error(`GitHub App installation token: HTTP ${res.status}`);
@@ -59,12 +62,21 @@ export function appConfigFromEnv(env = process.env) {
 export function startAppIdentity({ logger = null, mint = mintInstallationToken } = {}) {
   const cfg = appConfigFromEnv();
   if (!cfg) return null;
+  let managedReadOnly = false;
   const refresh = async () => {
     try {
       const t = await mint(cfg);
       process.env.GH_TOKEN = t.token;
       process.env.FACTORY_IDENTITY = "app";
       delete process.env.FACTORY_IDENTITY_ERROR;
+      // A read-only token for agents that may read GitHub (Research & Plan), unless one was configured by hand.
+      if (managedReadOnly || !process.env.FACTORY_PLANNER_GH_TOKEN) {
+        const ro = await mint({ ...cfg, permissions: { contents: "read", issues: "read", pull_requests: "read", metadata: "read" } }).catch(() => null);
+        if (ro?.token) {
+          process.env.FACTORY_PLANNER_GH_TOKEN = ro.token;
+          managedReadOnly = true;
+        }
+      }
       logger?.info?.("github_app_token_refreshed", { expiresAt: t.expiresAt });
     } catch (err) {
       // Shown in "Needs you" (login checks); the factory keeps using GH_TOKEN meanwhile.
