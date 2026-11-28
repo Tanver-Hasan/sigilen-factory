@@ -429,6 +429,8 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
     body: issue.body,
     branch: wt.branch,
     worktreePath: wt.worktreePath,
+    // Drop stale blocked/doom-loop text so Mission Control matches the live run.
+    reason: "",
     stage:
       resumeStage === "gate_b_rework"
         ? "gate_b_rework"
@@ -448,14 +450,48 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
   let checkpointTimer = null;
   let restoredNote = "";
   try {
-    // Progress is never lost: a fresh worktree gets the previous attempt's checkpoint back, and checkpoints are
-    // saved while the agents work and whenever the run ends without a PR.
-    if (!wt.resumed && !priorState?.implCompleted) {
+    // Progress is never lost: restore the checkpoint when the worktree has no local changes
+    // (fresh clone, or a resumed branch tip that was reset to main) so Gate B rework does not
+    // start over. Skip when the tree already has a diff — that is the live attempt.
+    const emptyTree =
+      !resumeDiffSummary || !(resumeDiffSummary.changedFiles || []).length;
+    if (emptyTree) {
       const restored = await restoreCheckpoint({ worktreePath: wt.worktreePath, issueNumber: issue.number }).catch(() => ({ restored: false }));
       if (restored.restored) {
         restoredNote = `Work from a previous attempt (${restored.files} file(s)) has been restored into this worktree as uncommitted changes. Review it with \`git status\` and \`git diff\` and continue from it; do not start over.`;
         log.info("checkpoint_restored", { files: restored.files, sha: restored.sha });
         updateIssuePipeline(repoFull, issue.number, { currentStep: `Restored ${restored.files} file(s) from the previous attempt` });
+        // Re-evaluate resume stage now that the checkpoint is back on disk.
+        try {
+          const candidate = await getDiffSummary(wt.worktreePath, repoConfig.defaultBranch);
+          const currentHash = hashDiffSummary(candidate);
+          const resolved = resolveResumeStage({
+            resumed: true,
+            existingItem: priorState,
+            currentDiffHash: currentHash,
+            changedFilesCount: candidate.changedFiles.length,
+          });
+          if (resolved === "gate_b_rework" || resolved === "gate_b" || resolved === "gate_a") {
+            resumeDiffSummary = candidate;
+            resumeStage = resolved;
+            state.upsertItem(repoFull, issue.number, {
+              reason: "",
+              stage:
+                resolved === "gate_b_rework"
+                  ? "gate_b_rework"
+                  : resolved === "gate_b"
+                    ? "gate_a_passed"
+                    : "implementing",
+            });
+            log.info(`checkpoint_resume_${resolved}`, {
+              changedFiles: candidate.changedFiles.length,
+              diffHash: currentHash.slice(0, 12),
+              afterRestore: true,
+            });
+          }
+        } catch {
+          // Keep implementing; the restored files are still on disk for the agent.
+        }
       }
     }
     checkpointTimer = setInterval(() => {
