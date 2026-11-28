@@ -243,6 +243,39 @@ Set a **read-only** Cloudflare token (`CLOUDFLARE_READONLY_API_TOKEN` + `CLOUDFL
   ready ones in "Needs you" to queue in bulk; nothing changes on GitHub until you queue them.
 - **Weekly report** (`FACTORY_WEEKLY_REPORT_SCHEDULE`, Mondays 08:00; `GET /api/report/weekly`): PRs merged,
   first-try success, median claim-to-merge time, and what blocks work now.
+- **Architecture**:
+  - *Factory identity*: with a GitHub App configured (`FACTORY_GITHUB_APP_*`), installation tokens are minted and
+    refreshed every 45 minutes and every gh/git call acts as the app (`<app>[bot]`), so branch rules can keep it off
+    `main` and away from merging its own work. Every factory comment also carries a hidden marker, so factory and
+    owner comments are never confused (the decision reader relies on it).
+  - *Failure kinds and circuit breakers*: CLI failures are classified from structured signals first (Claude's
+    `rate_limit_event`, the result's API error status and kind, `api_retry` events), the CLI's error output second,
+    never the model's answer: rate limit (pause until the reset), overload (short, growing pause), credits or spend
+    cap (pause until reset, shown as `credits`), login (pause, alert), context window (fail over, no pause). A
+    text-only limit seen in plain output pauses only on the second strike within 10 minutes; repeated limits grow the
+    pause; a success closes the breaker.
+  - *Durable event log*: every stage change, factory action on GitHub (labels, comments, closes, PRs) and pipeline
+    warning is stored per issue in SQLite for 90 days; the timeline is built from it and survives restarts. PR
+    creation is idempotent (an open PR for the branch is reused).
+  - *Evidence in every PR*: an "Evidence" checklist (each Gate A check, the flake check, Gate B criteria met, the
+    secret and supply-chain scan). New or changed tests must pass `FACTORY_TEST_REPEAT` (3) runs. Checkpoints are
+    scanned for secrets before they leave the sandbox.
+  - *Merge queue*: with `"mergeQueue": true` for a repo, PRs are added to GitHub's merge queue (`gh pr merge --auto`)
+    and tracked as `merge_queued` until GitHub merges them. VerifyX needs its CI to run on `merge_group` (PR #1323)
+    and the queue enabled on `main`.
+  - *Egress allowlist* (opt-in): `docker compose --profile egress up -d` starts an allowlisting proxy
+    (`docker/egress-proxy/allowlist`); set `FACTORY_WORKER_NETWORK=factory-egress` and
+    `FACTORY_EGRESS_PROXY=http://egress-proxy:8888`, and workers reach only the agent CLIs, registries, GitHub and
+    Cloudflare.
+  - *Warm checkouts*: `FACTORY_WARM_POOL` (1) checkouts of main are kept ready, dependencies installed, and a new
+    issue starts in one of them.
+  - *Regression check for the factory*: `FACTORY_DRY_RUN=true` turns every GitHub write and push into a recorded
+    no-op; `npm run eval:replay` replays `evals/replay-set.json` with real agents and gates and compares success
+    rate and fix retries with `evals/replay-baseline.json` (`--update-baseline` to save one).
+  - *Multi-machine groundwork*: each issue is leased in the state database (renewed every 30 minutes), so two
+    processes never work the same issue. Running workers on several machines additionally needs a shared database
+    (instead of the local SQLite file) and worktrees on the worker hosts; the event log and leases are the pieces
+    that move over.
 - **Reliability**:
   - *Same failure twice, stop*: every failure is fingerprinted (stage, check, normalised error); the same failure a
     second time, by any path, or 8 failures in total (`FACTORY_SAME_FAILURE_LIMIT`, `FACTORY_ISSUE_ATTEMPT_BUDGET`)

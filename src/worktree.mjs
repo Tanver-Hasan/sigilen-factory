@@ -163,7 +163,7 @@ export async function createIssueWorktree({ reposDir, worktreesDir, repoConfig, 
       ["-C", basePath, "worktree", "add", "-B", branch, worktreePath, `origin/${branch}`],
       { timeoutMs: 120_000 }
     );
-  } else {
+  } else if (!(await takeWarmWorktree({ basePath, worktreesDir, repoConfig, worktreePath, branch, baseRef }))) {
     await runCmdOrThrow(
       "git",
       ["-C", basePath, "worktree", "add", "-B", branch, worktreePath, baseRef],
@@ -276,7 +276,52 @@ export async function commitAndPush(worktreePath, branch, commitMessage) {
       { timeoutMs: 120_000 }
     );
   }
+  if (process.env.FACTORY_DRY_RUN === "true") return;
   await runCmdOrThrow("git", [...gitAuthArgs(), "-C", worktreePath, "push", "--no-verify", "-u", "origin", branch], {
     timeoutMs: 120_000,
   });
+}
+
+const warmDir = (worktreesDir, repoConfig, i) => path.join(worktreesDir, `_warm-${repoConfig.name}-${i}`);
+
+/** Use a pre-warmed checkout (deps installed) for a new issue, if one is ready; false when none is. */
+async function takeWarmWorktree({ basePath, worktreesDir, repoConfig, worktreePath, branch, baseRef }) {
+  for (let i = 0; i < 4; i++) {
+    const warm = warmDir(worktreesDir, repoConfig, i);
+    if (!fs.existsSync(path.join(warm, ".warm-ready"))) continue;
+    const moved = await runCmd("git", ["-C", basePath, "worktree", "move", warm, worktreePath], { timeoutMs: 60_000 });
+    if (moved.code !== 0) continue;
+    fs.rmSync(path.join(worktreePath, ".warm-ready"), { force: true });
+    const co = await runCmd("git", ["-C", worktreePath, "checkout", "-q", "-B", branch, baseRef], { timeoutMs: 120_000 });
+    if (co.code === 0) return true;
+    await runCmd("git", ["-C", basePath, "worktree", "remove", "--force", worktreePath]);
+  }
+  return false;
+}
+
+/**
+ * Keep `count` checkouts of main ready (FACTORY_WARM_POOL, default 1): created detached at the latest main and,
+ * with `install`, dependencies installed, so a new issue starts in seconds. Stale ones (main moved) are replaced.
+ */
+export async function ensureWarmWorktrees({ reposDir, worktreesDir, repoConfig, count = Number(process.env.FACTORY_WARM_POOL ?? 1), install = null }) {
+  if (!(count > 0)) return [];
+  const basePath = await ensureBaseRepo(reposDir, repoConfig);
+  const main = (await runCmd("git", ["-C", basePath, "rev-parse", `origin/${repoConfig.defaultBranch}`])).stdout?.trim();
+  const ready = [];
+  for (let i = 0; i < Math.min(count, 4); i++) {
+    const warm = warmDir(worktreesDir, repoConfig, i);
+    const marker = path.join(warm, ".warm-ready");
+    if (fs.existsSync(marker) && fs.readFileSync(marker, "utf8").trim() === main) {
+      ready.push(warm);
+      continue;
+    }
+    if (fs.existsSync(warm)) await runCmd("git", ["-C", basePath, "worktree", "remove", "--force", warm]);
+    const add = await runCmd("git", ["-C", basePath, "worktree", "add", "--detach", warm, `origin/${repoConfig.defaultBranch}`], { timeoutMs: 120_000 });
+    if (add.code !== 0) continue;
+    await ensureWorkerOwnership(warm);
+    if (install && !(await install(warm).catch(() => false))) continue;
+    fs.writeFileSync(marker, main || "");
+    ready.push(warm);
+  }
+  return ready;
 }

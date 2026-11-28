@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { runCmd } from "./exec.mjs";
 import { gitAuthArgs } from "./worktree.mjs";
+import { scanDiffSecurity } from "./security-gate.mjs";
 
 export const checkpointRef = (issueNumber) => `factory-checkpoint/issue-${issueNumber}`;
 const IDENTITY = { GIT_AUTHOR_NAME: "VerifyX Factory", GIT_AUTHOR_EMAIL: "factory@localhost", GIT_COMMITTER_NAME: "VerifyX Factory", GIT_COMMITTER_EMAIL: "factory@localhost" };
@@ -27,7 +28,12 @@ export async function saveCheckpoint({ worktreePath, issueNumber, push = true, r
     if (!tree || tree === headTree) return { saved: false, reason: "no changes" };
     const sha = String((await git(["commit-tree", tree, "-p", head, "-m", `wip(#${issueNumber}): factory checkpoint`], { env })).stdout || "").trim();
     if (!/^[0-9a-f]{40}$/.test(sha)) return { saved: false, reason: "commit failed" };
-    if (!push) return { saved: true, pushed: false, sha };
+    if (!push || process.env.FACTORY_DRY_RUN === "true") return { saved: true, pushed: false, sha };
+    // Nothing leaves the sandbox unscanned: the same secret / supply-chain scan as the draft PR.
+    const diff = await git(["diff", "--binary", head, sha]);
+    const files = String((await git(["diff", "--name-only", head, sha])).stdout || "").split("\n").filter(Boolean);
+    const scan = scanDiffSecurity({ diff: String(diff.stdout || ""), changedFiles: files, issueLabels: [] });
+    if (!scan.passed) return { saved: true, pushed: false, sha, blocked: "security scan" };
     const res = await run("git", [...gitAuthArgs(), "-C", worktreePath, "push", "--quiet", "--force", "--no-verify", "origin", `${sha}:refs/heads/${checkpointRef(issueNumber)}`], { timeoutMs: 120_000 });
     return { saved: true, pushed: res.code === 0, sha };
   } finally {

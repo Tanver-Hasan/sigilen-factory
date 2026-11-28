@@ -98,15 +98,25 @@ export function streamLineIsCliAuthFailure(line) {
   return AUTH_FAILURE.test(hay) || AUTH_FAILURE.test(raw.slice(0, 800));
 }
 
+/**
+ * The CLI's own error output only: stderr (which carries an error result event) and, for plain-text output, its
+ * last few lines. Never the model's answer: it can discuss rate limits, quotas or "401 Unauthorized" (VerifyX has
+ * many such issues), which must not put a healthy CLI on a cooldown.
+ */
+export function cliErrorText(result) {
+  const out = String(result?.stdout || "");
+  const plainTail = /^\s*[{[]/.test(out) ? "" : out.slice(-300);
+  return `${result?.stderr || ""}\n${plainTail}`;
+}
+
 export function isRateLimitError(result) {
   if (!result || result.code === 0) return false;
-  const combined = `${result.stderr || ""}\n${result.stdout || ""}`;
-  return RATE_LIMIT_PATTERNS.some((re) => re.test(combined));
+  return RATE_LIMIT_PATTERNS.some((re) => re.test(cliErrorText(result)));
 }
 
 export function isAuthOrCreditError(result) {
   if (!result || result.code === 0) return false;
-  const combined = `${result.stderr || ""}\n${result.stdout || ""}`;
+  const combined = cliErrorText(result);
   return AUTH_OR_CREDIT_PATTERNS.some((re) => re.test(combined));
 }
 
@@ -316,10 +326,12 @@ export async function invokeAgent(params) {
     ? config.runtime.verifierFailover
     : config.runtime.implementerFailover;
 
-  const rawCandidates = [
-    ...String(primary || "").split(","),
-    ...String(failover || "").split(","),
-  ].map(normalizeDriverName);
+  // Helper tasks (summaries, suggestions, decision reading) may pass their own order: any configured CLI will do.
+  const rawCandidates = (
+    Array.isArray(params.driverOrder) && params.driverOrder.length
+      ? params.driverOrder
+      : [...String(primary || "").split(","), ...String(failover || "").split(",")]
+  ).map(normalizeDriverName);
 
   const unique = rawCandidates.filter((name, idx, arr) => Boolean(name) && arr.indexOf(name) === idx);
   // CLIs known to be unhealthy (failed login, errors, missing) go last: a healthy CLI gets the work first instead
@@ -518,8 +530,8 @@ export async function invokeAgent(params) {
     const signals = useStreamJson ? tracker.getRunSignals() : {};
     if (signals.rateLimitRejected && (result.code !== 0 || signals.resultError)) {
       result = { ...result, code: result.code || 1, stderr: `${result.stderr || ""}\nusage limit reached (rate_limit_event rejected)`.trim() };
-    } else if (result.code === 0 && signals.resultError) {
-      result = { ...result, code: 1, stderr: `${result.stderr || ""}\n${signals.resultError}`.trim() };
+    } else if (signals.resultError) {
+      result = { ...result, code: result.code || 1, stderr: `${result.stderr || ""}\n${signals.resultError}`.trim() };
     }
     const structuredResetIso = signals.rateLimitRejected?.resetsAt ? new Date(signals.rateLimitRejected.resetsAt * 1000).toISOString() : null;
 
@@ -534,7 +546,7 @@ export async function invokeAgent(params) {
       state.data.driverHealth[driverName] = { ...(state.data.driverHealth[driverName] || {}), nearLimitUntil: until };
       logger?.warn?.("driver_near_limit", { driver: driverName, until });
     }
-    if (!stopReason && !result.ok && AUTH_FAILURE.test(`${String(result.stderr || "").slice(-3000)}\n${String(result.stdout || "").slice(-1500)}`)) stopReason = "auth";
+    if (!stopReason && result.code !== 0 && AUTH_FAILURE.test(cliErrorText(result))) stopReason = "auth";
     if (stopReason === "auth") {
       state?.setDriverCooldown?.(driverName, new Date(Date.now() + 60 * 60 * 1000).toISOString(), "auth_error");
       if (state?.data) {
@@ -587,6 +599,7 @@ export async function invokeAgent(params) {
         role,
         durationMs: result.durationMs,
       });
+      if (state?.data?.driverBreaker?.[driverName]) state.data.driverBreaker[driverName] = { fails: [], level: 0 };
       // It works again: clear a stale rate-limit/auth mark so parallel scheduling uses it again.
       const health = state?.data?.driverHealth?.[driverName];
       if (health && ["rate_limited", "auth_error", "error"].includes(health.status)) {
@@ -659,8 +672,37 @@ export async function invokeAgent(params) {
       continue;
     }
 
-    if (isRateLimitError(result) || isAuthOrCreditError(result)) {
-      const isLimit = isRateLimitError(result);
+    // Failures are classified from structured signals first (rate_limit_event, the result's API error fields, the
+    // CLI's own retry events), text only as a fallback. Overload and ambiguous text do not pause a CLI at once.
+    const failure = classifyFailure(result, signals);
+    if (failure.kind === "context_window") {
+      rateLimitedAll = false;
+      logger?.warn?.("driver_failover", { driver: driverName, role, reason: "context_window" });
+      firstFailure ??= { ok: false, rateLimited: false, ...lastResult, failureKind: "context_window" };
+      continue;
+    }
+    if (failure.kind === "overloaded" || (failure.kind === "rate_limit" && !failure.structured && !breakerTrips(state, driverName))) {
+      if (failure.kind === "overloaded") {
+        const level = bumpBreaker(state, driverName);
+        state?.setDriverCooldown(driverName, new Date(Date.now() + Math.min(30, 2 * 2 ** level) * 60_000).toISOString(), "overloaded");
+      }
+      logger?.warn?.("driver_failover", { driver: driverName, role, reason: failure.kind, structured: failure.structured });
+      continue;
+    }
+    if (failure.kind === "credits") {
+      const until = structuredResetIso && Date.parse(structuredResetIso) > Date.now() ? structuredResetIso : new Date(Date.now() + 6 * 3_600_000).toISOString();
+      state?.setDriverCooldown(driverName, until, "credits");
+      if (state?.data) {
+        state.data.driverHealth ||= {};
+        state.data.driverHealth[driverName] = { ...(state.data.driverHealth[driverName] || {}), status: "credits", cooldownUntil: until, checkedAt: new Date().toISOString(), detail: "Out of credits or spend cap reached; retrying will not help until it resets." };
+        state.save();
+      }
+      logger?.warn?.("driver_failover", { driver: driverName, role, reason: "credits", cooldownUntil: until });
+      continue;
+    }
+    if (failure.kind === "rate_limit" || failure.kind === "auth") {
+      const isLimit = failure.kind === "rate_limit";
+      if (isLimit) bumpBreaker(state, driverName);
       const reason = isLimit ? "subscription_rate_limit" : "auth_or_credit_error";
       const combinedErr = `${result.stderr || ""}\n${result.stdout || ""}`;
       const isWeeklyCap = /weekly\s+limit/i.test(combinedErr);
@@ -670,7 +712,7 @@ export async function invokeAgent(params) {
       const until = isLimit
         ? structuredResetIso && Date.parse(structuredResetIso) > Date.now()
           ? structuredResetIso
-          : quotaCooldownUntil(combinedErr, Date.now(), fallbackMin * 60 * 1000)
+          : quotaCooldownUntil(combinedErr, Date.now(), Math.max(fallbackMin, Math.min(120, 5 * 2 ** ((state?.data?.driverBreaker?.[driverName]?.level || 1) - 1))) * 60 * 1000)
         : new Date(Date.now() + config.budgets.rateLimitCooldownMin * 60 * 1000).toISOString();
       state?.setDriverCooldown(driverName, until, reason);
       if (state?.data) {
@@ -862,4 +904,79 @@ export async function probeDrivers({
     summary: Object.fromEntries(Object.entries(results).map(([k, v]) => [k, v.status])),
   });
   return results;
+}
+
+/** Every configured CLI, verifier chain first: for helper tasks that are not independent verification. */
+export function helperDriverOrder(config) {
+  const r = config?.runtime || {};
+  const all = [r.verifierDriver, r.verifierFailover, r.implementerDriver, r.implementerFailover].flatMap((x) => String(x || "").split(",")).map(normalizeDriverName).filter(Boolean);
+  return [...new Set(all)];
+}
+
+/** Why each CLI is (not) available right now, in plain words (for error messages). */
+export function driverAvailability(state, drivers) {
+  return drivers
+    .map((d) => {
+      const health = state?.data?.driverHealth?.[d]?.status;
+      if (state?.isDriverCoolingDown?.(d)) return `${d}: paused for ${Math.ceil(state.getDriverCooldownRemainingMs(d) / 60_000)} min (${health === "auth_error" ? "not logged in" : "rate limit"})`;
+      if (health === "unconfigured") return `${d}: not configured`;
+      if (health === "auth_error") return `${d}: not logged in`;
+      return `${d}: ${health || "unknown"}`;
+    })
+    .join("; ");
+}
+
+/**
+ * What kind of failure this was, from structured signals first: a rejected rate_limit_event, the result's API error
+ * fields (status, typed kind, server code), the CLI's own api_retry events; then, as a fallback, the CLI's error
+ * text (never the model's answer).
+ * @returns {{ kind: "rate_limit" | "overloaded" | "credits" | "auth" | "context_window" | "agent_error", structured: boolean }}
+ */
+export function classifyFailure(result, signals = {}) {
+  const api = signals.apiError || {};
+  const retry = signals.lastApiRetry || {};
+  const status = Number(api.status || retry.status || 0);
+  const kinds = `${api.kind || ""} ${api.code || ""} ${retry.error || ""}`.toLowerCase();
+  if (signals.rateLimitRejected) return { kind: "rate_limit", structured: true };
+  if (/credit|spend_limit|billing|usage_credits/.test(kinds)) return { kind: "credits", structured: true };
+  if (status === 429 || /rate_limit/.test(kinds)) return { kind: "rate_limit", structured: true };
+  if (status === 529 || /overloaded/.test(kinds)) return { kind: "overloaded", structured: true };
+  if (status === 401 || status === 403 || /authentication|permission/.test(kinds)) return { kind: "auth", structured: true };
+  if (/context|prompt_too_long/.test(kinds)) return { kind: "context_window", structured: true };
+  // Text fallback: the CLI's error output counts as definite; a match only in plain stdout needs a second strike.
+  const stderrText = String(result?.stderr || "");
+  const text = cliErrorText(result);
+  const hit = (test) => (test(stderrText) ? { structured: true } : test(text) ? { structured: false } : null);
+  const checks = [
+    ["credits", (t) => /credit balance is too low|insufficient[_\s-]?quota|out of (?:credits|acus?)\b|spend (?:cap|limit)/i.test(t)],
+    ["overloaded", (t) => /overloaded/i.test(t)],
+    ["rate_limit", (t) => RATE_LIMIT_PATTERNS.some((re) => re.test(t))],
+    ["auth", (t) => AUTH_OR_CREDIT_PATTERNS.some((re) => re.test(t))],
+    ["context_window", (t) => /context (?:window|length)|prompt is too long|maximum context/i.test(t)],
+  ];
+  for (const [kind, test] of checks) {
+    const h = hit(test);
+    if (h) return { kind, ...h };
+  }
+  return { kind: "agent_error", structured: false };
+}
+
+/** Record one limit-type failure; returns the breaker level (consecutive openings, for growing cooldowns). */
+function bumpBreaker(state, driver) {
+  if (!state?.data) return 0;
+  state.data.driverBreaker ||= {};
+  const b = state.data.driverBreaker[driver] || { fails: [], level: 0 };
+  b.level = Math.min(6, (b.level || 0) + 1);
+  state.data.driverBreaker[driver] = b;
+  return b.level - 1;
+}
+
+/** An ambiguous (text-only) rate limit pauses a CLI only on the second one within 10 minutes. */
+function breakerTrips(state, driver, now = Date.now()) {
+  if (!state?.data) return true;
+  state.data.driverBreaker ||= {};
+  const b = state.data.driverBreaker[driver] || { fails: [], level: 0 };
+  b.fails = [...(b.fails || []).filter((t) => now - t < 10 * 60_000), now];
+  state.data.driverBreaker[driver] = b;
+  return b.fails.length >= 2;
 }

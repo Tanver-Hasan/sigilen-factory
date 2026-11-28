@@ -37,7 +37,7 @@ export async function mergeAnyway({ config, repoConfig, state, issueNumber, reas
     }
   }
   // Throws when branch protection or required checks do not allow the merge; nothing is bypassed.
-  await api.mergePullRequest(owner, name, prNumber, { method: config.mergePolicy?.mergeMethod || "squash", deleteBranch: config.mergePolicy?.deleteBranch ?? true });
+  await api.mergePullRequest(owner, name, prNumber, { method: config.mergePolicy?.mergeMethod || "squash", deleteBranch: config.mergePolicy?.deleteBranch ?? true, queue: Boolean(repoConfig.mergeQueue) });
   await api.editIssueLabels(owner, name, issueNumber, { remove: [labels.blocked, labels.needsApproval, labels.inProgress, labels.readyForReview] }).catch(() => {});
   await api
     .commentOnIssue(owner, name, issueNumber, `### Merged by the owner (via Mission Control)\n\nPR #${prNumber} was merged over ${open.length} open review finding(s).\n\nReason: ${why}${followUp?.number ? `\n\nThe findings are tracked in #${followUp.number}.` : ""}`)

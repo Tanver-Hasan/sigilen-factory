@@ -199,7 +199,8 @@
             "sdk"
           ]
         }
-      }
+      },
+      "mergeQueue": false
     },
     "verifyx-agentd": {
       "owner": "Tanver-Hasan",

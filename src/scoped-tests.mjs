@@ -84,12 +84,25 @@ if (paths.length === 0) {
 }
 console.log("> pnpm exec vp test run --maxWorkers=2 --bail=5 " + paths.join(" "));
 cp.execFileSync("pnpm", ["exec", "vp", "test", "run", "--maxWorkers=2", "--bail=5", ...paths], { stdio: "inherit" });
+// Flake check: new or changed test files must pass on every re-run, not just once.
+const changedTests = changedFiles.filter((f) => /\.(?:test|spec)\.(tsx?|jsx?|mjs|cjs)$/.test(f) && f.startsWith("packages/") && fs.existsSync(f));
+for (let run = 2; run <= REPEAT && changedTests.length > 0; run++) {
+  console.log("> flake check " + run + "/" + REPEAT + ": " + changedTests.join(" "));
+  try {
+    cp.execFileSync("pnpm", ["exec", "vp", "test", "run", "--maxWorkers=2", ...changedTests], { stdio: "inherit" });
+  } catch {
+    console.error("FLAKY: the changed tests passed once and failed on run " + run + " of " + REPEAT + ": " + changedTests.join(", ") + ". Make them deterministic (no timing, ordering or shared state).");
+    process.exit(1);
+  }
+}
+if (changedTests.length > 0 && REPEAT > 1) console.log("Changed tests passed " + REPEAT + "/" + REPEAT + " runs: " + changedTests.join(", "));
 `;
 
-export function renderAffectedTestCommand() {
+export function renderAffectedTestCommand(repeat = Math.max(1, Number(process.env.FACTORY_TEST_REPEAT ?? 3) || 1)) {
   const body = [
     'import fs from "node:fs";',
     'import cp from "node:child_process";',
+    `const REPEAT = ${repeat};`,
     colocatedTestCandidates.toString(),
     selectScopedTestPaths.toString(),
     RUNNER.trim(),

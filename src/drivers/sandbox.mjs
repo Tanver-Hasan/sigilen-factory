@@ -236,6 +236,8 @@ export async function runInSandbox({
     "--tmpfs",
     "/tmp:rw,size=2g",
     ...(process.env.FACTORY_WORKER_NETWORK ? ["--network", process.env.FACTORY_WORKER_NETWORK] : []),
+    // Egress allowlist (opt-in): workers reach the internet only through the allowlisting proxy.
+    ...egressProxyArgs(process.env.FACTORY_EGRESS_PROXY),
     "-e",
     "CI=true",
     "-e",
@@ -366,4 +368,10 @@ export function useGlobalVirtualStore(baseRepoPath) {
     globalStoreCache.set(baseRepoPath, on);
   }
   return globalStoreCache.get(baseRepoPath);
+}
+
+/** Proxy settings for a worker when FACTORY_EGRESS_PROXY is set (e.g. http://egress-proxy:8888). */
+export function egressProxyArgs(proxy) {
+  if (!proxy) return [];
+  return ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"].flatMap((k) => ["-e", `${k}=${proxy}`]).concat(["-e", "NO_PROXY=localhost,127.0.0.1", "-e", "no_proxy=localhost,127.0.0.1"]);
 }

@@ -10,11 +10,10 @@ import { finishIssuePipeline, getLiveAgentsSnapshot } from "./drivers/stream-tra
 import { listAttempts } from "./evals.mjs";
 import { closeIssue, closePullRequest, commentOnIssue, editIssueLabels, fetchIssueComments, fetchOpenIssues, fetchOpenIssuesByLabel, fetchPrDetails, fetchSingleIssue } from "./github.mjs";
 import { reconcileAll } from "./reconcile.mjs";
-import { getIssueLogs } from "./logger.mjs";
 import { SWITCHES, isOn, readSwitches, setSwitch } from "./switches.mjs";
 import { backupState, buildBlockedList, buildInbox, buildIssueContext, checkCredentials, cliVersions, createWatchdog, digestText, freeDiskGb, latestBackupDir, parseSuggestion, runSelfTest, uploadBackup, validateRepoConfig, verifyBackup, weeklyReport } from "./ops.mjs";
 import fs from "node:fs";
-import { invokeAgent } from "./drivers/index.mjs";
+import { driverAvailability, helperDriverOrder, invokeAgent } from "./drivers/index.mjs";
 import { extractFinalJson } from "./gates.mjs";
 import { runFactoryPass } from "./orchestrator.mjs";
 import { ruleStoreFor } from "./rule-store.mjs";
@@ -138,6 +137,7 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
   });
   new Cron(process.env.FACTORY_BACKUP_SCHEDULE || "15 2 * * *", { protect: true }, () => {
     try {
+      getSharedStateStore().pruneEvents?.(90);
       const res = backupState(path.dirname(loadConfig().runtime.stateFile), { keep: Number(process.env.FACTORY_BACKUP_KEEP) || 14 });
       logger.info("state_backup_done", res);
       if (process.env.FACTORY_BACKUP_REPO) {
@@ -203,10 +203,14 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
     };
     for (const a of listAttempts(state, { repo: repoFull, limit: 2000 }).filter((x: Record<string, any>) => x.issueNumber === n)) add(a.startedAt, "attempt", `Attempt${a.outcome ? `: ${a.outcome}` : " started"}`);
     for (const f of item.failures || []) add(f.at, "failure", `${f.stage}${f.check ? ` (${f.check})` : ""}: ${f.text}`);
-    for (const l of getIssueLogs(n, 600) as Array<Record<string, any>>) {
-      if (l.level === "warn" || l.level === "error" || /claim|gate|pr_|block|checkpoint|stop|driver|requeue|merge|deploy|retry|split|decision|progress/i.test(String(l.event || ""))) {
-        add(l.ts, `log:${l.level || "info"}`, `${l.event}${l.driver ? ` · ${l.driver}` : ""}${l.reason ? ` · ${l.reason}` : ""}${l.error ? ` · ${l.error}` : ""}`);
-      }
+    // The durable event log: stage changes, factory actions on GitHub, warnings and errors (kept 90 days).
+    for (const e of state.listEvents(repoFull, n, 400)) {
+      const d = e.data || {};
+      if (e.type === "comment") continue; // the comments themselves are listed below
+      if (e.type === "stage") add(e.at, "stage", `${d.from || "?"} → ${d.to}${d.reason ? ` (${d.reason})` : ""}`);
+      else if (e.type === "log") add(e.at, `log:${d.level || "info"}`, `${d.event}${d.driver ? ` · ${d.driver}` : ""}${d.reason ? ` · ${d.reason}` : ""}${d.error ? ` · ${d.error}` : ""}`);
+      else if (e.type === "labels") add(e.at, "labels", `${(d.add || []).map((l: string) => `+${l}`).join(" ")} ${(d.remove || []).map((l: string) => `-${l}`).join(" ")}`.trim());
+      else add(e.at, e.type, d.number ? `PR #${d.number}` : d.heading || "");
     }
     for (const cm of await fetchIssueComments(repoConfig.owner, repoConfig.name, n, 30).catch(() => [])) add(cm.createdAt, "comment", (cm.body || "").split("\n").find((x: string) => x.trim()) || "");
     if (item.mergedAt) add(item.mergedAt, "merged", `PR #${item.prNumber} merged`);
@@ -344,8 +348,12 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
       prompt: renderPrompt("owner-suggestion", { REPO: repoFull, ISSUE_NUMBER: n, CONTEXT: ctx.markdown }),
       worktreePath: base,
       baseRepoPath: base,
+      driverOrder: helperDriverOrder(config),
     });
-    if (!res.ok) return c.json({ error: res.rateLimited ? "All CLIs are rate-limited right now; try again later." : "The suggestion run failed; try again." }, 503);
+    if (!res.ok) {
+      const why = driverAvailability(getSharedStateStore(), helperDriverOrder(config));
+      return c.json({ error: `${res.rateLimited ? "No CLI could take the request" : "The suggestion run failed"} (${why}). Try again, or re-check the CLIs in Subscriptions.` }, 503);
+    }
     const data = parseSuggestion(extractFinalJson(res.stdout));
     suggestions.set(key, { at: Date.now(), data });
     return c.json(data);

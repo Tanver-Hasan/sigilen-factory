@@ -1,9 +1,29 @@
 import crypto from "node:crypto";
 import { runCmd, runCmdOrThrow } from "./exec.mjs";
+
+// Dry run (FACTORY_DRY_RUN=true, used to replay past issues): every GitHub write becomes a recorded no-op;
+// reads still happen. GraphQL counts as a write only for mutations.
+export const dryRunActions = [];
+const MUTATING_CLI = /^(issue (comment|edit|close|create|reopen|lock)|pr (create|merge|close|edit|ready|comment|review|reopen)|label (create|edit|delete)|run (rerun|cancel))$/;
+export function isGhMutation(args = []) {
+  if (MUTATING_CLI.test(`${args[0]} ${args[1]}`)) return true;
+  if (args[0] !== "api") return false;
+  if (args[1] === "graphql") return args.some((a) => /\bmutation\b/.test(String(a)));
+  const x = args.indexOf("-X");
+  const method = x >= 0 ? String(args[x + 1] || "").toUpperCase() : args.some((a) => a === "-f" || a === "-F" || a === "--input" || a === "--field" || a === "--raw-field") ? "POST" : "GET";
+  return method !== "GET";
+}
+async function ghRun(cmd, args, opts) {
+  if (process.env.FACTORY_DRY_RUN === "true" && cmd === "gh" && isGhMutation(args)) {
+    dryRunActions.push(args.slice(0, 3).join(" "));
+    return { code: 0, stdout: args[0] === "pr" && args[1] === "create" ? "https://github.com/dry-run/dry-run/pull/0" : "", stderr: "" };
+  }
+  return runCmdOrThrow(cmd, args, opts);
+}
 import { withRetry } from "./resilience.mjs";
 
 /** Idempotent `gh` reads retry transient failures (network, 5xx, rate limits) with backoff. */
-const ghRead = (args, options) => withRetry(() => runCmdOrThrow("gh", args, options));
+const ghRead = (args, options) => withRetry(() => ghRun("gh", args, options));
 
 const FACTORY_LABEL_SPECS = [
   { name: "factory:queued", color: "0e8a16", description: "Queued for VerifyX software factory" },
@@ -41,7 +61,7 @@ async function ghGraphql(query, variables = {}) {
   const isQuery = !/^\s*mutation\b/.test(query);
   const { stdout } = isQuery
     ? await ghRead(args, { timeoutMs: 60_000 })
-    : await runCmdOrThrow("gh", args, { timeoutMs: 60_000 });
+    : await ghRun("gh", args, { timeoutMs: 60_000 });
   const parsed = JSON.parse(stdout);
   if (parsed.errors?.length) {
     throw new Error(`GitHub GraphQL error: ${parsed.errors.map((e) => e.message).join("; ")}`);
@@ -222,7 +242,7 @@ export async function fetchIssueStates(owner, name, issueNumbers) {
 
 export async function ensureFactoryLabels(owner, name) {
   for (const spec of FACTORY_LABEL_SPECS) {
-    await runCmdOrThrow(
+    await ghRun(
       "gh",
       [
         "label",
@@ -248,11 +268,12 @@ export async function ensureFactoryLabels(owner, name) {
  * @param {{ add?: string[], remove?: string[] }} labels
  */
 export async function editIssueLabels(owner, name, issueNumber, { add = [], remove = [] }) {
+  reportAction(owner, name, issueNumber, "labels", { add, remove });
   const args = ["issue", "edit", String(issueNumber), "-R", `${owner}/${name}`];
   for (const l of add) args.push("--add-label", l);
   for (const l of remove) args.push("--remove-label", l);
   if (add.length === 0 && remove.length === 0) return;
-  await runCmdOrThrow("gh", args, { timeoutMs: 30_000 });
+  await ghRun("gh", args, { timeoutMs: 30_000 });
 }
 
 export async function fetchOpenEpics(owner, name) {
@@ -365,7 +386,7 @@ export async function fetchRepoIssuesSnapshot(owner, name, { maxOpen = 100, maxC
 }
 
 export async function fetchIssueComments(owner, name, issueNumber, limit = 15) {
-  const { stdout } = await runCmdOrThrow(
+  const { stdout } = await ghRun(
     "gh",
     ["issue", "view", String(issueNumber), "-R", `${owner}/${name}`, "--json", "comments"],
     { timeoutMs: 30_000 }
@@ -382,13 +403,33 @@ export async function fetchIssueComments(owner, name, issueNumber, limit = 15) {
 
 const recentComments = new Map();
 
-export async function commentOnIssue(owner, name, issueNumber, body) {
+// Every GitHub action the factory takes is reported to a sink (the app records it in the issue's event log).
+let actionSink = null;
+export function setActionSink(fn) {
+  actionSink = fn;
+}
+const reportAction = (owner, name, issue, type, data) => {
+  try {
+    if (actionSink && issue) actionSink({ repo: `${owner}/${name}`, issue: Number(issue), type, data });
+  } catch {
+    // never fatal
+  }
+};
+
+/** Hidden marker on every factory comment: tells factory comments from the owner's, whatever account posts them. */
+export const FACTORY_MARKER = "<!-- verifyx-factory -->";
+export const isFactoryComment = (comment) =>
+  String(comment?.body || "").includes(FACTORY_MARKER) || /\[bot\]$/.test(String(comment?.author || ""));
+
+export async function commentOnIssue(owner, name, issueNumber, rawBody) {
+  const body = String(rawBody).includes(FACTORY_MARKER) ? String(rawBody) : `${rawBody}\n\n${FACTORY_MARKER}`;
   // The same comment on the same issue within 10 minutes is a duplicate (overlapping runs, retries).
   const key = `${owner}/${name}#${issueNumber}:${crypto.createHash("sha1").update(String(body)).digest("hex")}`;
   if (Date.now() - (recentComments.get(key) || 0) < 10 * 60_000) return;
   recentComments.set(key, Date.now());
+  reportAction(owner, name, issueNumber, "comment", { heading: String(rawBody).split("\n").find((l) => l.trim())?.slice(0, 160) || "" });
   if (recentComments.size > 1000) recentComments.delete(recentComments.keys().next().value);
-  await runCmdOrThrow(
+  await ghRun(
     "gh",
     ["issue", "comment", String(issueNumber), "-R", `${owner}/${name}`, "--body", body],
     { timeoutMs: 30_000 }
@@ -396,9 +437,10 @@ export async function commentOnIssue(owner, name, issueNumber, body) {
 }
 
 export async function closeIssue(owner, name, issueNumber, comment = "") {
+  reportAction(owner, name, issueNumber, "closed", { heading: String(comment).split("\n").find((l) => l.trim())?.slice(0, 160) || "" });
   const args = ["issue", "close", String(issueNumber), "-R", `${owner}/${name}`];
-  if (comment) args.push("--comment", comment);
-  await runCmdOrThrow("gh", args, { timeoutMs: 30_000 });
+  if (comment) args.push("--comment", String(comment).includes(FACTORY_MARKER) ? comment : `${comment}\n\n${FACTORY_MARKER}`);
+  await ghRun("gh", args, { timeoutMs: 30_000 });
 }
 
 const recentIssues = [];
@@ -434,7 +476,7 @@ export async function createIssue(owner, name, { title, body, labels = [] }) {
   for (const l of labels) {
     if (l) args.push("--label", l);
   }
-  const { stdout } = await runCmdOrThrow("gh", args, { timeoutMs: 45_000 });
+  const { stdout } = await ghRun("gh", args, { timeoutMs: 45_000 });
   const url = stdout.trim().split("\n").pop();
   const match = url.match(/\/issues\/(\d+)/);
   const number = match ? Number.parseInt(match[1], 10) : null;
@@ -446,19 +488,19 @@ export async function createIssue(owner, name, { title, body, labels = [] }) {
 export async function rerunFailedRuns(owner, name, headSha) {
   const { stdout } = await ghRead(["api", `repos/${owner}/${name}/actions/runs?head_sha=${headSha}&per_page=20`, "--jq", "[.workflow_runs[] | select(.conclusion == \"failure\") | .id]"], { timeoutMs: 30_000 });
   const ids = JSON.parse(stdout || "[]");
-  for (const id of ids.slice(0, 5)) await runCmdOrThrow("gh", ["run", "rerun", String(id), "--failed", "-R", `${owner}/${name}`], { timeoutMs: 30_000 }).catch(() => {});
+  for (const id of ids.slice(0, 5)) await ghRun("gh", ["run", "rerun", String(id), "--failed", "-R", `${owner}/${name}`], { timeoutMs: 30_000 }).catch(() => {});
   return ids.length;
 }
 
 export async function linkSubIssue(owner, name, parentNumber, childNumber) {
-  const { stdout } = await runCmdOrThrow(
+  const { stdout } = await ghRun(
     "gh",
     ["api", `repos/${owner}/${name}/issues/${childNumber}`, "--jq", ".id"],
     { timeoutMs: 20_000 }
   );
   const childId = Number.parseInt(stdout.trim(), 10);
   if (!Number.isFinite(childId)) return;
-  await runCmdOrThrow(
+  await ghRun(
     "gh",
     [
       "api",
@@ -476,7 +518,15 @@ export async function linkSubIssue(owner, name, parentNumber, childNumber) {
 
 /** @param {string} owner @param {string} name @param {{ base: string, head: string, title: string, body: string, draft?: boolean }} pr */
 export async function createPullRequest(owner, name, { base, head, title, body, draft = false }) {
-  const { stdout } = await runCmdOrThrow(
+  const existing = await runCmd("gh", ["pr", "list", "-R", `${owner}/${name}`, "--head", head, "--state", "open", "--json", "number,url", "--limit", "1"], { timeoutMs: 30_000 }).catch(() => null);
+  const found = existing?.code === 0 ? JSON.parse(existing.stdout || "[]")[0] : null;
+  if (found?.number) {
+    reportAction(owner, name, Number(String(head).match(/issue-(\d+)/)?.[1]), "pr_reused", { number: found.number });
+    const created = { number: found.number, url: found.url, reused: true };
+  reportAction(owner, name, Number(String(head).match(/issue-(\d+)/)?.[1]), "pr_created", { number: created.number, draft });
+  return created;
+  }
+  const { stdout } = await ghRun(
     "gh",
     [
       "pr",
@@ -635,7 +685,7 @@ export async function postPullRequestReview(owner, name, prNumber, { commitId, b
         body: comment.body,
       })),
   };
-  await runCmdOrThrow(
+  await ghRun(
     "gh",
     ["api", "--method", "POST", `repos/${owner}/${name}/pulls/${prNumber}/reviews`, "--input", "-"],
     { timeoutMs: 60_000, input: JSON.stringify(payload) }
@@ -664,11 +714,17 @@ export async function resolveReviewThread(threadId) {
   await ghGraphql(mutation, { threadId });
 }
 
-export async function mergePullRequest(owner, name, prNumber, { method = "squash", deleteBranch = true }) {
+/**
+ * Merge a PR, or hand it to the branch's merge queue (`queue`): GitHub then tests it on top of main and the PRs
+ * ahead of it and merges it only if that passes, so main never receives a failing commit.
+ */
+export async function mergePullRequest(owner, name, prNumber, { method = "squash", deleteBranch = true, queue = false }) {
   const flag = method === "rebase" ? "--rebase" : method === "merge" ? "--merge" : "--squash";
   const args = ["pr", "merge", String(prNumber), "-R", `${owner}/${name}`, flag];
-  if (deleteBranch) args.push("--delete-branch");
-  await runCmdOrThrow("gh", args, { timeoutMs: 60_000 });
+  if (queue) args.push("--auto");
+  else if (deleteBranch) args.push("--delete-branch");
+  await ghRun("gh", args, { timeoutMs: 60_000 });
+  return { queued: Boolean(queue) };
 }
 
 /** One issue with the fields needed to update it in place. */
@@ -682,7 +738,7 @@ export async function fetchIssueForUpdate(owner, name, issueNumber) {
 
 /** Replace an issue's body (sent on stdin, so long bodies never hit argv limits). */
 export async function editIssueBody(owner, name, issueNumber, body) {
-  await runCmdOrThrow("gh", ["issue", "edit", String(issueNumber), "-R", `${owner}/${name}`, "--body-file", "-"], {
+  await ghRun("gh", ["issue", "edit", String(issueNumber), "-R", `${owner}/${name}`, "--body-file", "-"], {
     input: body,
     timeoutMs: 30_000,
   });
@@ -707,11 +763,11 @@ export async function listRecentlyMergedPrs(owner, name, { limit = 100 } = {}) {
 }
 
 export async function markPullRequestReady(owner, name, prNumber) {
-  await runCmdOrThrow("gh", ["pr", "ready", String(prNumber), "-R", `${owner}/${name}`], { timeoutMs: 30_000 });
+  await ghRun("gh", ["pr", "ready", String(prNumber), "-R", `${owner}/${name}`], { timeoutMs: 30_000 });
 }
 
 export async function editPullRequestBody(owner, name, prNumber, body) {
-  await runCmdOrThrow("gh", ["pr", "edit", String(prNumber), "-R", `${owner}/${name}`, "--body", body], {
+  await ghRun("gh", ["pr", "edit", String(prNumber), "-R", `${owner}/${name}`, "--body", body], {
     timeoutMs: 30_000,
   });
 }
@@ -720,7 +776,7 @@ export async function closePullRequest(owner, name, prNumber, comment = "", { de
   const args = ["pr", "close", String(prNumber), "-R", `${owner}/${name}`];
   if (comment) args.push("--comment", comment);
   if (deleteBranch) args.push("--delete-branch");
-  await runCmdOrThrow("gh", args, { timeoutMs: 30_000 });
+  await ghRun("gh", args, { timeoutMs: 30_000 });
 }
 
 /**
@@ -729,13 +785,13 @@ export async function closePullRequest(owner, name, prNumber, comment = "", { de
  */
 export async function enablePrAutoMerge(owner, name, prNumber, { method = "squash" } = {}) {
   const flag = method === "rebase" ? "--rebase" : method === "merge" ? "--merge" : "--squash";
-  await runCmdOrThrow("gh", ["pr", "merge", String(prNumber), "-R", `${owner}/${name}`, "--auto", flag], {
+  await ghRun("gh", ["pr", "merge", String(prNumber), "-R", `${owner}/${name}`, "--auto", flag], {
     timeoutMs: 60_000,
   });
 }
 
 export async function disablePrAutoMerge(owner, name, prNumber) {
-  await runCmdOrThrow("gh", ["pr", "merge", String(prNumber), "-R", `${owner}/${name}`, "--disable-auto"], {
+  await ghRun("gh", ["pr", "merge", String(prNumber), "-R", `${owner}/${name}`, "--disable-auto"], {
     timeoutMs: 30_000,
   });
 }
@@ -744,11 +800,11 @@ export async function disablePrAutoMerge(owner, name, prNumber) {
 export async function dispatchWorkflow(owner, name, workflow, { ref = "main", inputs = {} } = {}) {
   const args = ["workflow", "run", workflow, "-R", `${owner}/${name}`, "--ref", ref];
   for (const [key, value] of Object.entries(inputs)) args.push("-f", `${key}=${value}`);
-  await runCmdOrThrow("gh", args, { timeoutMs: 30_000 });
+  await ghRun("gh", args, { timeoutMs: 30_000 });
 }
 
 export async function updatePrBranch(owner, name, prNumber) {
-  await runCmdOrThrow(
+  await ghRun(
     "gh",
     ["pr", "update-branch", String(prNumber), "-R", `${owner}/${name}`],
     { timeoutMs: 60_000 }
@@ -782,7 +838,7 @@ export async function listOpenFactoryPrs(owner, name) {
 export async function fetchRunFailedLogsById(owner, name, runId) {
   if (!runId) return "";
   try {
-    const { stdout } = await runCmdOrThrow(
+    const { stdout } = await ghRun(
       "gh",
       ["run", "view", String(runId), "-R", `${owner}/${name}`, "--log-failed"],
       { timeoutMs: 30_000 }
@@ -795,7 +851,7 @@ export async function fetchRunFailedLogsById(owner, name, runId) {
 
 export async function rerunFailedWorkflow(owner, name, runId) {
   if (!runId) return false;
-  await runCmdOrThrow(
+  await ghRun(
     "gh",
     ["run", "rerun", String(runId), "-R", `${owner}/${name}`, "--failed"],
     { timeoutMs: 30_000 }
@@ -845,7 +901,7 @@ export function cleanCiLog(text) {
 export async function fetchFailedRunLogs(owner, name, headSha, { extract = (text) => text.slice(-4000) } = {}) {
   if (!headSha) return "";
   try {
-    const { stdout } = await runCmdOrThrow(
+    const { stdout } = await ghRun(
       "gh",
       ["api", `repos/${owner}/${name}/actions/runs?head_sha=${encodeURIComponent(headSha)}&per_page=10`],
       { timeoutMs: 30_000 }
@@ -855,7 +911,7 @@ export async function fetchFailedRunLogs(owner, name, headSha, { extract = (text
     );
     const chunks = [];
     for (const run of failedRuns.slice(0, 3)) {
-      const jobsRes = await runCmdOrThrow("gh", ["api", `repos/${owner}/${name}/actions/runs/${run.id}/jobs?per_page=50`], { timeoutMs: 30_000 });
+      const jobsRes = await ghRun("gh", ["api", `repos/${owner}/${name}/actions/runs/${run.id}/jobs?per_page=50`], { timeoutMs: 30_000 });
       const jobs = (JSON.parse(jobsRes.stdout || "{}").jobs ?? []).filter(
         (j) => ["failure", "timed_out"].includes(String(j.conclusion)) && !IGNORED_CI_JOBS.test(String(j.name || ""))
       );
@@ -880,5 +936,5 @@ export async function fetchFailedRunLogs(owner, name, headSha, { extract = (text
 export async function setCommitStatus(owner, name, sha, { state, context, description = "", targetUrl = "" }) {
   const args = ["api", "-X", "POST", `repos/${owner}/${name}/statuses/${sha}`, "-f", `state=${state}`, "-f", `context=${context}`, "-f", `description=${String(description).slice(0, 140)}`];
   if (targetUrl) args.push("-f", `target_url=${targetUrl}`);
-  await runCmdOrThrow("gh", args, { timeoutMs: 30_000 });
+  await ghRun("gh", args, { timeoutMs: 30_000 });
 }

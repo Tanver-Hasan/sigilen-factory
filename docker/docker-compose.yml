@@ -1,4 +1,13 @@
 services:
+  # Opt-in egress allowlist for workers: docker compose --profile egress up -d, then set
+  # FACTORY_WORKER_NETWORK=factory-egress and FACTORY_EGRESS_PROXY=http://egress-proxy:8888 in .env.
+  egress-proxy:
+    profiles: ["egress"]
+    build:
+      context: ./egress-proxy
+    restart: unless-stopped
+    networks: [default, factory-egress]
+
   # Build the ephemeral worker image (used by Flue tools via `docker run`).
   # Also doubles as a one-time interactive shell to authenticate Claude Code & Cursor CLI
   # into the persistent `verifyx-factory-agent-auth` volume:
@@ -78,3 +87,8 @@ volumes:
     name: verifyx-factory-state
   verifyx-factory-build-cache:
     name: verifyx-factory-build-cache
+
+networks:
+  default: {}
+  factory-egress:
+    internal: true

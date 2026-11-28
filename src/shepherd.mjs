@@ -1371,10 +1371,17 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
         }
       }
 
-      await mergePullRequest(repoConfig.owner, repoConfig.name, pr.number, {
+      const mergeRes = await mergePullRequest(repoConfig.owner, repoConfig.name, pr.number, {
         method: config.mergePolicy.mergeMethod,
         deleteBranch: config.mergePolicy.deleteBranch,
+        queue: Boolean(repoConfig.mergeQueue),
       });
+      // In the merge queue: GitHub merges it once it passes on top of main; the merge is picked up below.
+      if (mergeRes?.queued && issueNumber) {
+        state.upsertItem(repoFull, issueNumber, { stage: "merge_queued", prNumber: pr.number });
+        outcomes.push({ pr: pr.number, issue: issueNumber, action: "merge_queued" });
+        continue;
+      }
       if (issueNumber) {
         await editIssueLabels(repoConfig.owner, repoConfig.name, issueNumber, {
           remove: [config.labels.inProgress, config.labels.readyForReview],
@@ -1423,7 +1430,7 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
   for (const item of repoItems) {
     if (
       // Blocked PRs too: when the owner merges or closes one, it must stop counting as open work.
-      (item.stage === "pr_open" || item.stage === "ready_for_review" || item.stage === "blocked") &&
+      (item.stage === "pr_open" || item.stage === "ready_for_review" || item.stage === "blocked" || item.stage === "merge_queued") &&
       item.prNumber &&
       !openPrNumbers.has(item.prNumber)
     ) {

@@ -65,10 +65,11 @@ test("a subscription quota cooldown stays rate limited until the reopen probe", 
     devin: { status: "rate_limited", detail: "Weekly quota reached." },
     claude: { status: "auth_error", detail: "login" },
   };
+  // Past-due cooldowns are dropped, but neither CLI is marked usable: a probe or a successful run must confirm it
+  // (flipping straight back to "ready" re-claimed work every few seconds and paused again; see f788f6e).
   const expired = store.pruneExpiredCooldowns(Date.parse("2026-11-26T22:00:00.000Z"));
-  assert.deepEqual(expired, ["claude"]);
+  assert.deepEqual(expired.sort(), ["claude", "devin"]);
   assert.equal(store.data.driverHealth.devin.status, "rate_limited");
-  assert.equal(store.data.driverCooldowns.devin.reason, "subscription_rate_limit");
-  assert.equal(store.data.driverHealth.claude.status, "ready");
+  assert.equal(store.data.driverHealth.claude.status, "auth_error");
   fs.rmSync(dir, { recursive: true, force: true });
 });

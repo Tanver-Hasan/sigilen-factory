@@ -54,6 +54,9 @@ import { coordinateQueue, coordinatorStatus, hasResearchProposal, readyToQueue }
 import { mergeAnyway } from "./merge-override.mjs";
 import { registerOps } from "./ops-routes.ts";
 import { isOn } from "./switches.mjs";
+import { startAppIdentity } from "./github-app.mjs";
+import { setActionSink } from "./github.mjs";
+import { setIssueLogSink } from "./logger.mjs";
 import { sendFactoryAlert } from "./alerts.mjs";
 import { fetchIssueComments, fetchOpenIssuesByLabel, fetchPrDetails, fetchSingleIssue } from "./github.mjs";
 import { backupState, buildInbox, checkCredentials, createWatchdog, digestText, runSelfTest, weeklyReport } from "./ops.mjs";
@@ -169,6 +172,15 @@ observe((event) => {
 });
 
 const app = new Hono();
+// The factory's own GitHub identity, when a GitHub App is configured (otherwise GH_TOKEN as before).
+startAppIdentity({ logger });
+// Durable per-issue event log: every factory action on GitHub and every warning/error of an issue's pipeline.
+setActionSink((e: { repo: string; issue: number; type: string; data: Record<string, unknown> }) => getSharedStateStore().recordEvent(e.repo, e.issue, e.type, e.data));
+setIssueLogSink((record: Record<string, any>) => {
+  if (!record.issue || !(record.level === "warn" || record.level === "error" || /claim|gate|pr_|block|checkpoint|stopped|driver_|requeue|merge|deploy|split|decision|already_running/i.test(String(record.event || "")))) return;
+  const repo = record.repo || `${getRepoConfig(loadConfig(), getFocusTarget().repo).owner}/${getRepoConfig(loadConfig(), getFocusTarget().repo).name}`;
+  getSharedStateStore().recordEvent(repo, Number(record.issue), "log", { level: record.level, event: record.event, driver: record.driver, reason: record.reason, error: record.error });
+});
 // Owner actions (approve, close, defer, merge anyway, decide, bulk) change what waits in "Needs you": re-read it.
 let invalidateInboxRef: () => void = () => {};
 for (const route of ["/api/issues/*", "/api/inbox/*"]) {

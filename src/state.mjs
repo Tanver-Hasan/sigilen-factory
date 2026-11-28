@@ -72,7 +72,22 @@ export class StateStore {
       CREATE INDEX IF NOT EXISTS items_stage ON items (stage);
       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS webhook_deliveries (id TEXT PRIMARY KEY, received_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS issue_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        repo TEXT NOT NULL,
+        issue_number INTEGER NOT NULL,
+        at TEXT NOT NULL,
+        type TEXT NOT NULL,
+        data TEXT
+      );
+      CREATE INDEX IF NOT EXISTS issue_events_issue ON issue_events (repo, issue_number, id);
+      CREATE TABLE IF NOT EXISTS issue_leases (key TEXT PRIMARY KEY, holder TEXT NOT NULL, expires_at TEXT NOT NULL);
     `);
+    this.eventSql = {
+      insert: this.db.prepare("INSERT INTO issue_events (repo, issue_number, at, type, data) VALUES (?, ?, ?, ?, ?)"),
+      list: this.db.prepare("SELECT at, type, data FROM issue_events WHERE repo = ? AND issue_number = ? ORDER BY id DESC LIMIT ?"),
+      prune: this.db.prepare("DELETE FROM issue_events WHERE at < ?"),
+    };
     this.sql = {
       getItem: this.db.prepare("SELECT data FROM items WHERE key = ?"),
       allItems: this.db.prepare("SELECT key, data FROM items"),
@@ -214,10 +229,54 @@ export class StateStore {
           };
       const merged = { ...prev, ...patch, updatedAt: new Date().toISOString() };
       this._writeItem(key, merged);
+      // Every stage transition goes into the issue's durable event log (the timeline survives restarts).
+      if (patch.stage && patch.stage !== prev.stage) {
+        this.eventSql.insert.run(repoFull, Number(issueNumber), merged.updatedAt, "stage", JSON.stringify({ from: prev.stage, to: patch.stage, ...(merged.reason ? { reason: String(merged.reason).slice(0, 400) } : {}) }));
+      }
       return merged;
     });
     this.data.items[key] = next;
     return next;
+  }
+
+  /**
+   * Lease an issue for one worker (another process or machine sharing this database sees it as taken until it is
+   * released or expires). Returns true when this holder now has it.
+   */
+  acquireLease(repoFull, issueNumber, holder, ttlMs = 2 * 3_600_000) {
+    const key = this.itemKey(repoFull, issueNumber);
+    return this._transaction(() => {
+      const row = this.db.prepare("SELECT holder, expires_at FROM issue_leases WHERE key = ?").get(key);
+      if (row && row.holder !== holder && Date.parse(String(row.expires_at)) > Date.now()) return false;
+      this.db.prepare("INSERT INTO issue_leases (key, holder, expires_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET holder = excluded.holder, expires_at = excluded.expires_at").run(key, holder, new Date(Date.now() + ttlMs).toISOString());
+      return true;
+    });
+  }
+
+  releaseLease(repoFull, issueNumber, holder) {
+    this.db.prepare("DELETE FROM issue_leases WHERE key = ? AND holder = ?").run(this.itemKey(repoFull, issueNumber), holder);
+  }
+
+  /** Append one event to an issue's durable log (stage changes are recorded automatically). */
+  recordEvent(repoFull, issueNumber, type, data = {}) {
+    try {
+      this.eventSql.insert.run(repoFull, Number(issueNumber), new Date().toISOString(), String(type), JSON.stringify(data ?? {}));
+    } catch {
+      // never fatal
+    }
+  }
+
+  /** An issue's events, oldest first. */
+  listEvents(repoFull, issueNumber, limit = 300) {
+    return this.eventSql.list
+      .all(repoFull, Number(issueNumber), limit)
+      .reverse()
+      .map((r) => ({ at: String(r.at), type: String(r.type), data: JSON.parse(String(r.data || "{}")) }));
+  }
+
+  /** Drop events older than `days` (default 90). */
+  pruneEvents(days = 90) {
+    this.eventSql.prune.run(new Date(Date.now() - days * 86_400_000).toISOString());
   }
 
   /**

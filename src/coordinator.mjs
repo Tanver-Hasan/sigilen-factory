@@ -1,9 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { renderPrompt } from "./config.mjs";
-import { invokeAgent } from "./drivers/index.mjs";
+import { helperDriverOrder, invokeAgent } from "./drivers/index.mjs";
 import { extractFinalJson } from "./gates.mjs";
-import { closeIssue, commentOnIssue, createIssue, editIssueBody, editIssueLabels, fetchIssueComments, fetchIssueForUpdate, fetchIssueStates, fetchOpenIssues, fetchOpenIssuesByLabel } from "./github.mjs";
+import { closeIssue, commentOnIssue, createIssue, editIssueBody, editIssueLabels, fetchIssueComments, fetchIssueForUpdate, fetchIssueStates, fetchOpenIssues, fetchOpenIssuesByLabel, isFactoryComment } from "./github.mjs";
 import { currentMainSha, ensureMainWorktree } from "./main-worktree.mjs";
 import { withDependencies } from "./orchestrator.mjs";
 import { isResearchTask, parseDependencies } from "./scheduler.mjs";
@@ -242,7 +242,7 @@ export async function coordinateQueue({ config, repoConfig, state, logger = null
     const batch = open.filter((i) => !(i.labels || []).some((l) => skipLabels.has(l)) && !parkedBy(i.labels || [], parked) && !fresh(i.number)).slice(0, Number(process.env.FACTORY_TRIAGE_BATCH) || 3);
     if (batch.length) {
       const tres = await agent({
-        config, state, logger, role: "verifier", tier: "fast", readOnly: true, worktreePath: main.path, baseRepoPath: main.basePath,
+        config, state, logger, role: "verifier", tier: "fast", readOnly: true, driverOrder: helperDriverOrder(config), worktreePath: main.path, baseRepoPath: main.basePath,
         prompt: renderPrompt("coordinator", { PROTECTED_PATHS: (repoConfig.forbiddenGatePaths || []).join(", ") || "none extra", REPO: repoFull, BRANCH: repoConfig.defaultBranch || "main", MAIN_SHA: main.sha.slice(0, 9), ISSUES: batch.map((i) => `### #${i.number}: ${i.title}\n${String(i.body || "").slice(0, 2500)}`).join("\n\n"), OPEN_ISSUES: open.map((i) => `- #${i.number} — ${i.title}`).slice(0, 150).join("\n") }),
       });
       if (tres.ok) {
@@ -294,13 +294,13 @@ export async function readOwnerDecisions({ config, repoConfig, store, agent, api
     if (batch.length >= limit) break;
     if (parkedBy(issue.labels || [], parked)) continue;
     const comments = (await api.fetchIssueComments(repoConfig.owner, repoConfig.name, issue.number, 10).catch(() => [])) || [];
-    const owner = [...comments].reverse().find((x) => x.body?.trim() && !FACTORY_COMMENT.test(x.body.trim()));
+    const owner = [...comments].reverse().find((x) => x.body?.trim() && !isFactoryComment(x) && !FACTORY_COMMENT.test(x.body.trim()));
     if (!owner || seen[`${repoFull}#${issue.number}`] === owner.createdAt) continue;
     batch.push({ issue, comment: owner });
   }
   if (!batch.length) return [];
   const res = await agent({
-    config, state, logger, role: "verifier", tier: "fast", readOnly: true, worktreePath: config.runtime.reposDir, baseRepoPath: config.runtime.reposDir,
+    config, state, logger, role: "verifier", tier: "fast", readOnly: true, driverOrder: helperDriverOrder(config), worktreePath: config.runtime.reposDir, baseRepoPath: config.runtime.reposDir,
     prompt: renderPrompt("owner-decisions", { REPO: repoFull, ISSUES: batch.map((b) => `### #${b.issue.number}: ${b.issue.title}\nOwner's latest comment (${b.comment.createdAt}):\n${String(b.comment.body).slice(0, 1500)}`).join("\n\n") }),
   });
   if (!res.ok) return [];

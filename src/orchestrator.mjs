@@ -1,3 +1,5 @@
+import os from "node:os";
+import { ensureWarmWorktrees } from "./worktree.mjs";
 import { failureSummary, recordFailure, shouldStop } from "./fingerprints.mjs";
 import { parkedLabelsFor } from "./parking.mjs";
 import { deleteCheckpoint, restoreCheckpoint, saveCheckpoint } from "./checkpoint.mjs";
@@ -262,11 +264,22 @@ export async function processSingleIssue(args) {
     args.logger?.warn?.("issue_already_running", { issue: args.issue.number });
     return { status: "already_running", issue: args.issue.number };
   }
+  // A lease in the shared state database, so a second process or machine never works the same issue.
+  const holder = `${os.hostname()}:${process.pid}`;
+  const repoFull = `${args.repoConfig.owner}/${args.repoConfig.name}`;
+  if (args.state?.acquireLease && !args.state.acquireLease(repoFull, args.issue.number, holder)) {
+    args.logger?.warn?.("issue_leased_elsewhere", { issue: args.issue.number });
+    return { status: "already_running", issue: args.issue.number };
+  }
+  const renew = args.state?.acquireLease ? setInterval(() => args.state.acquireLease(repoFull, args.issue.number, holder), 30 * 60_000) : null;
+  renew?.unref?.();
   ISSUE_LOCKS.add(key);
   try {
     return await processSingleIssueUnlocked(args);
   } finally {
     ISSUE_LOCKS.delete(key);
+    if (renew) clearInterval(renew);
+    args.state?.releaseLease?.(repoFull, args.issue.number, holder);
   }
 }
 
@@ -1063,6 +1076,8 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
       "### Summary",
       implJson?.summary || "Implemented per issue specification.",
       "",
+      formatEvidence(gateA, gateB),
+      "",
       "### Gate A: Deterministic Local Verification",
       formatGateASummary(gateA),
       "",
@@ -1154,7 +1169,7 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
 }
 
 /** Stages where an issue's PR is still open or its merge is not yet deployed. */
-export const OPEN_PR_STAGES = new Set(["pr_open", "ready_for_review", "merged", "monitoring_deploy"]);
+export const OPEN_PR_STAGES = new Set(["pr_open", "ready_for_review", "merge_queued", "merged", "monitoring_deploy"]);
 
 export function openPrWorkItems(state, repoFull) {
   // A blocked issue whose PR is still open is still open work: it waits for a human, and new
@@ -1935,6 +1950,18 @@ export async function runFactoryPass({
     logger.warn("factory_pausing_all_drivers_rate_limited");
   }
 
+  // Keep a pre-warmed checkout of main ready for the next issue (in the background).
+  if (process.env.FACTORY_WARM_POOL !== "0") {
+    void ensureWarmWorktrees({
+      reposDir: config.runtime.reposDir,
+      worktreesDir: config.runtime.worktreesDir,
+      repoConfig,
+      install: repoConfig.installCmd
+        ? async (dir) => (await runInSandbox({ runtime: config.runtime, worktreePath: dir, baseRepoPath: path.join(config.runtime.reposDir, repoConfig.name), shellCmd: repoConfig.installCmd, timeoutMs: 15 * 60_000 }).catch(() => ({ code: 1 }))).code === 0
+        : null,
+    }).catch((err) => logger.warn("warm_pool_failed", { error: err instanceof Error ? err.message : String(err) }));
+  }
+
   return { shepherdOutcomes, results, hitRateLimit: Boolean(hitRateLimit) };
 }
 
@@ -2136,4 +2163,21 @@ export async function releaseStaleClaims({ config, repoConfig, state, logger = n
   }
   if (released.length) logger?.info?.("stale_claims_released", { repo: repoFull, released });
   return released;
+}
+
+/** What this PR has proven, as a checklist reviewers can trust at a glance (details follow in the sections below). */
+export function formatEvidence(gateA, gateB) {
+  const results = gateA?.results || [];
+  const lines = results.filter((r) => r.passed).map((r) => {
+    const flake = r.name === "affected-test" ? String(r.output || "").match(/Changed tests passed (\d+)\/(\d+) runs/) : null;
+    return `- [x] ${r.name}${flake ? ` (changed tests passed ${flake[1]}/${flake[2]} runs)` : ""}`;
+  });
+  const failed = results.filter((r) => !r.passed).map((r) => `- [ ] ${r.name}`);
+  const v = gateB?.verdict;
+  if (v) {
+    const met = (v.criteria || []).filter((c) => c.met || c.passed).length;
+    lines.push(`- [${v.passed ? "x" : " "}] independent review (Gate B)${v.criteria?.length ? `: ${met}/${v.criteria.length} criteria met` : ""}`);
+  }
+  lines.push("- [x] secret and supply-chain scan of the diff");
+  return ["### Evidence", ...lines, ...failed].join("\n");
 }

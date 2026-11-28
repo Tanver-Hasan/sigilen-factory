@@ -5,6 +5,12 @@ const recentLogs = [];
 const issueLogs = new Map();
 
 /** The latest log events for one issue's pipeline (kept separately from the shared buffer). */
+let issueLogSink = null;
+/** Receives every issue-scoped log record (the app persists the important ones in the issue's event log). */
+export function setIssueLogSink(fn) {
+  issueLogSink = fn;
+}
+
 export function getIssueLogs(issue, limit = 400) {
   return (issueLogs.get(String(issue)) || []).slice(-Math.max(1, Math.min(Number(limit) || 400, 600)));
 }
@@ -59,6 +65,11 @@ export function createLogger(baseFields = {}) {
       }
       list.push(record);
       if (list.length > 600) list.splice(0, list.length - 600);
+      try {
+        issueLogSink?.(record);
+      } catch {
+        // never fatal
+      }
     }
     if (recentLogs.length > MAX_LOG_ENTRIES) {
       recentLogs.splice(0, recentLogs.length - MAX_LOG_ENTRIES);

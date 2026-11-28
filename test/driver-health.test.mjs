@@ -132,3 +132,28 @@ test("one run per issue at a time, and the same comment is not posted twice", as
   await first;
   assert.deepEqual(second, { status: "already_running", issue: 77 });
 });
+
+test("a healthy CLI whose answer talks about rate limits or 401s is not paused as rate-limited or logged out", async () => {
+  const { isRateLimitError, isAuthOrCreditError } = await import("../src/drivers/index.mjs");
+  const answer = [
+    '{"type":"assistant","message":{"content":[{"type":"text","text":"#1139 caps traffic per tenant; over the cap the dispatcher returns 429 Too Many Requests. #1153: the per-IP limit (10 per minute) returns 401 Unauthorized after the limit reached."}]}}',
+    '{"type":"result","subtype":"success","is_error":false,"result":"rate limit and quota exceeded handling summarised"}',
+  ].join("\n");
+  assert.equal(isRateLimitError({ code: 1, stdout: answer, stderr: "" }), false, "model output is not a CLI rate limit");
+  assert.equal(isAuthOrCreditError({ code: 1, stdout: answer, stderr: "" }), false, "model output is not a login failure");
+  assert.equal(isRateLimitError({ code: 1, stdout: answer, stderr: "Error: You've hit your usage limit. Try again at 3pm." }), true, "the CLI's own error still counts");
+  assert.equal(isRateLimitError({ code: 1, stdout: "You've hit your usage limit", stderr: "" }), true, "a short plain-text CLI message still counts");
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vf-false-rl-"));
+  const state = new StateStore(path.join(dir, "state.json"));
+  try {
+    const config = loadConfig();
+    config.runtime.verifierDriver = "cursor";
+    config.runtime.verifierFailover = "claude";
+    await invokeAgent({ config, state, role: "verifier", readOnly: true, prompt: "x", worktreePath: dir, baseRepoPath: dir, sandboxRunner: async () => ({ code: 1, stdout: answer, stderr: "" }) });
+    assert.equal(state.isDriverCoolingDown("cursor"), false, "cursor is not put on a rate-limit cooldown");
+  } finally {
+    state.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

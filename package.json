@@ -23,7 +23,8 @@
     "status": "node src/cli.mjs status",
     "labels:sync": "node src/cli.mjs labels",
     "smoke": "node --test test/e2e-pipeline.test.mjs test/wip-limit.test.mjs test/delivery-speed.test.mjs test/regressions.test.mjs",
-    "e2e:sandbox": "node scripts/e2e-sandbox.mjs"
+    "e2e:sandbox": "node scripts/e2e-sandbox.mjs",
+    "eval:replay": "node scripts/eval-replay.mjs"
   },
   "dependencies": {
     "@earendil-works/pi-ai": "1.6.1",

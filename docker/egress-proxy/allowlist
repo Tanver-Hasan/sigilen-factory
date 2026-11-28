@@ -1,0 +1,15 @@
+# Hosts the worker containers may reach (agent CLIs, package registries, GitHub, Cloudflare). One regex per line.
+(^|\.)anthropic\.com$
+(^|\.)claude\.ai$
+(^|\.)cursor\.sh$
+(^|\.)cursor\.com$
+(^|\.)googleapis\.com$
+(^|\.)google\.com$
+(^|\.)devin\.ai$
+(^|\.)npmjs\.org$
+(^|\.)yarnpkg\.com$
+(^|\.)nodejs\.org$
+(^|\.)github\.com$
+(^|\.)githubusercontent\.com$
+(^|\.)api\.cloudflare\.com$
+(^|\.)semgrep\.dev$

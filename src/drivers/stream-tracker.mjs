@@ -289,6 +289,8 @@ export function createWorkerStreamTracker({
   let resultError = null;
   let rateLimitRejected = null;
   let rateLimitWarning = null;
+  let apiError = null;
+  let lastApiRetry = null;
   const textFragments = [];
   // Text arrives as whole blocks (Claude) or as token deltas (Cursor, Antigravity). Consecutive deltas extend
   // one segment (tokens carry their own spaces); segments are joined with blank lines and logged once each,
@@ -360,6 +362,12 @@ export function createWorkerStreamTracker({
     }
     if (evt.type === "result" && (evt.is_error === true || /^error/i.test(String(evt.subtype || "")))) {
       resultError = String(evt.error || evt.result || evt.subtype || "CLI reported an error result").slice(0, 600);
+      // Structured API error fields (Claude Code): status, typed kind and server error code.
+      apiError = { status: Number(evt.api_error_status) || null, kind: evt.api_error || null, code: evt.api_error_code || null, subtype: evt.subtype || null };
+    }
+    // The CLI is retrying an API call itself (it is waiting, not stuck); remember why.
+    if (evt.type === "system" && evt.subtype === "api_retry") {
+      lastApiRetry = { error: evt.error || null, status: Number(evt.error_status) || null, attempt: Number(evt.attempt) || null };
     }
     if (evt.type === "result") {
       // Claude's end-of-run report: turns, tokens (incl. cache reads), duration, estimated cost.
@@ -629,7 +637,7 @@ export function createWorkerStreamTracker({
     extractFinalText,
     getSessionId: () => sessionId,
     getResultMeta: () => resultMeta,
-    getRunSignals: () => ({ resultError, rateLimitRejected, rateLimitWarning }),
+    getRunSignals: () => ({ resultError, rateLimitRejected, rateLimitWarning, apiError, lastApiRetry }),
   };
 }
 
