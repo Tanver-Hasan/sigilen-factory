@@ -128,6 +128,20 @@ The workflow routes have no authentication of their own, so requests that came t
 refused. A CLI agent run is a process, not a stored conversation, so it cannot be re-attached after a crash; the
 checkpoint the next attempt resumes from plays that role.
 
+### Crash recovery and checks
+- **After a restart** the previous process's queue locks are released, so each interrupted step is delivered again and
+  its run continues (durable runs are kept, never cancelled; `FACTORY_DURABLE_CANCEL_ORPHANS=true` is an escape hatch).
+  Start-up resume leaves issues a durable run owns to the engine.
+- **The issue pipeline (v2)** has three steps: implement → Gate A (ends once Gate A passes; the draft PR is open) →
+  verify and publish (resumes at Gate B, reusing the Gate A result). A crash re-runs only the current step.
+- **Steps retry by kind:** network, GitHub 5xx and rate-limit errors back off and retry; every step's start, end and
+  failure appear on the issue timeline. Comments are never posted twice, even across a restart.
+- **Versioned workflows:** `workflows/versions.json` records each released workflow's structure; a test fails if it
+  changes under running runs. Add a new workflow (a V2) instead, keep the old one until its runs drain, then run
+  `node scripts/workflow-fingerprints.mjs --write`.
+- **`npm run chaos`** (works from PowerShell): starts a self-test run, kills the factory container mid-step, starts it
+  again and checks the run finishes with the step started at most twice and finished exactly once.
+
 ## Security
 
 Layers, in the order a change meets them:
@@ -135,11 +149,15 @@ Layers, in the order a change meets them:
 1. **Identity:** with a GitHub App configured (`FACTORY_GITHUB_APP_CLIENT_ID` or `_ID`, the private key, optional
    installation), the factory acts as `<app>[bot]` with tokens renewed every 45 minutes, so branch rules can keep it
    off `main`. Every factory comment carries a hidden marker, so your comments and the factory's are never confused.
-   A missing installation shows in **Needs you**.
+   A missing installation shows in **Needs you**. Autonomous workers get no GitHub token; agents that read GitHub
+   (Research & Plan) get a read-only token narrowed to the repository; only the orchestrator pushes, and only to
+   `factory/*` branches (never `main` or `master`), enforced in code as well as by branch protection.
 2. **Sandbox:** each agent run is a fresh container (`--cap-drop=ALL`, `no-new-privileges`, pids and memory
    limits, non-root). Optional egress allowlist: `docker compose --profile egress up -d`, then
    `FACTORY_WORKER_NETWORK=factory-egress` and `FACTORY_EGRESS_PROXY=http://egress-proxy:8888`.
-3. **Untrusted text:** hidden text in issues (a prompt-injection carrier) is stripped before agents see it.
+3. **Untrusted input:** hidden text in issues (a prompt-injection carrier) is stripped before agents see it; an
+   issue whose text contains a secret is blocked before any agent sees it; a `factory:queued` label from a webhook only
+   starts work when the person who added it may triage the repository.
 4. **Deterministic scans (0 tokens):** every diff, and every checkpoint before it leaves the sandbox, is scanned for
    secrets, keys and supply-chain changes (lifecycle scripts, registry or lockfile settings). Forbidden edits to CI
    and agent config files are reverted to `main`; changes that genuinely need them wait for your `tooling` label.
@@ -158,6 +176,9 @@ Layers, in the order a change meets them:
 - **CLI failures by kind:** classified from the CLI's structured signals and error output, never the model's answer:
   rate limit (pause until the reset), overload (short, growing pause), credits, login (alert), context window (fail
   over). A text-only limit pauses only on a second strike; a success closes the breaker.
+- **CI diagnosis before fixing:** runner or network failures in the CI log are re-run once; a failure that does not
+  reproduce locally is re-run as flaky; one that also fails on `main` opens a single P0 issue; only real code failures
+  go to the fixer. A Gate B reply without a valid verdict goes to the next verifier.
 - **Loops stop:** the same failure twice, or 8 failures, stops an issue with one summary for you
   (`FACTORY_SAME_FAILURE_LIMIT`, `FACTORY_ISSUE_ATTEMPT_BUDGET`).
 - **Retries start clean:** a branch that differs from `main` by more than `FACTORY_POLLUTED_DIFF_FILES` (150) files is
@@ -177,6 +198,22 @@ Layers, in the order a change meets them:
   VerifyX is a personal-account repository, so it stays off. CI already runs on factory drafts (VerifyX #1330).
 
 ---
+
+## Running on Windows (Docker Desktop)
+
+- **Memory for WSL2:** Docker Desktop runs in WSL2, which caps its memory. Give it enough for the parallel agent
+  containers (`FACTORY_CONCURRENCY` × `FACTORY_WORKER_MEMORY`, plus about 2 GB) in `%UserProfile%\.wslconfig`:
+  ```ini
+  [wsl2]
+  memory=24GB
+  processors=8
+  ```
+  then run `wsl --shutdown` and start Docker Desktop again. The factory warns at start-up when Docker has too little.
+- **Start on login:** enable "Start Docker Desktop when you sign in" (Docker Desktop settings → General);
+  `scripts\install-windows-tasks.ps1` then starts the factory and keeps it updated.
+- **Data lives in named volumes** (state, repositories, the workflow database), not Windows folders, so paths, case
+  and file permissions behave as on Linux; `.gitattributes` keeps scripts and Docker files on LF line endings.
+- **Health:** both containers have health checks; `npm run chaos` verifies crash recovery on your machine.
 
 ## Merge Policy (Fail Closed)
 

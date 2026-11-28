@@ -56,6 +56,13 @@ services:
     depends_on:
       workflow-postgres:
         condition: service_healthy
+    # Docker marks the factory unhealthy when the server stops answering (process up but hung).
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/readyz').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
     env_file:
       - path: ../.env
         required: false

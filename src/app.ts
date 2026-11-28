@@ -213,6 +213,23 @@ for (const route of ["/api/issues/*", "/api/inbox/*"]) {
 // Durable workflows (Workflow SDK): the SDK's internal routes, its worker, and one decision run per waiting issue.
 mountDurableRoutes(app);
 mountDurableAdminRoutes(app);
+// Windows / Docker Desktop: WSL2 caps the memory Docker can use. Warn once at start-up when it cannot fit the
+// configured number of parallel agent containers (FACTORY_WORKER_MEMORY each, plus room for the factory itself).
+setTimeout(async () => {
+  const info = await runCmd("docker", ["info", "--format", "{{.MemTotal}}"], { timeoutMs: 20_000 }).catch(() => null);
+  const total = Number(String(info?.stdout || "").trim());
+  if (!info || info.code !== 0 || !Number.isFinite(total) || total <= 0) return;
+  const rc = loadConfig().runtime;
+  const per = String(rc.workerMemory || "8g").match(/^(\d+(?:\.\d+)?)\s*([gm])?/i);
+  const perBytes = per ? Number(per[1]) * (String(per[2] || "g").toLowerCase() === "m" ? 2 ** 20 : 2 ** 30) : 8 * 2 ** 30;
+  const needed = (Number(rc.concurrency) || 2) * perBytes + 2 * 2 ** 30;
+  if (total < needed) {
+    const gb = (b: number) => Math.round(b / 2 ** 30);
+    logger.warn("docker_memory_low", { dockerGb: gb(total), neededGb: gb(needed) });
+    void sendFactoryAlert({ event: "docker_memory_low", title: `Docker has ${gb(total)} GB; ${gb(needed)} GB is needed for ${rc.concurrency} parallel runs`, detail: "Raise WSL2's memory in %UserProfile%\\.wslconfig (memory=...) and restart Docker Desktop, or lower FACTORY_CONCURRENCY / FACTORY_WORKER_MEMORY." }).catch(() => {});
+  }
+}, 30_000).unref?.();
+
 // Stuck-stage alerts: an issue that stays in a factory-driven stage past its limit gets one alert and a timeline entry.
 const stuckAlerted = new Set<string>();
 new Cron("*/10 * * * *", { protect: true }, () => {
