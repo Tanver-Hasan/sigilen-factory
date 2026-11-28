@@ -124,7 +124,9 @@ export function classifyBlock(reason) {
 }
 
 /** A block the code did not cause (the factory's own failure): left out of model scores. */
-export const isFactoryBlock = (a) => a.outcome === "blocked" && a.blockClass === "factory";
+/** An attempt's block class and kind; attempts recorded before blocks were classified are classified from their reason. */
+export const blockOf = (a) => (a.blockClass ? { blockClass: a.blockClass, blockKind: a.blockKind || "unknown" } : a.blockedReason ? classifyBlock(a.blockedReason) : { blockClass: null, blockKind: null });
+export const isFactoryBlock = (a) => a.outcome === "blocked" && blockOf(a).blockClass === "factory";
 
 /** Record one agent CLI run against the issue's attempt (called for every invokeAgent run). */
 export function recordAgentRun(state, repo, issueNumber, { role, driver, model, ok, usage = null }) {
@@ -223,8 +225,8 @@ export function summarizeAttempts(attempts, { minRuns = 5 } = {}) {
     shipped: merged.length,
     blocked: attempts.filter((a) => a.outcome === "blocked").length,
     // Why runs blocked, so factory failures and code failures can be told apart.
-    blockedByKind: attempts.filter((a) => a.outcome === "blocked").reduce((m, a) => ((m[a.blockKind || "unrecorded"] = (m[a.blockKind || "unrecorded"] || 0) + 1), m), {}),
-    blockedByClass: attempts.filter((a) => a.outcome === "blocked").reduce((m, a) => ((m[a.blockClass || "unrecorded"] = (m[a.blockClass || "unrecorded"] || 0) + 1), m), {}),
+    blockedByKind: attempts.filter((a) => a.outcome === "blocked").reduce((m, a) => ((m[blockOf(a).blockKind || "unrecorded"] = (m[blockOf(a).blockKind || "unrecorded"] || 0) + 1), m), {}),
+    blockedByClass: attempts.filter((a) => a.outcome === "blocked").reduce((m, a) => ((m[blockOf(a).blockClass || "unrecorded"] = (m[blockOf(a).blockClass || "unrecorded"] || 0) + 1), m), {}),
     shipRatePct: wilson(good, decided.length).rate ?? 0,
     firstPassRatePct: wilson(decided.filter(firstPass).length, decided.length).rate ?? 0,
     avgDurationSec: avg(attempts.filter((a) => a.durationMs).map((a) => a.durationMs / 1000)) ?? 0,

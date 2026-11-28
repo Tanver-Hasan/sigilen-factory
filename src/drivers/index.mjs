@@ -247,6 +247,22 @@ export function selectDistributedDrivers({
   if (healthy.length === 0) {
     return { healthyPool: [], assignments: [] };
   }
+  // Quality floor (as in rankDriversByEvidence): a CLI that ships under FACTORY_MIN_SHIP_RATE (20%) over at least
+  // FACTORY_MIN_SHIP_RUNS (15) runs is not picked as primary while another healthy CLI is available, even when it is
+  // the only one with a record. It stays in the failover chain.
+  const floorPct = Number(process.env.FACTORY_MIN_SHIP_RATE ?? 0.2) * 100;
+  const floorRuns = Number(process.env.FACTORY_MIN_SHIP_RUNS) || 15;
+  if (process.env.FACTORY_EVAL_ROUTING !== "false" && Array.isArray(evalScorecards)) {
+    const byDriver = new Map();
+    for (const card of evalScorecards) {
+      const drv = normalizeDriverName(card?.driver);
+      if (!drv) continue;
+      const cur = byDriver.get(drv) || { runs: 0, shipped: 0 };
+      const runs = Number(card.runs) || 0;
+      byDriver.set(drv, { runs: cur.runs + runs, shipped: cur.shipped + (Number(card.shipped) || (runs * (Number(card.shipRatePct) || 0)) / 100) });
+    }
+    for (const [drv, t] of byDriver) if (t.runs >= floorRuns && (t.shipped / t.runs) * 100 < floorPct) clearlyWorse.add(drv);
+  }
   const basePool = healthy;
   const pool = basePool.filter((d) => !clearlyWorse.has(d)).length > 0 ? basePool.filter((d) => !clearlyWorse.has(d)) : basePool;
   const assignments = [];
@@ -255,11 +271,13 @@ export function selectDistributedDrivers({
     // break load ties by empirical eval score (if available), then pool priority.
     let chosen = pool[0];
     let minLoad = busyCounts.get(chosen) || 0;
-    let bestScore = driverEvalScore.get(chosen) ?? -1;
+    // The score only breaks a tie between two CLIs that both have a record. A CLI with no record yet keeps its
+    // configured place: ranking it below every tried CLI meant the configured primary was never given a run.
+    let bestScore = driverEvalScore.get(chosen);
     for (const candidate of pool) {
       const load = busyCounts.get(candidate) || 0;
-      const score = driverEvalScore.get(candidate) ?? -1;
-      if (load < minLoad || (load === minLoad && score > bestScore)) {
+      const score = driverEvalScore.get(candidate);
+      if (load < minLoad || (load === minLoad && score !== undefined && bestScore !== undefined && score > bestScore)) {
         chosen = candidate;
         minLoad = load;
         bestScore = score;

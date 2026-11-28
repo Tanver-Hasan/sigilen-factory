@@ -493,10 +493,13 @@ export async function createIssue(owner, name, { title, body, labels = [] }) {
 }
 
 /** Re-run the failed jobs of every failed workflow run for a commit (once, for a suspected flaky test). */
-export async function rerunFailedRuns(owner, name, headSha) {
-  const { stdout } = await ghRead(["api", `repos/${owner}/${name}/actions/runs?head_sha=${headSha}&per_page=20`, "--jq", "[.workflow_runs[] | select(.conclusion == \"failure\") | .id]"], { timeoutMs: 30_000 });
+export async function rerunFailedRuns(owner, name, headSha, { conclusion = "failure" } = {}) {
+  const wanted = conclusion === "cancelled" ? "cancelled" : "failure";
+  const { stdout } = await ghRead(["api", `repos/${owner}/${name}/actions/runs?head_sha=${headSha}&per_page=20`, "--jq", `[.workflow_runs[] | select(.conclusion == "${wanted}") | .id]`], { timeoutMs: 30_000 });
   const ids = JSON.parse(stdout || "[]");
-  for (const id of ids.slice(0, 5)) await ghRun("gh", ["run", "rerun", String(id), "--failed", "-R", `${owner}/${name}`], { timeoutMs: 30_000 }).catch(() => {});
+  // A cancelled run has no failed jobs to pick out: it is re-run whole.
+  const flags = wanted === "cancelled" ? [] : ["--failed"];
+  for (const id of ids.slice(0, 5)) await ghRun("gh", ["run", "rerun", String(id), ...flags, "-R", `${owner}/${name}`], { timeoutMs: 30_000 }).catch(() => {});
   return ids.length;
 }
 
