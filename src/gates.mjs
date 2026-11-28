@@ -959,7 +959,16 @@ export function formatVerifierMarkdown(verdict, driver, model) {
     "",
     rows
       ? `| Acceptance Criterion | Status | Evidence |\n|---|---|---|\n${rows}`
-      : "_No structured criteria table returned._",
+      : (verdict?.defects?.length ?? 0) > 0
+        ? "" // the findings below are the reason (e.g. the deterministic security gate, which checks no criteria)
+        : "_No structured criteria table returned._",
+    // Say exactly what blocked it, so nobody has to reconstruct it from logs.
+    (verdict?.defects?.length ?? 0) > 0
+      ? `\n**Findings (${verdict.defects.length}):**\n${verdict.defects
+          .slice(0, 12)
+          .map((d) => `- ${d.severity ? `**${d.severity}** ` : ""}\`${d.file || "?"}${d.line && d.line > 1 ? `:${d.line}` : ""}\`: ${String(d.issue || d.detail || "").replace(/\s+/g, " ").slice(0, 300)}`)
+          .join("\n")}${verdict.defects.length > 12 ? `\n- …and ${verdict.defects.length - 12} more` : ""}`
+      : "",
     (verdict?.deferred?.length ?? 0) > 0
       ? `\n**After deploy** (needs a live system, not a code change; tracked as a post-deploy check):\n${verdict.deferred.map((d) => `- ${d.criterion}`).join("\n")}`
       : "",

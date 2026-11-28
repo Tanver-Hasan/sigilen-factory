@@ -152,11 +152,11 @@ export async function runPostDeployChecks({ config, repoConfig, state, item, log
 }
 
 /** Run the checks that are due (a few per pass), for issues deployed at least postDeploy.delayMin ago. */
-export async function runDuePostDeployChecks({ config, repoConfig, state, logger = null, now = Date.now(), run = runPostDeployChecks, limit = 2 }) {
+export async function runDuePostDeployChecks({ config, repoConfig, state, logger = null, skipDurable = process.env.FACTORY_DURABLE_WORKFLOWS === "true", now = Date.now(), run = runPostDeployChecks, limit = 2 }) {
   if (process.env.FACTORY_POST_DEPLOY_CHECKS === "false") return [];
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const due = (state.listItems?.() || [])
-    .filter((it) => it.repo === repoFull && it.postDeployCheck?.status === "pending" && Date.parse(it.postDeployCheck.dueAt || "") <= now)
+    .filter((it) => it.repo === repoFull && it.postDeployCheck?.status === "pending" && Date.parse(it.postDeployCheck.dueAt || "") <= now && !(skipDurable && it.durableAfterMerge))
     .slice(0, limit);
   const out = [];
   for (const item of due) {

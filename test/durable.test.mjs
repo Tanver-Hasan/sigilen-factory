@@ -38,3 +38,62 @@ test("the decision workflow uses the SDK's directives, a hook per issue and dura
   assert.match(src, /createHook<DecisionPayload>\(\{ token: decisionToken/);
   assert.match(src, /sleep\(wait\)/);
 });
+
+test("durable after-merge runs: picked up once per merged issue, and every way PR Pilot settles a deploy ends them", async () => {
+  const { mergedAwaitingFollowUp, afterDeployDue } = await import("../src/durable-steps.mjs");
+  const items = [
+    { repo: "o/r", issueNumber: 1, stage: "merged", prNumber: 11 },
+    { repo: "o/r", issueNumber: 2, stage: "monitoring_deploy", prNumber: 12 },
+    { repo: "o/r", issueNumber: 3, stage: "merged", prNumber: 13, durableAfterMerge: true },
+    { repo: "o/r", issueNumber: 4, stage: "deployed", prNumber: 14 },
+  ];
+  assert.deepEqual(mergedAwaitingFollowUp(items, "o/r").map((i) => i.issueNumber), [1, 2]);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vf-am-"));
+  const store = new StateStore(path.join(dir, "state.json"));
+  globalThis.__vfSharedState = store;
+  try {
+    store.upsertItem("o/r", 5, { stage: "deployed", postDeployCheck: { status: "pending", dueAt: "2026-11-28T03:00:00Z" } });
+    store.upsertItem("o/r", 6, { stage: "deployed" });
+    assert.equal(await afterDeployDue({ repo: "o/r", issue: 5 }), "2026-11-28T03:00:00Z");
+    assert.equal(await afterDeployDue({ repo: "o/r", issue: 6 }), null);
+  } finally {
+    delete globalThis.__vfSharedState;
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  const src = fs.readFileSync(new URL("../workflows/after-merge.ts", import.meta.url), "utf8");
+  for (const stage of ["deployed", "deploy_failed", "deploy_skipped", "deploy_unverified"]) assert.match(src, new RegExp(`"${stage}"`));
+  assert.match(src, /sleep\("2m"\)/);
+  assert.match(src, /sleep\(new Date\(dueAt\)\)/);
+});
+
+test("#1161: a security-gate block lists its findings instead of 'no criteria table'", async () => {
+  const { formatVerifierMarkdown } = await import("../src/gates.mjs");
+  const md = formatVerifierMarkdown(
+    { verdict: "FAIL", summary: "Blocked by deterministic Security Gate (2 finding(s)).", criteria: [], defects: [
+      { severity: "blocker", file: "packages/vault/test/fixtures.ts", line: 1, issue: "Possible secret: AWS access key" },
+      { severity: "blocker", file: "package.json", line: 1, issue: "New lifecycle script: postinstall" },
+    ] },
+    "security-gate",
+    "deterministic-0-token"
+  );
+  assert.doesNotMatch(md, /No structured criteria table returned/);
+  assert.match(md, /\*\*Findings \(2\):\*\*/);
+  assert.match(md, /`packages\/vault\/test\/fixtures\.ts`: Possible secret: AWS access key/);
+  assert.match(md, /`package\.json`: New lifecycle script: postinstall/);
+});
+
+test("claimed issues run as durable workflow runs when durable workflows are on, directly otherwise", async () => {
+  const { runIssue, setDurableIssueRunner } = await import("../src/orchestrator.mjs");
+  const seen = [];
+  setDurableIssueRunner(async (args) => (seen.push(args.issue.number), { status: "pr_open", issue: args.issue.number }));
+  try {
+    assert.deepEqual(await runIssue({ issue: { number: 9 }, repoConfig: { owner: "o", name: "r" } }), { status: "pr_open", issue: 9 });
+    assert.deepEqual(seen, [9]);
+  } finally {
+    setDurableIssueRunner(null);
+  }
+  const src = fs.readFileSync(new URL("../workflows/issue-pipeline.ts", import.meta.url), "utf8");
+  assert.match(src, /"use workflow"/);
+  assert.match(src, /maxRetries = 1/);
+});

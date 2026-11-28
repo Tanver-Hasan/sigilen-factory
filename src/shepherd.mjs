@@ -1423,11 +1423,180 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
     }
   }
 
+  // 3. Follow up merged PRs (deploy, canary, after-deploy checks); issues owned by a durable after-merge run are skipped.
+  await followUpAfterMerge({ config, repoConfig, state, logger, openPrs, outcomes, skipDurable: process.env.FACTORY_DURABLE_WORKFLOWS === "true" });
+
+  syncPipelinesWithTrackedItems(state.listItems?.() || []);
+  await runDuePostDeployChecks({ config, repoConfig, state, logger }).catch((err) =>
+    logger.warn("post_deploy_checks_failed", { error: err instanceof Error ? err.message : String(err) })
+  );
+  await checkPostMergeQuality({ config, repoConfig, state, logger }).catch((err) =>
+    logger.warn("eval_post_merge_check_failed", { repo: repoFull, error: err instanceof Error ? err.message : String(err) })
+  );
+  return outcomes;
+}
+
+export function recordMergeOutcome(state, repoFull, issueNumber, mergedAt) {
+  const readyAt = Date.parse(state.getItem(repoFull, issueNumber)?.timeline?.prReadyAt || "");
+  setOutcome(state, repoFull, issueNumber, "merged", {
+    mergedAt,
+    timeToMergeMs: Number.isFinite(readyAt) ? Math.max(0, Date.parse(mergedAt) - readyAt) : null,
+  });
+}
+
+const lastPostMergeCheck = new Map();
+
+/** Every few hours: mark reverted attempts and follow-up fixes from recently merged PRs. */
+async function checkPostMergeQuality({ config, repoConfig, state, logger }) {
+  const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+  const everyMs = (Number(process.env.FACTORY_POST_MERGE_CHECK_HOURS) || 6) * 3_600_000;
+  if (Date.now() - (lastPostMergeCheck.get(repoFull) || 0) < everyMs) return;
+  lastPostMergeCheck.set(repoFull, Date.now());
+  const mergedPrs = await listRecentlyMergedPrs(repoConfig.owner, repoConfig.name);
+  const updates = applyPostMergeSignals(state, repoFull, mergedPrs);
+  if (updates.length > 0) logger.info("eval_post_merge_signals", { repo: repoFull, updates: updates.length });
+  // Reverts and follow-up fixes are lessons too: what had to be undone or patched after merging.
+  const lessons = config?.runtime?.stateFile ? new LessonsAndEvalsStore(path.join(path.dirname(config.runtime.stateFile), "lessons.json")) : null;
+  const titleOf = (n) => mergedPrs.find((p) => p.number === n)?.title || "";
+  for (const u of updates) {
+    if (u.reverted) lessons?.addLesson(repoFull, { source: "revert", rule: `The change for #${u.issueNumber} was reverted by PR #${u.revertedBy}: ${titleOf(u.revertedBy)}`.slice(0, 400), issueNumber: u.issueNumber });
+    for (const n of u.followUpPrs || []) lessons?.addLesson(repoFull, { source: "follow_up", rule: `The change for #${u.issueNumber} needed follow-up fix PR #${n}: ${titleOf(n)}`.slice(0, 400), issueNumber: u.issueNumber });
+  }
+}
+
+/** CI failure excerpts for a commit, with the test-failure summary pulled out of long job logs. */
+async function ciFailureExcerpt(repoConfig, headSha) {
+  return fetchFailedRunLogs(repoConfig.owner, repoConfig.name, headSha, { extract: (text) => extractFailureSummary(text, 6000) });
+}
+
+const TEST_FILE_RE = /\b((?:packages|apps|src|services|workers|lib|test|tests)\/[\w./-]+\.(?:test|spec)\.[cm]?[jt]sx?)\b/g;
+
+/** Test files named on failure lines of a CI log (FAIL / × / AssertionError lines). */
+export function failingTestFilesFromLog(text) {
+  const files = new Set();
+  for (const line of String(text || "").split("\n")) {
+    if (!/^\s*(?:FAIL|×|✗|✖)\s|AssertionError|\bError:/.test(line)) continue;
+    for (const m of line.matchAll(TEST_FILE_RE)) files.add(m[1]);
+  }
+  return [...files].slice(0, 5);
+}
+
+/**
+ * Run the failing test files from the CI log in the PR worktree (repo `ciReproCmd`, else
+ * `evalVerifyCmd`, else `vp test {files}`). Reproduced = the command fails here too.
+ */
+export async function reproduceCiFailure({ config, repoConfig, wt, ciLogs, files = null, runner = runInSandbox }) {
+  const targets = files || failingTestFilesFromLog(ciLogs);
+  if (targets.length === 0) return { reproduced: false, command: "", files: [], summary: "" };
+  const quoted = targets.map((f) => `'${f.replace(/'/g, "'\\''")}'`).join(" ");
+  const command = String(repoConfig.ciReproCmd || repoConfig.evalVerifyCmd || "vp test {files}").replaceAll("{files}", quoted);
+  const res = await runner({
+    runtime: config.runtime,
+    worktreePath: wt.worktreePath,
+    baseRepoPath: wt.basePath,
+    shellCmd: [repoConfig.installCmd ? `(${repoConfig.installCmd})` : "", command].filter(Boolean).join(" && "),
+    timeoutMs: (Number(repoConfig.ciReproTimeoutMin) || 20) * 60_000,
+  });
+  const reproduced = res.code !== 0;
+  return { reproduced, command, files: targets, summary: reproduced ? extractFailureSummary(`${res.stdout || ""}\n${res.stderr || ""}`, 4000) : "" };
+}
+
+/** Close a conflicted PR (deleting its branch) and queue the issue to be rebuilt on the latest main. */
+async function rebuildPrOnFreshMain({ config, repoConfig, state, repoFull, issueNumber, pr, logger }) {
+  const base = repoConfig.defaultBranch || "main";
+  const note = `Closing PR #${pr.number}: it conflicts with \`${base}\` and patching the conflicts did not work. The factory is rebuilding issue #${issueNumber} on the latest \`${base}\` and will open a fresh PR.`;
+  await closePullRequest(repoConfig.owner, repoConfig.name, pr.number, note, { deleteBranch: true }).catch((err) =>
+    logger?.warn("rebuild_close_pr_failed", { pr: pr.number, error: err instanceof Error ? err.message : String(err) })
+  );
+  const saved = state.getItem(repoFull, issueNumber);
+  if (saved?.worktreePath) {
+    await removeIssueWorktree(path.join(config.runtime.reposDir, repoConfig.name), saved.worktreePath, { force: true }).catch(() => {});
+  }
+  state.resetItem(repoFull, issueNumber);
+  state.upsertItem(repoFull, issueNumber, { repo: repoFull, issueNumber, stage: "queued", rebuiltFromPr: pr.number, title: saved?.title || "" });
+  await editIssueLabels(repoConfig.owner, repoConfig.name, issueNumber, {
+    add: [config.labels.queued],
+    remove: [config.labels.inProgress, config.labels.blocked],
+  }).catch(() => {});
+  await commentOnIssue(repoConfig.owner, repoConfig.name, issueNumber, note).catch(() => {});
+  logger?.info("shepherd_rebuild_on_main", { repo: repoFull, issue: issueNumber, closedPr: pr.number });
+}
+
+/**
+ * After-deploy acceptance criteria (live measurements and the like) become one issue for the owner once
+ * the change is live; it carries needs-owner-approval so the factory does not try to implement it.
+ */
+export async function openPostDeployCheck({ config, repoConfig, state, item, logger = null, autoAt = null }) {
+  const checks = Array.isArray(item?.deferredChecks) ? item.deferredChecks.filter((c) => c?.criterion) : [];
+  if (checks.length === 0 || item.postDeployIssue) return null;
+  const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+  const first = checks[0].criterion.replace(/\s+/g, " ").slice(0, 90);
+  const created = await createIssue(repoConfig.owner, repoConfig.name, {
+    title: `Post-deploy check for #${item.issueNumber}: ${first}${checks.length > 1 ? ` (+${checks.length - 1})` : ""}`,
+    body: [
+      `PR #${item.prNumber} for #${item.issueNumber} is deployed. These acceptance criteria need the live system, so the factory could not check them before merge:`,
+      "",
+      ...checks.map((c) => `- [ ] ${c.criterion}${c.evidence ? `\n  - ${c.evidence.replace(/\s+/g, " ").slice(0, 300)}` : ""}`),
+      "",
+      autoAt
+        ? `The factory measures these automatically after ${new Date(autoAt).toUTCString()} and posts the results here; this issue closes itself if they all pass. Anything it cannot measure (for example a missing test tenant) is left for you.`
+        : "Measure or verify them, note the results here, and close this issue.",
+    ].join("\n"),
+    labels: [config.labels.needsApproval],
+  });
+  state.upsertItem(repoFull, item.issueNumber, { postDeployIssue: created.number });
+  await commentOnIssue(repoConfig.owner, repoConfig.name, item.issueNumber, `Opened #${created.number} for the after-deploy checks (they need the live system).`).catch(() => {});
+  logger?.info?.("post_deploy_check_opened", { issue: item.issueNumber, followUp: created.number });
+  return created;
+}
+
+/** Suspected flaky tests (CI failed, local re-run passed), kept next to the state for review. */
+function recordFlaky(config, repoFull, entry) {
+  if (!config?.runtime?.stateFile) return;
+  const file = path.join(path.dirname(config.runtime.stateFile), "flaky-tests.json");
+  let data = {};
+  try {
+    data = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    // first entry
+  }
+  data[repoFull] = [...(data[repoFull] || []), { ...entry, at: new Date().toISOString() }].slice(-50);
+  fs.writeFileSync(file, JSON.stringify(data, null, 2));
+}
+
+/**
+ * A merged PR implements its issue; open issues with exactly the same title are the same work (e.g. "[Scale]"
+ * copies on an epic): close them with a link, so the original is not left blocked or rebuilt.
+ */
+export async function closeSameTitleDuplicates({ repoConfig, issueNumber, prNumber, title, fetchOpen = fetchOpenIssues, close = closeIssue }) {
+  const norm = (t) => String(t || "").trim().toLowerCase().replace(/\s+/g, " ");
+  if (!norm(title) || !prNumber) return [];
+  const open = await fetchOpen(repoConfig.owner, repoConfig.name, 500).catch(() => []);
+  const dups = open.filter((i) => i.number !== issueNumber && norm(i.title) === norm(title));
+  for (const d of dups) {
+    await close(repoConfig.owner, repoConfig.name, d.number, `Implemented by PR #${prNumber} (for #${issueNumber}), which has the same title: closing this duplicate. Reopen it if it is different work.`).catch(() => {});
+  }
+  return dups.map((d) => d.number);
+}
+
+/**
+ * Follow up merged PRs: deploy status, transient reruns, remediation issues, live canary probes, rollback dispatch,
+ * the verification comment and after-deploy scheduling. PR Pilot calls it every pass; the durable after-merge
+ * workflow calls it for one issue at a time (`onlyIssues`), and PR Pilot then skips that issue (`skipDurable`).
+ */
+export async function followUpAfterMerge({ config, repoConfig, state, logger, openPrs = null, outcomes = [], onlyIssues = null, skipDurable = false }) {
+  const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+  const lessonsStore = config?.runtime?.stateFile
+    ? new LessonsAndEvalsStore(path.join(path.dirname(config.runtime.stateFile), "lessons.json"))
+    : null;
+  openPrs ??= await listOpenFactoryPrs(repoConfig.owner, repoConfig.name);
   // 3. Detect human-merged PRs and follow up on post-merge deployment status before moving on
   const openPrNumbers = new Set(openPrs.map((p) => p.number));
   const repoItems = state.listItems().filter((it) => it.repo === repoFull);
 
   for (const item of repoItems) {
+    if (onlyIssues && !onlyIssues.has(item.issueNumber)) continue;
+    if (skipDurable && item.durableAfterMerge) continue;
     if (
       // Blocked PRs too: when the owner merges or closes one, it must stop counting as open work.
       (item.stage === "pr_open" || item.stage === "ready_for_review" || item.stage === "blocked" || item.stage === "merge_queued") &&
@@ -1708,155 +1877,5 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
     }
   }
 
-  syncPipelinesWithTrackedItems(state.listItems?.() || []);
-  await runDuePostDeployChecks({ config, repoConfig, state, logger }).catch((err) =>
-    logger.warn("post_deploy_checks_failed", { error: err instanceof Error ? err.message : String(err) })
-  );
-  await checkPostMergeQuality({ config, repoConfig, state, logger }).catch((err) =>
-    logger.warn("eval_post_merge_check_failed", { repo: repoFull, error: err instanceof Error ? err.message : String(err) })
-  );
   return outcomes;
-}
-
-export function recordMergeOutcome(state, repoFull, issueNumber, mergedAt) {
-  const readyAt = Date.parse(state.getItem(repoFull, issueNumber)?.timeline?.prReadyAt || "");
-  setOutcome(state, repoFull, issueNumber, "merged", {
-    mergedAt,
-    timeToMergeMs: Number.isFinite(readyAt) ? Math.max(0, Date.parse(mergedAt) - readyAt) : null,
-  });
-}
-
-const lastPostMergeCheck = new Map();
-
-/** Every few hours: mark reverted attempts and follow-up fixes from recently merged PRs. */
-async function checkPostMergeQuality({ config, repoConfig, state, logger }) {
-  const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
-  const everyMs = (Number(process.env.FACTORY_POST_MERGE_CHECK_HOURS) || 6) * 3_600_000;
-  if (Date.now() - (lastPostMergeCheck.get(repoFull) || 0) < everyMs) return;
-  lastPostMergeCheck.set(repoFull, Date.now());
-  const mergedPrs = await listRecentlyMergedPrs(repoConfig.owner, repoConfig.name);
-  const updates = applyPostMergeSignals(state, repoFull, mergedPrs);
-  if (updates.length > 0) logger.info("eval_post_merge_signals", { repo: repoFull, updates: updates.length });
-  // Reverts and follow-up fixes are lessons too: what had to be undone or patched after merging.
-  const lessons = config?.runtime?.stateFile ? new LessonsAndEvalsStore(path.join(path.dirname(config.runtime.stateFile), "lessons.json")) : null;
-  const titleOf = (n) => mergedPrs.find((p) => p.number === n)?.title || "";
-  for (const u of updates) {
-    if (u.reverted) lessons?.addLesson(repoFull, { source: "revert", rule: `The change for #${u.issueNumber} was reverted by PR #${u.revertedBy}: ${titleOf(u.revertedBy)}`.slice(0, 400), issueNumber: u.issueNumber });
-    for (const n of u.followUpPrs || []) lessons?.addLesson(repoFull, { source: "follow_up", rule: `The change for #${u.issueNumber} needed follow-up fix PR #${n}: ${titleOf(n)}`.slice(0, 400), issueNumber: u.issueNumber });
-  }
-}
-
-/** CI failure excerpts for a commit, with the test-failure summary pulled out of long job logs. */
-async function ciFailureExcerpt(repoConfig, headSha) {
-  return fetchFailedRunLogs(repoConfig.owner, repoConfig.name, headSha, { extract: (text) => extractFailureSummary(text, 6000) });
-}
-
-const TEST_FILE_RE = /\b((?:packages|apps|src|services|workers|lib|test|tests)\/[\w./-]+\.(?:test|spec)\.[cm]?[jt]sx?)\b/g;
-
-/** Test files named on failure lines of a CI log (FAIL / × / AssertionError lines). */
-export function failingTestFilesFromLog(text) {
-  const files = new Set();
-  for (const line of String(text || "").split("\n")) {
-    if (!/^\s*(?:FAIL|×|✗|✖)\s|AssertionError|\bError:/.test(line)) continue;
-    for (const m of line.matchAll(TEST_FILE_RE)) files.add(m[1]);
-  }
-  return [...files].slice(0, 5);
-}
-
-/**
- * Run the failing test files from the CI log in the PR worktree (repo `ciReproCmd`, else
- * `evalVerifyCmd`, else `vp test {files}`). Reproduced = the command fails here too.
- */
-export async function reproduceCiFailure({ config, repoConfig, wt, ciLogs, files = null, runner = runInSandbox }) {
-  const targets = files || failingTestFilesFromLog(ciLogs);
-  if (targets.length === 0) return { reproduced: false, command: "", files: [], summary: "" };
-  const quoted = targets.map((f) => `'${f.replace(/'/g, "'\\''")}'`).join(" ");
-  const command = String(repoConfig.ciReproCmd || repoConfig.evalVerifyCmd || "vp test {files}").replaceAll("{files}", quoted);
-  const res = await runner({
-    runtime: config.runtime,
-    worktreePath: wt.worktreePath,
-    baseRepoPath: wt.basePath,
-    shellCmd: [repoConfig.installCmd ? `(${repoConfig.installCmd})` : "", command].filter(Boolean).join(" && "),
-    timeoutMs: (Number(repoConfig.ciReproTimeoutMin) || 20) * 60_000,
-  });
-  const reproduced = res.code !== 0;
-  return { reproduced, command, files: targets, summary: reproduced ? extractFailureSummary(`${res.stdout || ""}\n${res.stderr || ""}`, 4000) : "" };
-}
-
-/** Close a conflicted PR (deleting its branch) and queue the issue to be rebuilt on the latest main. */
-async function rebuildPrOnFreshMain({ config, repoConfig, state, repoFull, issueNumber, pr, logger }) {
-  const base = repoConfig.defaultBranch || "main";
-  const note = `Closing PR #${pr.number}: it conflicts with \`${base}\` and patching the conflicts did not work. The factory is rebuilding issue #${issueNumber} on the latest \`${base}\` and will open a fresh PR.`;
-  await closePullRequest(repoConfig.owner, repoConfig.name, pr.number, note, { deleteBranch: true }).catch((err) =>
-    logger?.warn("rebuild_close_pr_failed", { pr: pr.number, error: err instanceof Error ? err.message : String(err) })
-  );
-  const saved = state.getItem(repoFull, issueNumber);
-  if (saved?.worktreePath) {
-    await removeIssueWorktree(path.join(config.runtime.reposDir, repoConfig.name), saved.worktreePath, { force: true }).catch(() => {});
-  }
-  state.resetItem(repoFull, issueNumber);
-  state.upsertItem(repoFull, issueNumber, { repo: repoFull, issueNumber, stage: "queued", rebuiltFromPr: pr.number, title: saved?.title || "" });
-  await editIssueLabels(repoConfig.owner, repoConfig.name, issueNumber, {
-    add: [config.labels.queued],
-    remove: [config.labels.inProgress, config.labels.blocked],
-  }).catch(() => {});
-  await commentOnIssue(repoConfig.owner, repoConfig.name, issueNumber, note).catch(() => {});
-  logger?.info("shepherd_rebuild_on_main", { repo: repoFull, issue: issueNumber, closedPr: pr.number });
-}
-
-/**
- * After-deploy acceptance criteria (live measurements and the like) become one issue for the owner once
- * the change is live; it carries needs-owner-approval so the factory does not try to implement it.
- */
-export async function openPostDeployCheck({ config, repoConfig, state, item, logger = null, autoAt = null }) {
-  const checks = Array.isArray(item?.deferredChecks) ? item.deferredChecks.filter((c) => c?.criterion) : [];
-  if (checks.length === 0 || item.postDeployIssue) return null;
-  const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
-  const first = checks[0].criterion.replace(/\s+/g, " ").slice(0, 90);
-  const created = await createIssue(repoConfig.owner, repoConfig.name, {
-    title: `Post-deploy check for #${item.issueNumber}: ${first}${checks.length > 1 ? ` (+${checks.length - 1})` : ""}`,
-    body: [
-      `PR #${item.prNumber} for #${item.issueNumber} is deployed. These acceptance criteria need the live system, so the factory could not check them before merge:`,
-      "",
-      ...checks.map((c) => `- [ ] ${c.criterion}${c.evidence ? `\n  - ${c.evidence.replace(/\s+/g, " ").slice(0, 300)}` : ""}`),
-      "",
-      autoAt
-        ? `The factory measures these automatically after ${new Date(autoAt).toUTCString()} and posts the results here; this issue closes itself if they all pass. Anything it cannot measure (for example a missing test tenant) is left for you.`
-        : "Measure or verify them, note the results here, and close this issue.",
-    ].join("\n"),
-    labels: [config.labels.needsApproval],
-  });
-  state.upsertItem(repoFull, item.issueNumber, { postDeployIssue: created.number });
-  await commentOnIssue(repoConfig.owner, repoConfig.name, item.issueNumber, `Opened #${created.number} for the after-deploy checks (they need the live system).`).catch(() => {});
-  logger?.info?.("post_deploy_check_opened", { issue: item.issueNumber, followUp: created.number });
-  return created;
-}
-
-/** Suspected flaky tests (CI failed, local re-run passed), kept next to the state for review. */
-function recordFlaky(config, repoFull, entry) {
-  if (!config?.runtime?.stateFile) return;
-  const file = path.join(path.dirname(config.runtime.stateFile), "flaky-tests.json");
-  let data = {};
-  try {
-    data = JSON.parse(fs.readFileSync(file, "utf8"));
-  } catch {
-    // first entry
-  }
-  data[repoFull] = [...(data[repoFull] || []), { ...entry, at: new Date().toISOString() }].slice(-50);
-  fs.writeFileSync(file, JSON.stringify(data, null, 2));
-}
-
-/**
- * A merged PR implements its issue; open issues with exactly the same title are the same work (e.g. "[Scale]"
- * copies on an epic): close them with a link, so the original is not left blocked or rebuilt.
- */
-export async function closeSameTitleDuplicates({ repoConfig, issueNumber, prNumber, title, fetchOpen = fetchOpenIssues, close = closeIssue }) {
-  const norm = (t) => String(t || "").trim().toLowerCase().replace(/\s+/g, " ");
-  if (!norm(title) || !prNumber) return [];
-  const open = await fetchOpen(repoConfig.owner, repoConfig.name, 500).catch(() => []);
-  const dups = open.filter((i) => i.number !== issueNumber && norm(i.title) === norm(title));
-  for (const d of dups) {
-    await close(repoConfig.owner, repoConfig.name, d.number, `Implemented by PR #${prNumber} (for #${issueNumber}), which has the same title: closing this duplicate. Reopen it if it is different work.`).catch(() => {});
-  }
-  return dups.map((d) => d.number);
 }

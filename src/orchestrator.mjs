@@ -255,6 +255,13 @@ export function deployFreesCapacity(outcomes = []) {
   return outcomes.some((outcome) => outcome?.action === "deployed");
 }
 
+let durableIssueRunner = null;
+/** Set by the app when durable workflows are on: claimed issues then run as durable workflow runs. */
+export function setDurableIssueRunner(fn) {
+  durableIssueRunner = fn;
+}
+export const runIssue = (args) => (durableIssueRunner ? durableIssueRunner(args) : processSingleIssue(args));
+
 const ISSUE_LOCKS = new Set();
 
 /** One run per issue at a time (the scheduled run, Run Next and webhook-triggered runs can overlap). */
@@ -1552,7 +1559,7 @@ export async function runFactoryPass({
             },
           }
         : config;
-    const res = await processSingleIssue({
+    const res = await runIssue({
       config: targetConfig,
       repoConfig,
       epic: epicObj,
@@ -1627,7 +1634,7 @@ export async function runFactoryPass({
         sourcePr: deployFixOutcome.pr,
         driver: fixConfig.runtime.implementerDriver,
       });
-      const fixRes = await processSingleIssue({
+      const fixRes = await runIssue({
         config: fixConfig,
         repoConfig,
         epic: null,
@@ -1926,7 +1933,7 @@ export async function runFactoryPass({
         epic: issueEpic?.number ?? null,
       });
       try {
-        return await processSingleIssue({
+        return await runIssue({
           config: issueConfig,
           repoConfig,
           epic: issueEpic,

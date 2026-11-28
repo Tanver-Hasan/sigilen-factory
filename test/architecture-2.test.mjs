@@ -60,7 +60,7 @@ test("merge queue: the PR is handed to the queue (auto) instead of merged direct
   }
 });
 
-test("leases: one holder per issue across processes sharing the state database", () => {
+test("leases: one holder per issue across processes sharing the state database", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vf-lease-"));
   try {
     const a = new StateStore(path.join(dir, "state.json"));
@@ -68,10 +68,9 @@ test("leases: one holder per issue across processes sharing the state database",
     assert.equal(a.acquireLease("o/r", 9, "host-a:1"), true);
     assert.equal(b.acquireLease("o/r", 9, "host-b:2"), false, "taken by another process");
     a.releaseLease("o/r", 9, "host-a:1");
-    assert.equal(b.acquireLease("o/r", 9, "host-b:2", 1), true);
-    assert.equal(a.acquireLease("o/r", 9, "host-a:1"), false);
-    const start = Date.now();
-    while (Date.now() - start < 5);
+    assert.equal(b.acquireLease("o/r", 9, "host-b:2", 200), true);
+    assert.equal(a.acquireLease("o/r", 9, "host-a:1"), false, "held while its lease lasts");
+    await new Promise((resolve) => setTimeout(resolve, 250));
     assert.equal(a.acquireLease("o/r", 9, "host-a:1"), true, "an expired lease can be taken");
     a.close();
     b.close();

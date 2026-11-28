@@ -55,8 +55,9 @@ import { mergeAnyway } from "./merge-override.mjs";
 import { registerOps } from "./ops-routes.ts";
 import { isOn } from "./switches.mjs";
 import { startAppIdentity } from "./github-app.mjs";
-import { bootDurable, durableEnabled, ensureDecisionWorkflow, mountDurableRoutes, resolveDecision } from "./durable.ts";
-import { waitingForOwner } from "./durable-steps.mjs";
+import { bootDurable, durableEnabled, ensureAfterMergeWorkflow, ensureDecisionWorkflow, mountDurableRoutes, resolveDecision, runIssueDurably } from "./durable.ts";
+import { setDurableIssueRunner } from "./orchestrator.mjs";
+import { mergedAwaitingFollowUp, waitingForOwner } from "./durable-steps.mjs";
 import { setActionSink } from "./github.mjs";
 import { setIssueLogSink } from "./logger.mjs";
 import { sendFactoryAlert } from "./alerts.mjs";
@@ -204,16 +205,28 @@ for (const route of ["/api/issues/*", "/api/inbox/*"]) {
 }
 // Durable workflows (Workflow SDK): the SDK's internal routes, its worker, and one decision run per waiting issue.
 mountDurableRoutes(app);
+(globalThis as Record<string, unknown>).__vfSharedState = getSharedStateStore();
+// Claimed issues run as durable workflow runs (the step calls the pipeline directly, so this never recurses).
+if (durableEnabled()) setDurableIssueRunner((args: Parameters<typeof runIssueDurably>[0]) => runIssueDurably(args));
 void bootDurable(logger).catch((err) => logger.warn("durable_boot_failed", { error: err instanceof Error ? err.message : String(err) }));
 async function syncDecisionRuns() {
-  if (!durableEnabled()) return { started: 0 };
+  if (!durableEnabled()) return { started: 0, afterMerge: 0 };
   const rc = getRepoConfig(loadConfig(), getFocusTarget().repo);
   const repoFull = `${rc.owner}/${rc.name}`;
+  const state = getSharedStateStore();
   let started = 0;
-  for (const it of waitingForOwner(getSharedStateStore().listItems?.() || [], repoFull)) {
+  for (const it of waitingForOwner(state.listItems?.() || [], repoFull)) {
     if (await ensureDecisionWorkflow(repoFull, it.issueNumber, String(it.title || "")).catch(() => false)) started++;
   }
-  return { started };
+  // Merged issues: a durable after-merge run takes over their follow-up (PR Pilot then skips them).
+  let afterMerge = 0;
+  for (const it of mergedAwaitingFollowUp(state.listItems?.() || [], repoFull)) {
+    if (await ensureAfterMergeWorkflow(repoFull, it.issueNumber, Number(it.prNumber)).catch(() => false)) {
+      state.upsertItem(repoFull, it.issueNumber, { durableAfterMerge: true });
+      afterMerge++;
+    }
+  }
+  return { started, afterMerge };
 }
 new Cron(process.env.FACTORY_DURABLE_SYNC_SCHEDULE || "*/10 * * * *", { protect: true }, () => void syncDecisionRuns().catch(() => {}));
 app.post("/api/durable/decisions/sync", async (c) => c.json({ enabled: durableEnabled(), ...(await syncDecisionRuns()) }));

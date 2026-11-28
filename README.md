@@ -252,7 +252,15 @@ Set a **read-only** Cloudflare token (`CLOUDFLARE_READONLY_API_TOKEN` + `CLOUDFL
   `WORKFLOW_POSTGRES_URL` (tables are created at boot; the worker starts with the server). Inspect runs with
   `npm run workflow:web`. First workflow: **owner decisions** — every issue waiting for you gets one durable run (a
   second start is refused), reminders are recorded after 1, 3 and 7 days (7 days also alerts), and the run ends when
-  you act in Mission Control; it survives restarts and deploys. Next: the after-merge flow and the issue pipeline.
+  you act in Mission Control; it survives restarts and deploys. Second workflow: **after merge** — each merged issue
+  gets one durable run that checks the deploy every 2 minutes (PR Pilot's existing logic for that issue only:
+  reruns, remediation issue, canary probes, rollback, verification comment), then sleeps until the after-deploy
+  checks are due and runs them; PR Pilot and the after-deploy cron skip issues a durable run owns. It ends on
+  deployed, failed, skipped (no deploy ran) or unverified, and alerts after about 12 hours without a result.
+  Third: the **issue pipeline** (phase 1): with durable workflows on, every claimed issue runs as one durable run (one
+  per issue), carrying the scheduler's CLI choice; the existing pipeline runs as a single step, so a crash re-runs it
+  once and it resumes from its recorded stage and checkpoint. Next phase: one step per stage (implement, Gate A, each
+  fix, Gate B, PR) so a restart continues at the exact step.
 - **Architecture**:
   - *Factory identity*: with a GitHub App configured (`FACTORY_GITHUB_APP_*`), installation tokens are minted and
     refreshed every 45 minutes and every gh/git call acts as the app (`<app>[bot]`), so branch rules can keep it off

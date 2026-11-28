@@ -1,31 +1,104 @@
 import { sendFactoryAlert } from "./alerts.mjs";
-import { loadConfig } from "./config.mjs";
+import { getRepoConfig, loadConfig } from "./config.mjs";
 import { StateStore } from "./state.mjs";
 
 // Step bodies of the durable workflows (workflows/*.ts). They run in the factory process with full Node access.
 
-function withStore(fn) {
+// Steps run inside the factory process: use its shared state store (no stale cache), else open one.
+async function withStore(fn) {
+  const shared = globalThis.__vfSharedState;
+  if (shared) return fn(shared);
   const store = new StateStore(loadConfig().runtime.stateFile);
   try {
-    return fn(store);
+    return await fn(store);
   } finally {
     store.close();
   }
 }
 
+const contextFor = (repoFull) => {
+  const config = loadConfig();
+  return { config, repoConfig: getRepoConfig(config, String(repoFull).split("/").pop()) };
+};
+
 /** The owner has not decided yet: record it on the issue's timeline; after 7 days, also alert. */
 export async function recordReminder(input, after) {
-  withStore((s) => s.recordEvent(input.repo, input.issue, "reminder", { after, note: `No decision after ${after}` }));
+  await withStore((s) => s.recordEvent(input.repo, input.issue, "reminder", { after, note: `No decision after ${after}` }));
   if (after === "7d") {
     await sendFactoryAlert({ event: "decision_waiting", title: `#${input.issue} has waited 7 days for your decision`, detail: input.title }).catch(() => {});
   }
 }
 
 export async function recordDecisionEvent(input, decided) {
-  withStore((s) => s.recordEvent(input.repo, input.issue, "decision", { action: decided?.action || "unknown" }));
+  await withStore((s) => s.recordEvent(input.repo, input.issue, "decision", { action: decided?.action || "unknown" }));
 }
 
 /** Issues waiting on the owner (each gets one durable decision run). */
 export function waitingForOwner(items, repoFull) {
   return items.filter((it) => it.repo === repoFull && (it.stage === "needs_owner_approval" || it.stage === "blocked") && !it.deferred && !it.redesigning);
+}
+
+// ---- after-merge workflow steps ----
+
+/** Merged issues whose follow-up is not yet owned by a durable run. */
+export function mergedAwaitingFollowUp(items, repoFull) {
+  return items.filter((it) => it.repo === repoFull && (it.stage === "merged" || it.stage === "monitoring_deploy") && it.prNumber && !it.durableAfterMerge);
+}
+
+/** One pass of PR Pilot's after-merge logic for this issue only; returns the issue's stage afterwards. */
+export async function followUpMergedIssue(input) {
+  const { config, repoConfig } = contextFor(input.repo);
+  const { followUpAfterMerge } = await import("./shepherd.mjs");
+  const { createLogger } = await import("./logger.mjs");
+  return withStore(async (state) => {
+    await followUpAfterMerge({ config, repoConfig, state, logger: createLogger({ service: "durable-after-merge", repo: input.repo, issue: input.issue }), onlyIssues: new Set([input.issue]) });
+    return state.getItem(input.repo, input.issue)?.stage || "unknown";
+  });
+}
+
+/** When the after-deploy checks are due (null when there are none pending). */
+export async function afterDeployDue(input) {
+  return withStore((s) => {
+    const it = s.getItem(input.repo, input.issue);
+    return it?.postDeployCheck?.status === "pending" ? it.postDeployCheck.dueAt || null : null;
+  });
+}
+
+export async function runAfterDeploy(input) {
+  const { config, repoConfig } = contextFor(input.repo);
+  const { runPostDeployChecks } = await import("./post-deploy-checks.mjs");
+  await withStore(async (state) => {
+    const item = state.getItem(input.repo, input.issue);
+    if (item?.postDeployCheck?.status === "pending") await runPostDeployChecks({ config, repoConfig, state, item });
+  });
+}
+
+export async function reportAfterMergeStuck(input, stage) {
+  await withStore((s) => s.recordEvent(input.repo, input.issue, "after_merge_stuck", { stage }));
+  await sendFactoryAlert({ event: "after_merge_stuck", title: `#${input.issue}: no deploy result 12 hours after merging PR #${input.pr}`, detail: `Last stage: ${stage}` }).catch(() => {});
+}
+
+// ---- issue pipeline step ----
+
+/** The whole existing pipeline for one issue, with the scheduler's CLI choice; returns its (serializable) result. */
+export async function runIssuePipelineStep(input) {
+  const { config, repoConfig } = contextFor(input.repo);
+  Object.assign(config.runtime, input.runtime || {});
+  const { fetchSingleIssue } = await import("./github.mjs");
+  const { processSingleIssue } = await import("./orchestrator.mjs");
+  const { createLogger } = await import("./logger.mjs");
+  const names = (labels = []) => labels.map((l) => (typeof l === "string" ? l : l?.name)).filter(Boolean);
+  const issue = await fetchSingleIssue(repoConfig.owner, repoConfig.name, input.issue);
+  const epic = input.epic ? await fetchSingleIssue(repoConfig.owner, repoConfig.name, input.epic).catch(() => null) : null;
+  return withStore(async (state) => {
+    const res = await processSingleIssue({
+      config,
+      repoConfig,
+      epic: epic ? { ...epic, labels: names(epic.labels) } : null,
+      issue: { ...issue, labels: names(issue.labels) },
+      state,
+      logger: createLogger({ service: "durable-issue", repo: input.repo, issue: input.issue }),
+    });
+    return JSON.parse(JSON.stringify(res ?? {}));
+  });
 }
