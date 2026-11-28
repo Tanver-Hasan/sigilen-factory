@@ -168,6 +168,14 @@ observe((event) => {
 });
 
 const app = new Hono();
+// Owner actions (approve, close, defer, merge anyway, decide, bulk) change what waits in "Needs you": re-read it.
+let invalidateInboxRef: () => void = () => {};
+for (const route of ["/api/issues/*", "/api/inbox/*"]) {
+  app.use(route, async (c, next) => {
+    await next();
+    if (c.req.method === "POST") invalidateInboxRef();
+  });
+}
 let shuttingDown = false;
 
 // Cap request bodies before anything reads them (the webhook is internet-facing and is read in full
@@ -2842,7 +2850,8 @@ if (process.env.FACTORY_COORDINATOR !== "false") {
 app.post("/api/coordinator/run", async (c) => c.json(await runCoordinator("manual"), 202));
 
 // Operations for running unattended live in src/ops-routes.ts.
-const { runFactoryPassWatched, inboxNow } = registerOps({ app, logger, getFocusTarget, getSharedStateStore, submitOwnerApproval, scheduleImmediateSlotRefill });
+const { runFactoryPassWatched, inboxNow, invalidateInbox } = registerOps({ app, logger, getFocusTarget, getSharedStateStore, submitOwnerApproval, scheduleImmediateSlotRefill });
+invalidateInboxRef = invalidateInbox;
 
 // ---- "Needs you" -> discuss with the research agent, then act on the decision ----
 app.post("/api/inbox/:issue/discuss", async (c) => {
@@ -2931,6 +2940,7 @@ app.post("/api/inbox/:issue/action", async (c) => {
           plannerSession.linkedIssue.redesign = true;
           savePlannerSessionToDisk(plannerSession);
         }
+        state.upsertItem(repoFull, issueNumber, { redesigning: true });
         return c.json({ ok: true, message: `Ask the research agent to draft the new plan for #${issueNumber}, then publish it; #${issueNumber} closes when it is published` });
       default:
         return c.json({ error: "Unknown action (retry, requeue, close or redesign)" }, 400);

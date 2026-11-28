@@ -197,3 +197,29 @@ test("the coordinator splits a too-large issue, triages the backlog, and skips r
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Needs you clears what was acted on: deferred or redesigning items, resolved watchdog conditions", async () => {
+  const { createWatchdog } = await import("../src/ops.mjs");
+  const inbox = buildInbox({
+    items: [
+      { issueNumber: 1, stage: "blocked", reason: "x", deferred: true },
+      { issueNumber: 2, stage: "needs_owner_approval", reason: "y", redesigning: true },
+      { issueNumber: 3, stage: "blocked", reason: "z" },
+    ],
+    waitingIssues: [{ number: 2, title: "being redesigned" }, { number: 1, title: "deferred" }],
+    coordinator: { needDecision: 4 },
+  });
+  assert.deepEqual(inbox.entries.map((e) => e.issue), [3], "deferred and redesigning items are not waiting on you; no stale coordinator line");
+  let t = 0;
+  const w = createWatchdog({ alert: async () => {}, now: () => t, noProgressPasses: 2, stuckMinutes: 30 });
+  w.recordPass({ results: [] }, { queued: 3 });
+  w.recordPass({ results: [] }, { queued: 3 });
+  assert.equal(w.status().active.length, 1, "no progress is active");
+  w.recordPass({ results: [{}] }, { queued: 3 });
+  t = 31 * 60_000;
+  w.checkPipelines([{ repo: "o/r", issueNumber: 9, phase: "gate_a", updatedAt: new Date(0).toISOString() }]);
+  assert.deepEqual(w.status().active.map((a) => a.title), ["Pipeline #9 looks stuck"], "progress resumed, so only the stuck pipeline remains");
+  w.checkPipelines([]);
+  assert.deepEqual(w.status().active, [], "the pipeline finished, so nothing is active");
+  assert.ok(w.status().alerts.length >= 2, "history is kept, just not shown as needing you");
+});

@@ -5,7 +5,7 @@ import { Cron } from "croner";
 import type { Hono } from "hono";
 import { sendFactoryAlert } from "./alerts.mjs";
 import { getRepoConfig, loadConfig } from "./config.mjs";
-import { coordinatorStatus, readyToQueue } from "./coordinator.mjs";
+import { coordinatorStatus, markTriage, readyToQueue } from "./coordinator.mjs";
 import { finishIssuePipeline, getLiveAgentsSnapshot } from "./drivers/stream-tracker.mjs";
 import { listAttempts } from "./evals.mjs";
 import { closeIssue, closePullRequest, commentOnIssue, editIssueLabels, fetchOpenIssuesByLabel } from "./github.mjs";
@@ -70,7 +70,7 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
     const config = loadConfig();
     const repoConfig = getRepoConfig(config, getFocusTarget().repo);
     const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
-    if (!force && waitingCache.repo === repoFull && Date.now() - waitingCache.at < 5 * 60_000) return;
+    if (!force && waitingCache.repo === repoFull && Date.now() - waitingCache.at < 60_000) return;
     const issues = await fetchOpenIssuesByLabel(repoConfig.owner, repoConfig.name, config.labels.needsApproval).catch(() => null);
     if (issues) waitingCache = { at: Date.now(), repo: repoFull, issues };
   }
@@ -161,11 +161,16 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
         failed.push(n);
       }
     }
+    markTriage(config.runtime.stateFile, repoFull, issues.filter((n) => !failed.includes(n)), String(body.action));
     await refreshWaiting(true);
     scheduleImmediateSlotRefill("inbox_bulk");
     return c.json({ ok: failed.length === 0, done: issues.length - failed.length, failed });
   });
-  app.post("/api/self-test", async (c) => c.json(await selfTestNow()));
+  // Re-checks logins too, so fixed tokens clear from "Needs you" right away.
+  app.post("/api/self-test", async (c) => {
+    await credentialsNow().catch(() => null);
+    return c.json(await selfTestNow());
+  });
   app.get("/api/health", (c) => {
     const ok = lastSelfTest?.ok !== false;
     // busy: pipelines mid-run; self-update waits for them so no agent work is cut off.
@@ -173,5 +178,9 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
     return c.json({ ok, busy, selfTest: lastSelfTest, credentials: lastCredentials, watchdog: watchdog.status() }, ok ? 200 : 503);
   });
 
-  return { runFactoryPassWatched, inboxNow };
+  /** An owner action changed what waits for them: re-read GitHub on the next inbox load. */
+  const invalidateInbox = () => {
+    waitingCache.at = 0;
+  };
+  return { runFactoryPassWatched, inboxNow, invalidateInbox };
 }

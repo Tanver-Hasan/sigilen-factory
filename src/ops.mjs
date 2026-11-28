@@ -14,6 +14,7 @@ const ACTIVE_PHASES = new Set(["implementing", "gate_a", "bugbot", "gate_b", "cr
 export function createWatchdog({ alert = async () => {}, now = () => Date.now(), noProgressPasses = 6, repeatThreshold = 3, stuckMinutes = 30 } = {}) {
   const errors = new Map();
   const stuckAlerted = new Set();
+  const stuckNow = new Map();
   const recent = [];
   let idlePasses = 0;
   let noProgressAlerted = false;
@@ -49,13 +50,17 @@ export function createWatchdog({ alert = async () => {}, now = () => Date.now(),
     },
     checkPipelines(pipelines = []) {
       const stuck = [];
+      const seenKeys = new Set(pipelines.map((p) => `${p.repo}#${p.issueNumber}`));
+      for (const key of [...stuckNow.keys()]) if (!seenKeys.has(key)) stuckNow.delete(key);
       for (const p of pipelines) {
         const key = `${p.repo}#${p.issueNumber}`;
         const quietMs = now() - Date.parse(p.updatedAt || p.startedAt || "");
         if (!ACTIVE_PHASES.has(p.phase) || !(quietMs > stuckMinutes * 60_000)) {
           stuckAlerted.delete(key);
+          stuckNow.delete(key);
           continue;
         }
+        stuckNow.set(key, { title: `Pipeline #${p.issueNumber} looks stuck`, detail: `No activity for ${Math.round(quietMs / 60_000)} minutes in ${p.phase}.` });
         stuck.push({ repo: p.repo, issue: p.issueNumber, phase: p.phase, quietMinutes: Math.round(quietMs / 60_000) });
         if (!stuckAlerted.has(key)) {
           stuckAlerted.add(key);
@@ -65,7 +70,13 @@ export function createWatchdog({ alert = async () => {}, now = () => Date.now(),
       return stuck;
     },
     status() {
-      return { idlePasses, alerts: [...recent].reverse(), errors: [...errors.values()].filter((e) => e.count > 1).slice(-10) };
+      const sixHoursAgo = now() - 6 * 3_600_000;
+      const active = [
+        ...(noProgressAlerted ? [{ title: "Factory is not making progress", detail: `${idlePasses} passes in a row claimed nothing while work is queued.` }] : []),
+        ...[...errors.values()].filter((e) => e.alerted && Date.parse(e.lastAt) >= sixHoursAgo).map((e) => ({ title: `Repeated factory error: ${e.event}`, detail: `${e.message} (${e.count} times)` })),
+        ...stuckNow.values(),
+      ];
+      return { idlePasses, active, alerts: [...recent].reverse(), errors: [...errors.values()].filter((e) => e.count > 1).slice(-10) };
     },
   };
 }
@@ -164,7 +175,9 @@ export function buildInbox({ items = [], rulesPending = 0, coordinator = null, c
   const entries = [];
   const ageDays = (iso) => (Number.isFinite(Date.parse(iso || "")) ? Math.floor((now - Date.parse(iso)) / 86_400_000) : null);
   const tracked = new Set();
+  const hidden = new Set(items.filter((it) => it.deferred || it.redesigning).map((it) => it.issueNumber));
   for (const it of items) {
+    if (hidden.has(it.issueNumber)) continue;
     const age = ageDays(it.updatedAt);
     const base = { issue: it.issueNumber, pr: it.prNumber ?? null, title: it.title || "", ageDays: age, stale: age !== null && age >= 7 };
     if (it.stage === "needs_owner_approval") entries.push({ kind: "decision", ...base, detail: it.reason || "Waiting for your decision" });
@@ -173,7 +186,7 @@ export function buildInbox({ items = [], rulesPending = 0, coordinator = null, c
     tracked.add(it.issueNumber);
   }
   for (const w of waitingIssues) {
-    if (tracked.has(w.number)) continue;
+    if (tracked.has(w.number) || hidden.has(w.number)) continue;
     const age = ageDays(w.updatedAt);
     entries.push({ kind: "decision", issue: w.number, pr: null, title: w.title || "", ageDays: age, stale: age !== null && age >= 7, detail: "Labelled needs-owner-approval on GitHub (no factory run yet)" });
   }
@@ -181,9 +194,9 @@ export function buildInbox({ items = [], rulesPending = 0, coordinator = null, c
   entries.sort((a, b) => (b.ageDays ?? -1) - (a.ageDays ?? -1));
   for (const r of readyToQueue) entries.push({ kind: "ready", issue: r.number, pr: null, title: r.title || "", detail: r.notes || "Ready to build on main (found by the coordinator)" });
   if (rulesPending > 0) entries.push({ kind: "rules", detail: `${rulesPending} learned rule(s) waiting for approval` });
-  if (coordinator?.needDecision > 0) entries.push({ kind: "coordinator", detail: `${coordinator.needDecision} queued issue(s) need a product decision` });
+  void coordinator; // questions the coordinator raised appear above as individual needs-owner-approval issues
   for (const w of credentials?.warnings || []) entries.push({ kind: "credentials", detail: `${w.name}: ${w.detail}` });
-  for (const a of (watchdog?.alerts || []).slice(0, 5)) entries.push({ kind: "watchdog", detail: `${a.title}: ${a.detail}`, at: a.at });
+  for (const a of watchdog?.active || []) entries.push({ kind: "watchdog", detail: `${a.title}: ${a.detail}` });
   for (const c of (selfTest?.checks || []).filter((x) => !x.ok)) entries.push({ kind: "self_test", detail: `${c.name}: ${c.detail}` });
   return { total: entries.length, entries };
 }

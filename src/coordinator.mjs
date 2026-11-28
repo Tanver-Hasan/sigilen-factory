@@ -305,3 +305,17 @@ export function hasResearchProposal(stateFile, repoFull, issueNumber) {
     return false;
   }
 }
+
+/** The owner acted on issues the coordinator proposed ("ready to queue"): stop proposing them. */
+export function markTriage(stateFile, repoFull, numbers, status) {
+  try {
+    const store = storeFor(stateFile);
+    for (const n of numbers) {
+      const key = `${repoFull}#${n}`;
+      if (store.data.issues[key]) store.data.issues[key].triage = status;
+    }
+    store.save();
+  } catch {
+    // nothing proposed
+  }
+}
