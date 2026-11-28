@@ -22,6 +22,15 @@ function percentile(sorted, p) {
 
 /** @param {Array<{ timeline?: Record<string, string> }>} items */
 export function computeLeadTimeStats(items = []) {
+  // CI split into waiting for a runner and running (measured per commit from the slowest job).
+  const split = (key) => {
+    const values = items.map((it) => Number(it?.ciTiming?.[key])).filter((v) => Number.isFinite(v) && v >= 0).sort((a, b) => a - b);
+    return { stage: key === "queueMs" ? "ci_queue" : "ci_run", from: "jobCreated", to: key === "queueMs" ? "jobStarted" : "jobCompleted", count: values.length, p50Ms: percentile(values, 50), p90Ms: percentile(values, 90) };
+  };
+  return [...computeMilestoneStats(items), split("queueMs"), split("runMs")];
+}
+
+function computeMilestoneStats(items) {
   return LEAD_TIME_STAGES.map(([name, from, to]) => {
     const durations = [];
     for (const item of items) {

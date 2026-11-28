@@ -43,6 +43,7 @@ import {
   rerunFailedWorkflow,
   resolveReviewThread,
   updatePrBranch,
+  fetchCiTiming,
 } from "./github.mjs";
 import { runMaintainCheck } from "./maintain.mjs";
 import { evaluateMergePolicy } from "./policy.mjs";
@@ -1214,7 +1215,17 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
 
     // 2. CI is green and review threads are clear. Devin must have reviewed this
     // commit and left no comments before merge or deploy.
-    if (ci.state === "SUCCESS" && prBound) state.markStage(repoFull, issueNumber, "ciGreenAt");
+    if (ci.state === "SUCCESS" && prBound) {
+      state.markStage(repoFull, issueNumber, "ciGreenAt");
+      // Measure where CI time went (runner queue vs running), once per commit, for the lead-time view.
+      if (saved?.ciTiming?.sha !== pr.headRefOid) {
+        const timing = await fetchCiTiming(repoConfig.owner, repoConfig.name, pr.headRefOid).catch(() => null);
+        if (timing) {
+          state.upsertItem(repoFull, issueNumber, { ciTiming: { sha: pr.headRefOid, ...timing } });
+          prLogger?.info?.("ci_timing", { pr: pr.number, job: timing.job, queueMin: Math.round(timing.queueMs / 60_000), runMin: Math.round(timing.runMs / 60_000) });
+        }
+      }
+    }
     // The Devin review below runs while CI is still pending, so both proceed in parallel.
     const devinAssessment = assessDevinReview({ pr, saved });
     if (
@@ -1245,15 +1256,28 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
         continue;
       }
       if (!review.ok) {
-        // CLI skipped/unhealthy: keep waiting for GitHub Devin status (or a healthy CLI). Do not
-        // rewrite pending every minute — that hid a clear StatusContext and blocked merges (#1231).
-        if (!review.skipped) {
-          state.upsertItem(repoFull, issueNumber, {
-            devinReview: { headOid: pr.headRefOid, cleared: false, commentCount: 0, pending: true, comments: [] },
-          });
+        // Reviewer time limit: once CI is green (threads were cleared above), wait at most FACTORY_REVIEW_WAIT_MAX_MIN
+        // (30) minutes for the Devin review before continuing; Gate B already reviewed this exact change. 0 = wait forever.
+        const greenAt = Date.parse(state.getItem(repoFull, issueNumber)?.timeline?.ciGreenAt || "");
+        const waitedMin = Number.isFinite(greenAt) ? (Date.now() - greenAt) / 60_000 : 0;
+        const limitMin = Number(process.env.FACTORY_REVIEW_WAIT_MAX_MIN ?? 30);
+        if (!(ci.state === "SUCCESS" && limitMin > 0 && waitedMin >= limitMin)) {
+          // CLI skipped/unhealthy: keep waiting for GitHub Devin status (or a healthy CLI). Do not
+          // rewrite pending every minute — that hid a clear StatusContext and blocked merges (#1231).
+          if (!review.skipped) {
+            state.upsertItem(repoFull, issueNumber, {
+              devinReview: { headOid: pr.headRefOid, cleared: false, commentCount: 0, pending: true, comments: [] },
+            });
+          }
+          outcomes.push({ pr: pr.number, issue: issueNumber, action: "devin_review_pending" });
+          continue;
         }
-        outcomes.push({ pr: pr.number, issue: issueNumber, action: "devin_review_pending" });
-        continue;
+        prLogger?.info?.("devin_review_wait_limit", { pr: pr.number, waitedMin: Math.round(waitedMin), limitMin });
+        if (saved?.devinReviewSkippedHead !== pr.headRefOid) {
+          state.upsertItem(repoFull, issueNumber, { devinReviewSkippedHead: pr.headRefOid });
+          await commentOnIssue(repoConfig.owner, repoConfig.name, issueNumber, `Devin review did not report on PR #${pr.number} within ${limitMin} minutes of green CI. The independent Gate B review already passed for this exact change, so the factory continues under the merge policy.`).catch(() => {});
+        }
+        review.comments = [];
       }
       if (review.comments.length > 0) {
         try {

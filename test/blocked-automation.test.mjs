@@ -49,3 +49,15 @@ test("pre-checks use fix retries, not Gate B cycles; a deferral clears the block
   const coord = fs.readFileSync(new URL("../src/coordinator.mjs", import.meta.url), "utf8");
   assert.match(coord, /add: \["deferred"\], remove: \[labels\.needsApproval, labels\.queued, labels\.blocked\]/);
 });
+
+test("lead time splits CI into waiting for a runner and running; the reviewer wait is capped once CI is green", async () => {
+  const { computeLeadTimeStats } = await import("../src/lead-time.mjs");
+  const stats = computeLeadTimeStats([{ ciTiming: { queueMs: 600_000, runMs: 1_200_000 } }, { ciTiming: { queueMs: 60_000, runMs: 900_000 } }]);
+  const byStage = Object.fromEntries(stats.map((s) => [s.stage, s]));
+  assert.equal(byStage.ci_queue.count, 2);
+  assert.equal(byStage.ci_queue.p50Ms, 60_000);
+  assert.equal(byStage.ci_run.p90Ms, 1_200_000);
+  const src = fs.readFileSync(new URL("../src/shepherd.mjs", import.meta.url), "utf8");
+  assert.match(src, /const limitMin = Number\(process\.env\.FACTORY_REVIEW_WAIT_MAX_MIN \?\? 30\);/);
+  assert.match(src, /if \(!\(ci\.state === "SUCCESS" && limitMin > 0 && waitedMin >= limitMin\)\) \{/, "only after green CI and the time limit");
+});

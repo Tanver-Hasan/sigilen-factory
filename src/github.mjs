@@ -500,6 +500,27 @@ export async function rerunFailedRuns(owner, name, headSha) {
   return ids.length;
 }
 
+/**
+ * Where CI time goes for a commit: for its slowest job, how long it waited for a runner (queue) and how long it ran.
+ * Returns null when GitHub has no finished jobs for the commit yet.
+ */
+export async function fetchCiTiming(owner, name, headSha) {
+  const { stdout } = await ghRead(["api", `repos/${owner}/${name}/actions/runs?head_sha=${headSha}&per_page=20`, "--jq", "[.workflow_runs[].id]"]);
+  let slowest = null;
+  for (const id of JSON.parse(stdout || "[]").slice(0, 8)) {
+    const jobs = await ghRead(["api", `repos/${owner}/${name}/actions/runs/${id}/jobs?per_page=50`, "--jq", "[.jobs[] | {created_at, started_at, completed_at, name}]"]).catch(() => ({ stdout: "[]" }));
+    for (const j of JSON.parse(jobs.stdout || "[]")) {
+      const created = Date.parse(j.created_at || "");
+      const started = Date.parse(j.started_at || "");
+      const completed = Date.parse(j.completed_at || "");
+      if (![created, started, completed].every(Number.isFinite) || completed < started) continue;
+      const total = completed - created;
+      if (!slowest || total > slowest.totalMs) slowest = { job: j.name, queueMs: Math.max(0, started - created), runMs: completed - started, totalMs: total };
+    }
+  }
+  return slowest;
+}
+
 export async function linkSubIssue(owner, name, parentNumber, childNumber) {
   const { stdout } = await ghRun(
     "gh",
