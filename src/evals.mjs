@@ -410,3 +410,33 @@ export function plannerGuidance(state, repo, { limit = 8 } = {}) {
     .slice(0, limit)
     .map((a) => `#${a.issueNumber} ${a.title ? `(${a.title.slice(0, 80)}) ` : ""}was blocked: ${a.blockedReason.replace(/\s+/g, " ").slice(0, 200)}`);
 }
+
+/**
+ * The implementer CLI with the best record on these packages (merged rate 60%, first-pass rate 40%), among
+ * `candidates`, when at least two candidates have `minRuns` attempts there and the best beats `current` by 15 points.
+ * Returns null when there is not enough evidence.
+ */
+export function bestImplementerForPackages(state, repo, packages = [], candidates = [], current = "", { minRuns = 4, limit = 400 } = {}) {
+  if (!packages.length || candidates.length < 2 || !state?.db) return null;
+  const rows = db(state).prepare("SELECT outcome, data FROM eval_attempts WHERE repo = ? ORDER BY started_at DESC LIMIT ?").all(repo, limit);
+  const stats = new Map();
+  for (const row of rows) {
+    const a = JSON.parse(String(row.data || "{}"));
+    const impl = a.roles?.implementer;
+    const driver = String((typeof impl === "string" ? impl : impl?.driver) || "").toLowerCase();
+    if (!driver || !candidates.includes(driver) || !(a.packages || []).some((p) => packages.includes(p))) continue;
+    if (row.outcome === "in_progress") continue;
+    const s = stats.get(driver) || { runs: 0, merged: 0, firstPass: 0 };
+    s.runs++;
+    if (row.outcome === "merged" || row.outcome === "deployed") s.merged++;
+    if ((a.gateARetries || 0) === 0 && (a.gateBCycles || 0) <= 1) s.firstPass++;
+    stats.set(driver, s);
+  }
+  const scored = [...stats].filter(([, s]) => s.runs >= minRuns).map(([d, s]) => [d, (100 * s.merged / s.runs) * 0.6 + (100 * s.firstPass / s.runs) * 0.4]);
+  if (scored.length < 2) return null;
+  scored.sort((x, y) => y[1] - x[1]);
+  const [best, bestScore] = scored[0];
+  const currentScore = scored.find(([d]) => d === current)?.[1];
+  if (best === current || (currentScore !== undefined && bestScore - currentScore < 15)) return null;
+  return best;
+}

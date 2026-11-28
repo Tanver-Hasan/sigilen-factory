@@ -37,6 +37,8 @@ COPY web ./web
 COPY src ./src
 # Durable workflows (Workflow SDK): compiled by `workflow build` during `npm run build`.
 COPY workflows ./workflows
+# Operational scripts (the nightly sandbox end-to-end check runs scripts/e2e-sandbox.mjs).
+COPY scripts ./scripts
 
 RUN npm run build
 

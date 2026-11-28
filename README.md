@@ -289,6 +289,12 @@ Set a **read-only** Cloudflare token (`CLOUDFLARE_READONLY_API_TOKEN` + `CLOUDFL
     auto-approve for labels you choose: `FACTORY_AUTO_APPROVE_LABELS=tests,docs`.
   - *Durable runs* panel in Build (list, cancel), an alert when durable workflows stay unavailable for 15 minutes,
     and the workflow database (`pg_dump`) in the daily backup.
+- **Routing by results**: before an issue starts, the CLI with the best record on the issue's packages (merged rate
+  and first-pass rate, at least 4 attempts each for two CLIs, 15 points better) becomes its implementer; the scheduled
+  one moves into failover (`kind_routing` in the logs; `FACTORY_KIND_ROUTING=false` turns it off).
+- **Nightly end-to-end check**: with `E2E_SANDBOX_REPO` set (and the sandbox in `config/repos.json`), the factory opens
+  a trivial issue there every night at 02:30 (`FACTORY_E2E_CRON`) and checks it is built, merged and closed by the
+  real CLIs; a failure alerts. `POST /api/e2e/run` runs it now, `GET /api/e2e/last` shows the last result.
 - **Architecture**:
   - *Factory identity*: with a GitHub App configured (`FACTORY_GITHUB_APP_*`), installation tokens are minted and
     refreshed every 45 minutes and every gh/git call acts as the app (`<app>[bot]`), so branch rules can keep it off

@@ -1,3 +1,4 @@
+import { bestImplementerForPackages } from "./evals.mjs";
 import os from "node:os";
 import { ensureWarmWorktrees } from "./worktree.mjs";
 import { failureSummary, recordFailure, shouldStop } from "./fingerprints.mjs";
@@ -1914,7 +1915,18 @@ export async function runFactoryPass({
       }
       return null;
     },
-    runTask: async ({ issue, epic: issueEpic, assigned }) => {
+    runTask: async ({ issue, epic: issueEpic, assigned: scheduled }) => {
+      // Per-kind routing: the CLI with the best record on this issue's packages implements it (needs evidence).
+      let assigned = scheduled;
+      if (scheduled && !config.runtime.driverPinned && process.env.FACTORY_KIND_ROUTING !== "false") {
+        const chain = [scheduled.primary, ...String(scheduled.failover || "").split(",")].map((d) => String(d).trim()).filter(Boolean);
+        const packages = extractLessonMetadata(`${issue.title || ""}\n${issue.body || ""}`).packages;
+        const better = bestImplementerForPackages(state, repoFull, packages, chain, scheduled.primary);
+        if (better) {
+          assigned = { ...scheduled, primary: better, failover: chain.filter((d) => d !== better).join(",") };
+          logger.info("kind_routing", { issue: issue.number, packages, from: scheduled.primary, to: better });
+        }
+      }
       const issueConfig =
         assigned && !config.runtime.driverPinned
           ? {

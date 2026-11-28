@@ -414,6 +414,24 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
     return { items, groups };
   };
   app.get("/api/inbox/suggestions", async (c) => c.json(await groupedSuggestions()));
+
+  // Nightly end-to-end check against the sandbox repo (real CLIs, real GitHub): opens a trivial issue and waits for it
+  // to be built, merged and closed. Runs on the factory host (the CLIs and their logins live here), alerts on failure.
+  const e2e: { at: string | null; ok: boolean | null; detail: string } = { at: null, ok: null, detail: "" };
+  const runE2e = async () => {
+    if (!process.env.E2E_SANDBOX_REPO) return { skipped: "E2E_SANDBOX_REPO is not set" };
+    const res = await runCmd(process.execPath, [path.join(process.cwd(), "scripts", "e2e-sandbox.mjs")], {
+      timeoutMs: ((Number(process.env.E2E_TIMEOUT_MIN) || 60) + 5) * 60_000,
+      env: { ...process.env, FACTORY_URL: `http://127.0.0.1:${process.env.PORT || 3000}` },
+    });
+    Object.assign(e2e, { at: new Date().toISOString(), ok: res.code === 0, detail: String(res.stdout || res.stderr || "").trim().split("\n").slice(-3).join(" | ").slice(0, 400) });
+    logger.info("e2e_sandbox_done", { ok: e2e.ok });
+    if (!e2e.ok) await sendFactoryAlert({ event: "e2e_sandbox_failed", title: "The nightly sandbox end-to-end check failed", detail: e2e.detail }).catch(() => {});
+    return e2e;
+  };
+  new Cron(process.env.FACTORY_E2E_CRON || "30 2 * * *", { protect: true }, () => void runE2e().catch(() => {}));
+  app.get("/api/e2e/last", (c) => c.json(e2e));
+  app.post("/api/e2e/run", async (c) => c.json(await runE2e()));
   app.post("/api/inbox/suggest-all", async (c) => c.json({ computed: await precomputeSuggestions() }));
   if (process.env.FACTORY_PRECOMPUTE_SUGGESTIONS !== "false") {
     new Cron(process.env.FACTORY_PRECOMPUTE_SUGGESTIONS_CRON || "*/30 * * * *", { protect: true }, () => void precomputeSuggestions().catch(() => {}));
