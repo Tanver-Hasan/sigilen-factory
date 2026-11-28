@@ -197,6 +197,35 @@ Set a **read-only** Cloudflare token (`CLOUDFLARE_READONLY_API_TOKEN` + `CLOUDFL
 - **Self-heal:** issues already blocked only because an open issue has not landed are converted to waiting the same
   way, once each.
 
+## Running unattended
+
+- **Needs you** (Mission Control): one list of decisions, blocked work, rule approvals, login warnings and factory
+  health, with a daily digest to your alert channel (`FACTORY_DIGEST_SCHEDULE`, Slack/Discord/webhook settings).
+- **Watchdog**: a start-up self-test (GitHub, the queue, git, CLIs; `GET /api/health`, `POST /api/self-test`), an
+  alert when work is queued but passes claim nothing, when the same error repeats, and when a pipeline in an active
+  step goes quiet for 30 minutes.
+- **Agent supervision, not a timer**: agents keep working while they make progress (new output or tool calls, or
+  changes in the worktree). A run is stopped only when it loops, prints nothing for 10 minutes, or makes no progress
+  for 20 (`FACTORY_AGENT_NO_PROGRESS_MIN`); the next CLI continues from the partial work. A safety ceiling of 4 hours
+  (2 for fixers and verifiers; `FACTORY_AGENT_MAX_MIN`, `FACTORY_AGENT_MAX_MIN_SHORT`, `0` = none) guards against
+  runaway use.
+- **Self-update**: `scripts/self-update.ps1` (Windows Task Scheduler) or `scripts/self-update.sh` (cron), every 15
+  minutes: updates only when the factory repo's `main` is ahead and its CI passed, rebuilds, waits for `/api/health`,
+  and rolls back if unhealthy. Skips when the checkout has local edits.
+- **Safeguards**: at most `FACTORY_MAX_ISSUES_PER_HOUR` (12) new issues per repo per hour and no duplicate titles
+  within a day; a broken `main` gets one P0 issue that is fixed first; a CI failure that does not reproduce locally
+  re-runs CI once (suspected flaky; listed in `flaky-tests.json`) before any fix.
+- **Logins**: GitHub and Cloudflare tokens are checked daily (`FACTORY_CREDENTIALS_SCHEDULE`) and flagged 7 days
+  before they expire.
+- **Backups**: daily snapshot of the state volume (`FACTORY_BACKUP_SCHEDULE`, keeps `FACTORY_BACKUP_KEEP` = 14 days).
+- **Models from evals**: with at least 8 runs (`FACTORY_EVAL_ROUTING_MIN_RUNS`), a driver scoring 25+ points below
+  the best is no longer picked first (it stays in the failover chain); `FACTORY_EVAL_ROUTING=false` turns it off.
+- **Research tasks**: the coordinator writes a research proposal for design issues; approving it adds
+  `research-approved`, and the factory then writes the design document.
+- **Security auto-merge** (`mergePolicy.securityAutoMerge`, off by default): PRs blocked only by `security` may merge
+  when small (8 files / 300 lines), Gate B-Sec passed, CI is green and no threads are open.
+- **Nightly smoke** (`.github/workflows/nightly-smoke.yml`, `npm run smoke`): the end-to-end flows run every night.
+
 ## Coordinator and autonomous PR decisions
 
 - **Coordinator** (every 30 minutes, `FACTORY_COORDINATOR_SCHEDULE`, or "Check queue now" on the Build view): a

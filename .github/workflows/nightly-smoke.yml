@@ -1,0 +1,28 @@
+name: Nightly factory smoke
+
+# Exercises the real flows end to end (queue -> claim -> implement -> Gate A -> Bugbot -> Gate B -> PR,
+# Run Next and the no-epic queue, PR shepherding) every night, so a broken change is caught before it
+# reaches the factory that works on your repos.
+on:
+  schedule:
+    - cron: "30 1 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run smoke
+      - run: npm test
+      - run: npm run build

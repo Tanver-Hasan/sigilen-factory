@@ -60,7 +60,19 @@ export function evaluateMergePolicy({
 
   const labelSet = new Set(issueLabels);
   const blockingLabels = (mergePolicy.requireHumanLabels ?? []).filter((l) => labelSet.has(l));
-  if (blockingLabels.length > 0) {
+  // Opt-in: PRs blocked only by security-type labels may merge when small and fully verified (Gate B-Sec
+  // passed, CI green, no open threads). High-risk paths still need a human. Off unless enabled.
+  const sec = mergePolicy.securityAutoMerge;
+  const securityAutoOk =
+    Boolean(sec?.enabled) &&
+    blockingLabels.length > 0 &&
+    blockingLabels.every((l) => (sec.labels || ["security"]).includes(l)) &&
+    verifierPassed &&
+    ciGreen &&
+    unresolvedThreads === 0 &&
+    changedFiles.length <= (sec.maxFiles ?? 8) &&
+    linesChanged <= (sec.maxLines ?? 300);
+  if (blockingLabels.length > 0 && !securityAutoOk) {
     reasons.push(`high_risk_labels:${blockingLabels.join(",")}`);
   }
 

@@ -21,7 +21,8 @@
     "run": "node src/cli.mjs run",
     "shepherd": "node src/cli.mjs shepherd",
     "status": "node src/cli.mjs status",
-    "labels:sync": "node src/cli.mjs labels"
+    "labels:sync": "node src/cli.mjs labels",
+    "smoke": "node --test test/e2e-pipeline.test.mjs test/wip-limit.test.mjs test/delivery-speed.test.mjs test/regressions.test.mjs"
   },
   "dependencies": {
     "@earendil-works/pi-ai": "1.6.1",

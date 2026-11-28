@@ -1,6 +1,7 @@
 import path from "node:path";
 import { commentOnIssue, createIssue, editIssueLabels, fetchPrDetails, mergePullRequest, replyToReviewThread, resolveReviewThread } from "./github.mjs";
 import { LessonsAndEvalsStore } from "./lessons.mjs";
+import { recordMergeOutcome } from "./shepherd.mjs";
 
 /**
  * Owner override: merge a factory PR despite open review findings. The threads get the owner's reason and
@@ -50,5 +51,10 @@ export async function mergeAnyway({ config, repoConfig, state, issueNumber, reas
   }
   state.upsertItem(repoFull, issueNumber, { stage: "merged", prNumber, mergedAt: new Date().toISOString(), reason: "", fixRejections: [], escalated: false });
   state.markStage(repoFull, issueNumber, "mergedAt");
+  try {
+    recordMergeOutcome(state, repoFull, issueNumber, new Date().toISOString());
+  } catch {
+    // eval bookkeeping only
+  }
   return { merged: true, prNumber, resolvedThreads: open.length, followUp: followUp?.number ?? null };
 }

@@ -1,0 +1,44 @@
+# Self-update the factory on this machine (run every 15 minutes from Task Scheduler).
+# Updates only when the factory repo's main is ahead AND its CI passed; rebuilds, waits for /api/health,
+# and rolls back to the previous commit if the new version is unhealthy. Skips when there are local edits.
+param(
+  [string]$HealthUrl = "http://localhost:$(if ($env:PORT) { $env:PORT } else { '3000' })/api/health",
+  [int]$HealthTimeoutSec = 180
+)
+$ErrorActionPreference = "Stop"
+Set-Location (Resolve-Path "$PSScriptRoot\..")
+$compose = @("compose", "--env-file", ".env", "-f", "docker/docker-compose.yml")
+
+if (git status --porcelain) { Write-Output "self-update: local changes present; commit or stash them first. Skipping."; exit 0 }
+git fetch --quiet origin main
+$local = (git rev-parse HEAD).Trim()
+$remote = (git rev-parse origin/main).Trim()
+if ($local -eq $remote) { exit 0 }
+
+$slug = ((git remote get-url origin) -replace '^.*github\.com[:/]', '' -replace '\.git$', '')
+$ciOk = gh api "repos/$slug/commits/$remote/check-runs" --jq '[.check_runs[].conclusion] | (length > 0 and all(. == "success" or . == "skipped" or . == "neutral"))'
+if ($ciOk -ne "true") { Write-Output "self-update: CI has not passed on $($remote.Substring(0,9)) yet. Waiting."; exit 0 }
+
+function Deploy([string[]]$changed) {
+  if ($changed -match '^docker/Dockerfile\.worker$') { docker build -f docker/Dockerfile.worker -t verifyx-factory-worker:latest . }
+  docker @compose build flue-factory
+  docker @compose up -d flue-factory
+}
+function Healthy() {
+  $deadline = (Get-Date).AddSeconds($HealthTimeoutSec)
+  while ((Get-Date) -lt $deadline) {
+    try { if ((Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 $HealthUrl).StatusCode -eq 200) { return $true } } catch {}
+    Start-Sleep -Seconds 10
+  }
+  return $false
+}
+
+$changed = git diff --name-only $local $remote
+git merge --ff-only --quiet origin/main
+Deploy $changed
+if (Healthy) { Write-Output "self-update: now on $($remote.Substring(0,9))"; exit 0 }
+
+Write-Output "self-update: $($remote.Substring(0,9)) is unhealthy; rolling back to $($local.Substring(0,9))"
+git reset --keep $local
+Deploy $changed
+if (Healthy) { exit 2 } else { Write-Output "self-update: rollback is unhealthy too; check the logs"; exit 3 }

@@ -1,3 +1,4 @@
+import { runCmd as runGitCmd } from "../exec.mjs";
 import { recordAgentRun, saveTranscript, transcriptsDir } from "../evals.mjs";
 import { buildAntigravityInvocation } from "./antigravity.mjs";
 import { buildClaudeInvocation } from "./claude.mjs";
@@ -151,6 +152,7 @@ export function selectDistributedDrivers({
   // Optional eval-driven tie-breaker: map driver -> empirical score (shipRate*0.6 + firstPass*0.4)
   // only when a driver has >= 2 recorded runs so cold-start drivers aren't penalized.
   const driverEvalScore = new Map();
+  const driverEvalRuns = new Map();
   if (Array.isArray(evalScorecards)) {
     for (const card of evalScorecards) {
       const drv = normalizeDriverName(card?.driver);
@@ -160,11 +162,21 @@ export function selectDistributedDrivers({
       const score = ship * 0.6 + fp * 0.4;
       if (!driverEvalScore.has(drv) || score > driverEvalScore.get(drv)) {
         driverEvalScore.set(drv, score);
+        driverEvalRuns.set(drv, card.runs || 0);
       }
     }
   }
 
-  const pool = healthy.length > 0 ? healthy : ordered;
+  // Eval routing: with enough runs to judge, a driver scoring far below the best is not picked as primary
+  // (it stays in the failover chain). FACTORY_EVAL_ROUTING=false turns this off.
+  const minRuns = Number(process.env.FACTORY_EVAL_ROUTING_MIN_RUNS) || 8;
+  const judged = [...driverEvalScore].filter(([d]) => (driverEvalRuns.get(d) || 0) >= minRuns);
+  const bestJudged = judged.length ? Math.max(...judged.map(([, sc]) => sc)) : null;
+  const clearlyWorse = new Set(
+    process.env.FACTORY_EVAL_ROUTING === "false" || bestJudged === null ? [] : judged.filter(([, sc]) => sc <= bestJudged - 25).map(([d]) => d)
+  );
+  const basePool = healthy.length > 0 ? healthy : ordered;
+  const pool = basePool.filter((d) => !clearlyWorse.has(d)).length > 0 ? basePool.filter((d) => !clearlyWorse.has(d)) : basePool;
   const assignments = [];
   for (let i = 0; i < Math.max(1, count); i++) {
     // Pick the healthy provider with the fewest currently active workers;
@@ -182,7 +194,8 @@ export function selectDistributedDrivers({
       }
     }
     busyCounts.set(chosen, minLoad + 1);
-    const fallbackChain = ordered
+    const fallbackChain = [...ordered]
+      .sort((a, b) => (driverEvalScore.has(a) && driverEvalScore.has(b) ? driverEvalScore.get(b) - driverEvalScore.get(a) : 0))
       .filter((d) => {
         if (d === chosen) return false;
         const hs = state?.data?.driverHealth?.[d]?.status;
@@ -235,6 +248,8 @@ export async function invokeAgent(params) {
 
   let rateLimitedAll = true;
   let lastResult = null;
+  // When a run is stopped (loop, stuck, silent, safety limit), the next CLI continues from the partial work.
+  let continuationNote = "";
   let firstFailure = null;
 
   for (const driverName of candidates) {
@@ -252,7 +267,7 @@ export async function invokeAgent(params) {
     const useStreamJson = sandboxRunner === runInSandbox;
     const resumeForDriver = driverName === "claude" ? resumeSessionId : null;
     const inv = buildDriverInvocation(driverName, {
-      prompt,
+      prompt: continuationNote ? `${prompt}\n\n${continuationNote}` : prompt,
       model,
       readOnly,
       allowGithubCli,
@@ -288,15 +303,49 @@ export async function invokeAgent(params) {
     let idleTimedOut = false;
     const idleTimeoutSec = Math.max(
       60,
-      Number.parseInt(process.env.FACTORY_WORKER_IDLE_TIMEOUT_SEC || "180", 10) || 180
+      Number.parseInt(process.env.FACTORY_WORKER_IDLE_TIMEOUT_SEC || "600", 10) || 600
     );
     const idleTimeoutMs = idleTimeoutSec * 1000;
     let idleTimer = null;
+    // Progress monitor instead of a work timer: the agent keeps going while it produces new activity
+    // (new output or tool calls) or changes the worktree; it is stopped only when looping, silent, or with
+    // no progress for FACTORY_AGENT_NO_PROGRESS_MIN minutes (default 20).
+    const noProgressMs = Math.max(5, Number.parseInt(process.env.FACTORY_AGENT_NO_PROGRESS_MIN || "20", 10) || 20) * 60_000;
+    let stopReason = "";
+    let lastProgressAt = Date.now();
+    let lastTreeSig = "";
+    const seenSignals = new Set();
+    const noteProgressLine = (line) => {
+      if (/"type"\s*:\s*"thinking"/.test(line)) return;
+      const sig = line.length > 400 ? `${line.slice(0, 200)}~${line.length}` : line;
+      if (seenSignals.has(sig)) return;
+      if (seenSignals.size > 5000) seenSignals.clear();
+      seenSignals.add(sig);
+      lastProgressAt = Date.now();
+    };
+    const progressTimer = setInterval(async () => {
+      if (!readOnly && worktreePath) {
+        const st = await runGitCmd("git", ["-C", worktreePath, "status", "--porcelain"], { timeoutMs: 15_000 }).catch(() => null);
+        const diff = st ? await runGitCmd("git", ["-C", worktreePath, "diff", "--shortstat"], { timeoutMs: 15_000 }).catch(() => null) : null;
+        const sig = `${st?.stdout || ""}|${diff?.stdout || ""}`;
+        if (st && sig !== lastTreeSig) {
+          lastTreeSig = sig;
+          lastProgressAt = Date.now();
+        }
+      }
+      if (Date.now() - lastProgressAt > noProgressMs) {
+        stopReason ||= "no_progress";
+        logger?.warn("worker_no_progress", { driver: driverName, role, workerId, minutes: Math.round(noProgressMs / 60_000) });
+        abortController.abort();
+      }
+    }, 2 * 60_000);
+    progressTimer.unref?.();
     const resetIdleTimer = () => {
       if (!useStreamJson) return;
       if (idleTimer) clearTimeout(idleTimer);
       idleTimer = setTimeout(() => {
         idleTimedOut = true;
+        stopReason ||= "silent";
         logger?.warn("worker_idle_timeout", {
           driver: driverName,
           role,
@@ -318,15 +367,16 @@ export async function invokeAgent(params) {
       logger,
       onDoomLoop: (info) => {
         doomLoopInfo = info;
+        stopReason ||= "loop";
         abortController.abort();
       },
     });
 
+    // No work timer: only a high safety ceiling against runaway subscription use (0 = none). Loops and stuck
+    // runs are stopped by the progress monitor above.
     const isShortRole = role === "fixer" || role === "verifier";
-    const defaultRoleMin = isShortRole
-      ? Math.min(config.budgets.stepTimeoutMin, Number.parseInt(process.env.FACTORY_FIXER_TIMEOUT_MIN || "12", 10) || 12)
-      : Math.min(config.budgets.stepTimeoutMin, 20);
-    const stepTimeoutMs = Math.max(5, defaultRoleMin) * 60 * 1000;
+    const ceilingMin = Number.parseInt(isShortRole ? (process.env.FACTORY_AGENT_MAX_MIN_SHORT ?? "120") : (process.env.FACTORY_AGENT_MAX_MIN ?? "240"), 10);
+    const stepTimeoutMs = (ceilingMin > 0 ? ceilingMin : 24 * 60) * 60 * 1000;
 
     let result;
     resetIdleTimer();
@@ -348,6 +398,7 @@ export async function invokeAgent(params) {
               if (!/"type"\s*:\s*"thinking"/.test(line)) {
                 resetIdleTimer();
               }
+              noteProgressLine(line);
               tracker.handleLine(line);
               if (capturedLines.length < 20_000) capturedLines.push(line);
             }
@@ -356,6 +407,7 @@ export async function invokeAgent(params) {
       });
     } finally {
       if (idleTimer) clearTimeout(idleTimer);
+      clearInterval(progressTimer);
       signal?.removeEventListener?.("abort", onExternalAbort);
       tracker.finish(result?.code ?? 1);
     }
@@ -387,8 +439,17 @@ export async function invokeAgent(params) {
     const normalizedStdout = useStreamJson
       ? tracker.extractFinalText(result.stdout)
       : result.stdout;
+    if (result.timedOut) stopReason ||= "ceiling";
+    const stopDetail = {
+      loop: "the same tool call kept repeating (a loop)",
+      silent: `there was no output for ${Math.round(idleTimeoutSec / 60)} minutes`,
+      no_progress: `there were no new changes or activity for ${Math.round(noProgressMs / 60_000)} minutes`,
+      ceiling: `the ${ceilingMin}-minute safety limit was reached`,
+    }[stopReason] || "";
     lastResult = {
       ...result,
+      stopReason,
+      stopDetail,
       stdout: normalizedStdout,
       driver: driverName,
       model,
@@ -432,6 +493,9 @@ export async function invokeAgent(params) {
       return { ok: true, rateLimited: false, ...lastResult };
     }
 
+    if (stopReason && !readOnly) {
+      continuationNote = `Note: the previous agent (${driverName}) was stopped because ${stopDetail}. Its partial changes are already in this worktree (see \`git status\` and \`git diff\`). Continue from them instead of starting over${stopReason === "loop" ? ", and change approach rather than repeating the same step" : ""}.`;
+    }
     if (doomLoopInfo) {
       logger?.warn("driver_doom_loop_failover", {
         driver: driverName,
@@ -443,7 +507,7 @@ export async function invokeAgent(params) {
       continue;
     }
 
-    if (idleTimedOut || result.timedOut) {
+    if (idleTimedOut || result.timedOut || stopReason === "no_progress") {
       logger?.warn(idleTimedOut ? "driver_idle_timeout_failover" : "driver_timeout_failover", {
         driver: driverName,
         role,

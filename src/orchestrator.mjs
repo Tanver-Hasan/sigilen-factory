@@ -652,7 +652,9 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
       if (!implRes.ok || implJson?.status === "blocked") {
         const failure = implRes.ok
           ? ""
-          : `Every implementer CLI failed (last: ${implRes.driver || "unknown"}, exit ${implRes.code}${implRes.timedOut ? ", timed out" : ""}). ${
+          : implRes.stopDetail
+            ? `The implementer was stopped because ${implRes.stopDetail} (last CLI: ${implRes.driver || "unknown"}), and the other CLIs could not continue the work either.`
+            : `Every implementer CLI failed (last: ${implRes.driver || "unknown"}, exit ${implRes.code}${implRes.timedOut ? ", timed out" : ""}). ${
               (implRes.stderr || "").trim().slice(-800) || (implRes.stdout || "").trim().slice(-800)
             }`.trim();
         const detail =

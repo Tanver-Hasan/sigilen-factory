@@ -294,7 +294,7 @@ export async function runGateA({
   }
 
   // Research-owned paths (architecture design documents): coding agents must not edit them.
-  const researchOwned = researchOwnedViolations(repoConfig, changedFiles);
+  const researchOwned = (issue.labels || []).includes("research-approved") ? [] : researchOwnedViolations(repoConfig, changedFiles);
   if (researchOwned.length > 0) {
     return {
       passed: false,

@@ -165,6 +165,16 @@
           "architecture/OBSERVABILITY.md",
           "architecture/FRONTEND.md"
         ]
+      },
+      "mergePolicy": {
+        "securityAutoMerge": {
+          "enabled": false,
+          "labels": [
+            "security"
+          ],
+          "maxFiles": 8,
+          "maxLines": 300
+        }
       }
     },
     "verifyx-agentd": {

@@ -131,7 +131,7 @@ export function planBacklog({
     }
 
     // Design / architecture work belongs to the research agents (Research & Plan), not the coding pipeline.
-    if (isResearchTask(issue)) {
+    if (isResearchTask(issue) && !labelSet.has("research-approved")) {
       skipped.push({ issue, reason: "research_task" });
       continue;
     }

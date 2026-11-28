@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { finishIssuePipeline } from "./drivers/stream-tracker.mjs";
 import { runCmdOrThrow } from "./exec.mjs";
 import { currentMainSha, reproduceOnMain } from "./main-worktree.mjs";
@@ -18,6 +19,7 @@ import { LessonsAndEvalsStore } from "./lessons.mjs";
 import {
   closePullRequest,
   commentOnIssue,
+  rerunFailedRuns,
   fetchIssueStates,
   setCommitStatus,
   createIssue,
@@ -1019,8 +1021,24 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
                   `CI on PR #${pr.number} fails in \`${repro.command}\`, and the same test also fails on the latest \`${base}\` (${onMain.sha.slice(0, 9)}), so this change did not cause it. The factory is not spending fix attempts on it and checks again when \`${base}\` changes.`
                 ).catch(() => {});
                 state.upsertItem(repoFull, issueNumber, { ciFailsOnMainSha: onMain.sha });
+                // One top-priority issue to fix main first (titles are de-duplicated by createIssue).
+                await createIssue(repoConfig.owner, repoConfig.name, {
+                  title: `Main is broken: ${String(repro.command || "a CI test").slice(0, 120)}`,
+                  body: `The latest \`${repoConfig.defaultBranch || "main"}\` (${onMain.sha.slice(0, 9)}) fails \`${repro.command}\`, so every PR's CI fails it too (found on PR #${pr.number}).\n\n## Acceptance criteria\n- [ ] \`${repro.command}\` passes on \`${repoConfig.defaultBranch || "main"}\`\n- [ ] The cause is fixed, not the test weakened`,
+                  labels: ["bug", "priority:P0", config.labels.queued],
+                }).catch(() => {});
               }
               outcomes.push({ pr: pr.number, issue: issueNumber, action: "ci_fails_on_main" });
+              continue;
+            }
+          }
+          // Not reproducible here: probably a flaky test. Re-run CI once for this commit before fixing anything.
+          if (!repro.reproduced && saved?.ciRerunHead !== pr.headRefOid) {
+            const reran = await rerunFailedRuns(repoConfig.owner, repoConfig.name, pr.headRefOid).catch(() => 0);
+            state.upsertItem(repoFull, issueNumber, { ciRerunHead: pr.headRefOid });
+            if (reran > 0) {
+              recordFlaky(config, repoFull, { pr: pr.number, files: repro.files || [], checks: ci.failedChecks || [] });
+              outcomes.push({ pr: pr.number, issue: issueNumber, action: "ci_rerun_flaky" });
               continue;
             }
           }
@@ -1664,7 +1682,7 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
   return outcomes;
 }
 
-function recordMergeOutcome(state, repoFull, issueNumber, mergedAt) {
+export function recordMergeOutcome(state, repoFull, issueNumber, mergedAt) {
   const readyAt = Date.parse(state.getItem(repoFull, issueNumber)?.timeline?.prReadyAt || "");
   setOutcome(state, repoFull, issueNumber, "merged", {
     mergedAt,
@@ -1776,4 +1794,18 @@ export async function openPostDeployCheck({ config, repoConfig, state, item, log
   await commentOnIssue(repoConfig.owner, repoConfig.name, item.issueNumber, `Opened #${created.number} for the after-deploy checks (they need the live system).`).catch(() => {});
   logger?.info?.("post_deploy_check_opened", { issue: item.issueNumber, followUp: created.number });
   return created;
+}
+
+/** Suspected flaky tests (CI failed, local re-run passed), kept next to the state for review. */
+function recordFlaky(config, repoFull, entry) {
+  if (!config?.runtime?.stateFile) return;
+  const file = path.join(path.dirname(config.runtime.stateFile), "flaky-tests.json");
+  let data = {};
+  try {
+    data = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    // first entry
+  }
+  data[repoFull] = [...(data[repoFull] || []), { ...entry, at: new Date().toISOString() }].slice(-50);
+  fs.writeFileSync(file, JSON.stringify(data, null, 2));
 }

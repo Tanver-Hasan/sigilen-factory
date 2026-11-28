@@ -6,7 +6,7 @@ import { extractFinalJson } from "./gates.mjs";
 import { closeIssue, commentOnIssue, createIssue, editIssueBody, editIssueLabels, fetchIssueComments, fetchIssueForUpdate, fetchIssueStates, fetchOpenIssuesByLabel } from "./github.mjs";
 import { ensureMainWorktree } from "./main-worktree.mjs";
 import { withDependencies } from "./orchestrator.mjs";
-import { parseDependencies } from "./scheduler.mjs";
+import { isResearchTask, parseDependencies } from "./scheduler.mjs";
 
 const ACTIVE_STAGES = new Set(["implementing", "gate_a", "gate_b", "creating_pr", "pr_open", "ready_for_review", "merged", "monitoring_deploy", "blocked", "waiting_dependency"]);
 
@@ -86,6 +86,26 @@ export async function coordinateQueue({ config, repoConfig, state, logger = null
     store.save();
     return run;
   }
+  // Research tasks get a design proposal for the owner (one per run), instead of a coding analysis.
+  let proposalsLeft = 1;
+  for (const issue of [...candidates]) {
+    const names = (issue.labels || []).map((l) => (typeof l === "string" ? l : l.name));
+    if (!isResearchTask(issue) || names.includes("research-approved")) continue;
+    candidates.splice(candidates.indexOf(issue), 1);
+    const key = `${repoFull}#${issue.number}`;
+    if (store.data.issues[key]?.researchProposalAt || proposalsLeft <= 0) continue;
+    proposalsLeft--;
+    const res = await agent({
+      config, state, logger, role: "verifier", tier: "high", readOnly: true, worktreePath: main.path, baseRepoPath: main.basePath,
+      prompt: renderPrompt("research-proposal", { REPO: repoFull, BRANCH: repoConfig.defaultBranch || "main", MAIN_SHA: main.sha.slice(0, 9), ISSUE_NUMBER: issue.number, ISSUE_TITLE: issue.title, ISSUE_BODY: String(issue.body || "").slice(0, 4000) }),
+    });
+    if (!res.ok) continue;
+    const proposal = String(res.stdout || "").replace(/```json[\s\S]*?```\s*$/, "").trim().slice(-6000);
+    await api.commentOnIssue(repoConfig.owner, repoConfig.name, issue.number, `### Research proposal (for your approval)\n\n${proposal}\n\n---\nApprove in Mission Control (with any changes) and the factory writes the design document from this proposal.`).catch(() => {});
+    await api.editIssueLabels(repoConfig.owner, repoConfig.name, issue.number, { add: [labels.needsApproval] }).catch(() => {});
+    store.data.issues[key] = { repo: repoFull, number: issue.number, ready: false, researchProposalAt: new Date().toISOString(), analyzedAt: new Date().toISOString(), mainSha: main.sha };
+    run.proposals = (run.proposals || 0) + 1;
+  }
   const openTitles = queued.map((i) => `- #${i.number} — ${i.title}`).slice(0, 150).join("\n");
   const prompt = renderPrompt("coordinator", {
     REPO: repoFull,
@@ -154,4 +174,13 @@ export async function coordinateQueue({ config, repoConfig, state, logger = null
   store.save();
   logger?.info?.("coordinator_run", run);
   return run;
+}
+
+/** Whether the coordinator posted a research proposal for this issue (approving it allows the design document). */
+export function hasResearchProposal(stateFile, repoFull, issueNumber) {
+  try {
+    return Boolean(storeFor(stateFile).data.issues[`${repoFull}#${issueNumber}`]?.researchProposalAt);
+  } catch {
+    return false;
+  }
 }

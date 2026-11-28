@@ -6,6 +6,7 @@ const ghRead = (args, options) => withRetry(() => runCmdOrThrow("gh", args, opti
 
 const FACTORY_LABEL_SPECS = [
   { name: "factory:queued", color: "0e8a16", description: "Queued for VerifyX software factory" },
+  { name: "research-approved", color: "5319e7", description: "Owner approved the research proposal; the factory may write the design document" },
   { name: "factory:in-progress", color: "fbca04", description: "Claimed by a factory worker" },
   {
     name: "factory:ready-for-review",
@@ -383,7 +384,26 @@ export async function closeIssue(owner, name, issueNumber, comment = "") {
   await runCmdOrThrow("gh", args, { timeoutMs: 30_000 });
 }
 
+const recentIssues = [];
+
+/**
+ * Global safeguard for every place that opens issues (monitor, coordinator, prerequisites, split-offs,
+ * follow-ups): the same title within a day returns the existing issue, and at most
+ * FACTORY_MAX_ISSUES_PER_HOUR (default 12) are opened per repo per hour.
+ */
+export function issueCreationGuard(repo, title, { now = Date.now(), maxPerHour = Number(process.env.FACTORY_MAX_ISSUES_PER_HOUR) || 12 } = {}) {
+  while (recentIssues.length && recentIssues[0].at < now - 86_400_000) recentIssues.shift();
+  const key = String(title || "").trim().toLowerCase();
+  const duplicate = recentIssues.find((r) => r.repo === repo && r.key === key);
+  if (duplicate) return { duplicate };
+  if (recentIssues.filter((r) => r.repo === repo && r.at >= now - 3_600_000).length >= maxPerHour) return { limited: true, maxPerHour };
+  return {};
+}
+
 export async function createIssue(owner, name, { title, body, labels = [] }) {
+  const guard = issueCreationGuard(`${owner}/${name}`, title);
+  if (guard.duplicate) return { url: guard.duplicate.url, number: guard.duplicate.number, duplicate: true };
+  if (guard.limited) throw new Error(`Issue creation paused: ${guard.maxPerHour} issues were already opened in the last hour (FACTORY_MAX_ISSUES_PER_HOUR).`);
   const args = [
     "issue",
     "create",
@@ -400,10 +420,17 @@ export async function createIssue(owner, name, { title, body, labels = [] }) {
   const { stdout } = await runCmdOrThrow("gh", args, { timeoutMs: 45_000 });
   const url = stdout.trim().split("\n").pop();
   const match = url.match(/\/issues\/(\d+)/);
-  return {
-    url,
-    number: match ? Number.parseInt(match[1], 10) : null,
-  };
+  const number = match ? Number.parseInt(match[1], 10) : null;
+  recentIssues.push({ repo: `${owner}/${name}`, key: String(title || "").trim().toLowerCase(), url, number, at: Date.now() });
+  return { url, number };
+}
+
+/** Re-run the failed jobs of every failed workflow run for a commit (once, for a suspected flaky test). */
+export async function rerunFailedRuns(owner, name, headSha) {
+  const { stdout } = await ghRead(["api", `repos/${owner}/${name}/actions/runs?head_sha=${headSha}&per_page=20`, "--jq", "[.workflow_runs[] | select(.conclusion == \"failure\") | .id]"], { timeoutMs: 30_000 });
+  const ids = JSON.parse(stdout || "[]");
+  for (const id of ids.slice(0, 5)) await runCmdOrThrow("gh", ["run", "rerun", String(id), "--failed", "-R", `${owner}/${name}`], { timeoutMs: 30_000 }).catch(() => {});
+  return ids.length;
 }
 
 export async function linkSubIssue(owner, name, parentNumber, childNumber) {
