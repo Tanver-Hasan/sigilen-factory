@@ -901,6 +901,10 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
       } else {
         state.upsertItem(repoFull, issue.number, {
           stage: "gate_a_passed",
+          // Drop the prior blocked/fixer reason so Mission Control does not keep
+          // showing "Gate A failed …" after a successful pass (resume/checkpoint).
+          reason: "",
+          fixRetries: 0,
           changedFiles: diffSummary.changedFiles,
           linesChanged: diffSummary.linesChanged,
           gateADiffHash: hashDiffSummary(diffSummary),

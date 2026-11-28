@@ -2310,6 +2310,11 @@ export function App() {
                   ) : (
                     trackedItems.map((it) => {
                       const needsAction = it.stage === "needs_owner_approval" || it.stage === "blocked";
+                      // Only surface reason on stages that still need attention or are waiting —
+                      // a cleared/stale "Gate A failed …" must not stick on gate_a_passed / Gate B.
+                      const showReason =
+                        Boolean(it.reason) &&
+                        (needsAction || it.stage === "queued" || String(it.stage).startsWith("waiting"));
                       return (
                         <li
                           key={`${it.repo}#${it.issueNumber}`}
@@ -2350,7 +2355,7 @@ export function App() {
                             )}
                           </div>
 
-                          {it.reason && (
+                          {showReason && (
                             <div className="mt-3 rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs leading-relaxed text-rose-100">
                               <div className="mb-2 flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-rose-300">
                                 <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />
