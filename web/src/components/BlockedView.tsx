@@ -1,5 +1,14 @@
 import { useEffect, useState } from "react";
+import { MarkdownView } from "./MarkdownView";
 import { Timeline } from "./Timeline";
+
+/** Block reasons are the factory's GitHub comments (markdown): drop hidden markers before rendering them. */
+function readableReason(reason: string): string {
+  return String(reason || "")
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
 
 interface BlockedEntry {
   issue: number;
@@ -183,7 +192,10 @@ export function BlockedView({
                   Discuss
                 </button>
               </div>
-              <div className={`mt-2 whitespace-pre-line rounded-lg border border-white/[0.06] bg-black/20 p-2.5 text-slate-300 ${long && !open ? "max-h-28 overflow-hidden" : ""}`}>{e.reason}</div>
+              <div className={`relative mt-2 rounded-lg border border-white/[0.06] bg-black/20 p-2.5 ${long && !open ? "max-h-28 overflow-hidden" : ""}`}>
+                <MarkdownView text={readableReason(e.reason)} compact />
+                {long && !open && <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 bottom-0 h-8 bg-gradient-to-t from-surface-2 to-transparent" />}
+              </div>
               {long && (
                 <button type="button" className="mt-1 text-[11px] text-blue-300 hover:underline" onClick={() => setExpanded((s) => toggle(s, e.issue))}>
                   {open ? "Show less" : "Show the full reason"}

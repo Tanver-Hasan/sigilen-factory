@@ -13,7 +13,7 @@ function isSafeUrl(url: string): boolean {
 export function renderInlineMarkdown(text: string): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
   const tokenRe =
-    /(`[^`]+`|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|\*\*[^*]+\*\*|~~[^~]+~~|\*(?!\s)[^*]+(?<!\s)\*)/g;
+    /(`[^`]+`|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|\*\*[^*]+\*\*|~~[^~]+~~|\*(?!\s)[^*]+(?<!\s)\*|(?<![\w])_(?!\s)[^_]+(?<!\s)_(?![\w]))/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   let key = 0;
@@ -56,7 +56,7 @@ export function renderInlineMarkdown(text: string): React.ReactNode[] {
           {renderInlineMarkdown(token.slice(2, -2))}
         </del>
       );
-    } else if (token.startsWith("*") && token.endsWith("*")) {
+    } else if ((token.startsWith("*") && token.endsWith("*")) || (token.length > 2 && token.startsWith("_") && token.endsWith("_"))) {
       nodes.push(
         <em key={key++} className="italic text-slate-200">
           {renderInlineMarkdown(token.slice(1, -1))}
@@ -119,7 +119,8 @@ function isTableRow(line: string): boolean {
   return trimmed.includes("|") && trimmed.length >= 3;
 }
 
-export function MarkdownView({ text, className = "" }: { text: string; className?: string }) {
+/** `compact` renders at card size (12px, small headings) for factory comments shown inside cards, e.g. Blocked. */
+export function MarkdownView({ text, className = "", compact = false }: { text: string; className?: string; compact?: boolean }) {
   const segments: Array<{ kind: "text" | "code"; lang?: string; content: string }> = [];
   const fenceRe = /```([a-zA-Z0-9_+-]*)\r?\n([\s\S]*?)```/g;
   let lastIndex = 0;
@@ -141,7 +142,7 @@ export function MarkdownView({ text, className = "" }: { text: string; className
   }
 
   return (
-    <div className={`space-y-3 text-[14.5px] leading-[1.72] text-slate-200/95 ${className}`}>
+    <div className={`${compact ? "space-y-1.5 text-[12px] leading-relaxed" : "space-y-3 text-[14.5px] leading-[1.72]"} text-slate-200/95 ${className}`}>
       {segments.map((seg, sIdx) => {
         if (seg.kind === "code") {
           return <CodeBlock key={sIdx} lang={seg.lang || ""} code={seg.content} />;
@@ -257,8 +258,9 @@ export function MarkdownView({ text, className = "" }: { text: string; className
           if (headingMatch) {
             flushList(i);
             const level = headingMatch[1].length;
-            const headingCls =
-              level === 1
+            const headingCls = compact
+              ? "mt-2 mb-0.5 text-[12.5px] font-semibold text-white"
+              : level === 1
                 ? "mt-5 mb-1.5 text-[18px] font-semibold tracking-tight text-white"
                 : level === 2
                   ? "mt-5 mb-1.5 border-b border-white/[0.08] pb-1.5 text-[16px] font-semibold tracking-tight text-white"
