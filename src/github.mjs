@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { runCmd, runCmdOrThrow } from "./exec.mjs";
 import { withRetry } from "./resilience.mjs";
 
@@ -379,7 +380,14 @@ export async function fetchIssueComments(owner, name, issueNumber, limit = 15) {
   }));
 }
 
+const recentComments = new Map();
+
 export async function commentOnIssue(owner, name, issueNumber, body) {
+  // The same comment on the same issue within 10 minutes is a duplicate (overlapping runs, retries).
+  const key = `${owner}/${name}#${issueNumber}:${crypto.createHash("sha1").update(String(body)).digest("hex")}`;
+  if (Date.now() - (recentComments.get(key) || 0) < 10 * 60_000) return;
+  recentComments.set(key, Date.now());
+  if (recentComments.size > 1000) recentComments.delete(recentComments.keys().next().value);
   await runCmdOrThrow(
     "gh",
     ["issue", "comment", String(issueNumber), "-R", `${owner}/${name}`, "--body", body],

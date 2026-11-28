@@ -26,13 +26,20 @@ test("routeGitHubWebhook dispatches queued issues, factory PR reviews, and CI co
   assert.equal(queued?.signalType, "github.issue.queued");
   assert.equal(queued?.conversationId, "factory-verifyx");
 
-  const ignoredLabel = routeGitHubWebhook("issues", {
+  // Any other label change refreshes "Needs you" / Blocked, without starting a factory run.
+  const otherLabel = routeGitHubWebhook("issues", {
     action: "labeled",
     label: { name: "bug" },
     issue: { number: 1137, title: "Cut logs" },
     repository: { name: "VerifyX" },
   });
-  assert.equal(ignoredLabel, null);
+  assert.equal(otherLabel?.action, "refresh");
+  assert.equal(
+    routeGitHubWebhook("issue_comment", { action: "created", issue: { number: 1139, labels: [{ name: "needs-owner-approval" }] }, repository: { name: "VerifyX" } })?.action,
+    "decisions",
+    "the owner's comment on a waiting issue is read as a decision right away"
+  );
+  assert.equal(routeGitHubWebhook("issue_comment", { action: "created", issue: { number: 1, labels: [] }, repository: { name: "VerifyX" } }), null, "other comments are ignored");
 
   const review = routeGitHubWebhook("pull_request_review", {
     action: "submitted",

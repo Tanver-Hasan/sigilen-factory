@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Timeline } from "./Timeline";
 
 export interface InboxCardEntry {
   kind: string;
@@ -208,6 +209,8 @@ export function InboxCard({
               )}
             </div>
           )}
+
+          <Timeline issue={entry.issue} />
 
           {/* AI help */}
           <div className="rounded-lg border border-violet-500/25 bg-violet-500/[0.05] p-2.5">

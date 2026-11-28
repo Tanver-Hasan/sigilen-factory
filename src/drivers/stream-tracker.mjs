@@ -288,6 +288,7 @@ export function createWorkerStreamTracker({
   // How the CLI said the turn ended, independent of its exit code (Claude can exit 0 on an error turn).
   let resultError = null;
   let rateLimitRejected = null;
+  let rateLimitWarning = null;
   const textFragments = [];
   // Text arrives as whole blocks (Claude) or as token deltas (Cursor, Antigravity). Consecutive deltas extend
   // one segment (tokens carry their own spaces); segments are joined with blank lines and logged once each,
@@ -353,6 +354,8 @@ export function createWorkerStreamTracker({
       // "allowed" events carry the rolling window too; only a rejected request is a hit limit.
       if (String(info.status || "").toLowerCase() === "rejected") {
         rateLimitRejected = { resetsAt: Number(info.resetsAt) || null, type: info.rateLimitType || null };
+      } else if (/warning/i.test(String(info.status || ""))) {
+        rateLimitWarning = { resetsAt: Number(info.resetsAt) || null };
       }
     }
     if (evt.type === "result" && (evt.is_error === true || /^error/i.test(String(evt.subtype || "")))) {
@@ -626,7 +629,7 @@ export function createWorkerStreamTracker({
     extractFinalText,
     getSessionId: () => sessionId,
     getResultMeta: () => resultMeta,
-    getRunSignals: () => ({ resultError, rateLimitRejected }),
+    getRunSignals: () => ({ resultError, rateLimitRejected, rateLimitWarning }),
   };
 }
 

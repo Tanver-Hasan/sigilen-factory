@@ -8,8 +8,12 @@ import { getRepoConfig, loadConfig, renderPrompt } from "./config.mjs";
 import { coordinatorStatus, markTriage, readyToQueue } from "./coordinator.mjs";
 import { finishIssuePipeline, getLiveAgentsSnapshot } from "./drivers/stream-tracker.mjs";
 import { listAttempts } from "./evals.mjs";
-import { closeIssue, closePullRequest, commentOnIssue, editIssueLabels, fetchIssueComments, fetchOpenIssuesByLabel, fetchPrDetails, fetchSingleIssue } from "./github.mjs";
-import { backupState, buildBlockedList, buildInbox, buildIssueContext, checkCredentials, createWatchdog, digestText, parseSuggestion, runSelfTest, weeklyReport } from "./ops.mjs";
+import { closeIssue, closePullRequest, commentOnIssue, editIssueLabels, fetchIssueComments, fetchOpenIssues, fetchOpenIssuesByLabel, fetchPrDetails, fetchSingleIssue } from "./github.mjs";
+import { reconcileAll } from "./reconcile.mjs";
+import { getIssueLogs } from "./logger.mjs";
+import { SWITCHES, isOn, readSwitches, setSwitch } from "./switches.mjs";
+import { backupState, buildBlockedList, buildInbox, buildIssueContext, checkCredentials, cliVersions, createWatchdog, digestText, freeDiskGb, latestBackupDir, parseSuggestion, runSelfTest, uploadBackup, validateRepoConfig, verifyBackup, weeklyReport } from "./ops.mjs";
+import fs from "node:fs";
 import { invokeAgent } from "./drivers/index.mjs";
 import { extractFinalJson } from "./gates.mjs";
 import { runFactoryPass } from "./orchestrator.mjs";
@@ -32,7 +36,17 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
   const watchdog = createWatchdog({ alert: opsAlert });
   let lastSelfTest: Awaited<ReturnType<typeof runSelfTest>> | null = null;
   let lastCredentials: Awaited<ReturnType<typeof checkCredentials>> | null = null;
+  let lowDiskAlerted = false;
   async function runFactoryPassWatched(args: Parameters<typeof runFactoryPass>[0]) {
+    const free = freeDiskGb(path.dirname(args.config.runtime.stateFile));
+    const minFree = Number(process.env.FACTORY_MIN_FREE_GB ?? 10);
+    if (free !== null && minFree > 0 && free < minFree) {
+      if (!lowDiskAlerted) void opsAlert({ event: "low_disk", title: "Low disk space: new work paused", detail: `${free.toFixed(1)} GB free (minimum ${minFree} GB). Free space (old worktrees, Docker images) to resume.`, severity: "critical" });
+      lowDiskAlerted = true;
+      return { results: [], skipped: [], paused: "low_disk", freeGb: Math.round(free * 10) / 10 } as any;
+    }
+    lowDiskAlerted = false;
+    if (!isOn(args.config.runtime.stateFile, "claims")) return { results: [], skipped: [], paused: "switched_off" } as any;
     try {
       const out = await runFactoryPass(args);
       let queued = 0;
@@ -60,6 +74,21 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
       workerImage: local ? null : config.runtime.workerImage,
       imageClis: local ? [] : clis,
     });
+    const configProblems = validateRepoConfig(repoConfig);
+    lastSelfTest.checks.push({ name: "config", ok: configProblems.length === 0, detail: configProblems.join("; ").slice(0, 400) || "valid" });
+    if (configProblems.length) lastSelfTest.ok = false;
+    // A CLI that changed version can change its output format: say so, so the first runs are watched.
+    const versionsFile = path.join(path.dirname(config.runtime.stateFile), "cli-versions.json");
+    const versionsNow = cliVersions(lastSelfTest);
+    let versionsBefore: Record<string, string> = {};
+    try {
+      versionsBefore = JSON.parse(fs.readFileSync(versionsFile, "utf8"));
+    } catch {
+      // first run
+    }
+    const changed = Object.entries(versionsNow).filter(([cli, v]) => versionsBefore[cli] && versionsBefore[cli] !== v).map(([cli, v]) => `${cli}: ${versionsBefore[cli]} -> ${v}`);
+    if (Object.keys(versionsNow).length) fs.writeFileSync(versionsFile, JSON.stringify({ ...versionsBefore, ...versionsNow }, null, 2));
+    if (changed.length) void opsAlert({ event: "cli_updated", title: "Agent CLI updated", detail: `${changed.join("; ")}. Watch the next runs; a new version can change its output.`, severity: "info" });
     if (!lastSelfTest.ok) await opsAlert({ event: "self_test_failed", title: "Factory self-test failed", detail: lastSelfTest.checks.filter((c) => !c.ok).map((c) => `${c.name}: ${c.detail}`).join("; ") });
     return lastSelfTest;
   }
@@ -111,9 +140,23 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
     try {
       const res = backupState(path.dirname(loadConfig().runtime.stateFile), { keep: Number(process.env.FACTORY_BACKUP_KEEP) || 14 });
       logger.info("state_backup_done", res);
+      if (process.env.FACTORY_BACKUP_REPO) {
+        void uploadBackup({ dir: res.dir, repo: process.env.FACTORY_BACKUP_REPO })
+          .then((up) => {
+            logger.info("state_backup_uploaded", { repo: process.env.FACTORY_BACKUP_REPO, ...up });
+            if (up.skipped.length) watchdog.recordError("state_backup_upload_partial", new Error(`not uploaded: ${up.skipped.join(", ")}`));
+          })
+          .catch((err) => watchdog.recordError("state_backup_upload_failed", err));
+      }
     } catch (err) {
       watchdog.recordError("state_backup_failed", err);
     }
+  });
+  let lastBackupCheck: { at: string; ok: boolean; problems: string[] } | null = null;
+  new Cron(process.env.FACTORY_BACKUP_VERIFY_SCHEDULE || "0 6 * * 0", { protect: true }, () => {
+    const res = verifyBackup(latestBackupDir(path.dirname(loadConfig().runtime.stateFile)));
+    lastBackupCheck = { at: new Date().toISOString(), ...res };
+    if (!res.ok) void opsAlert({ event: "backup_verify_failed", title: "The latest factory backup did not pass its restore check", detail: res.problems.join("; "), severity: "warning" });
   });
   new Cron(process.env.FACTORY_DIGEST_SCHEDULE || "0 8 * * *", { protect: true }, async () => {
     await refreshWaiting(true);
@@ -131,6 +174,61 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
     void opsAlert({ event: "weekly_report", title: "Factory weekly report", detail: weeklyReportNow().text, severity: "info" });
   });
   app.get("/api/report/weekly", (c) => c.json(weeklyReportNow()));
+  // Every 10 minutes: compare factory labels and records with GitHub and fix safe contradictions.
+  let lastReconcile: { at: string; fixed: Array<{ issue: number; why: string }> } | null = null;
+  new Cron(process.env.FACTORY_RECONCILE_SCHEDULE || "*/10 * * * *", { protect: true }, async () => {
+    try {
+      const config = loadConfig();
+      if (!isOn(config.runtime.stateFile, "reconcile")) return;
+      const repoConfig = getRepoConfig(config, getFocusTarget().repo);
+      const openIssues = await fetchOpenIssues(repoConfig.owner, repoConfig.name, 500);
+      lastReconcile = await reconcileAll({ config, repoConfig, state: getSharedStateStore(), openIssues, livePipelines: getLiveAgentsSnapshot().pipelines || [], editLabels: editIssueLabels, logger });
+    } catch (err) {
+      watchdog.recordError("reconcile_failed", err);
+    }
+  });
+  app.get("/api/reconcile", (c) => c.json(lastReconcile || { at: null, fixed: [] }));
+  // One issue's full history: attempts, failures, key pipeline events, comments, merge.
+  app.get("/api/issues/:issue/timeline", async (c) => {
+    const n = Number.parseInt(c.req.param("issue"), 10);
+    if (!Number.isFinite(n)) return c.json({ error: "Invalid issue number" }, 400);
+    const config = loadConfig();
+    const repoConfig = getRepoConfig(config, getFocusTarget().repo);
+    const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+    const state = getSharedStateStore();
+    const item: Record<string, any> = state.getItem(repoFull, n) || {};
+    const events: Array<{ at: string; kind: string; text: string }> = [];
+    const add = (at: unknown, kind: string, text: unknown) => {
+      if (typeof at === "string" && at) events.push({ at, kind, text: String(text || "").replace(/\s+/g, " ").slice(0, 300) });
+    };
+    for (const a of listAttempts(state, { repo: repoFull, limit: 2000 }).filter((x: Record<string, any>) => x.issueNumber === n)) add(a.startedAt, "attempt", `Attempt${a.outcome ? `: ${a.outcome}` : " started"}`);
+    for (const f of item.failures || []) add(f.at, "failure", `${f.stage}${f.check ? ` (${f.check})` : ""}: ${f.text}`);
+    for (const l of getIssueLogs(n, 600) as Array<Record<string, any>>) {
+      if (l.level === "warn" || l.level === "error" || /claim|gate|pr_|block|checkpoint|stop|driver|requeue|merge|deploy|retry|split|decision|progress/i.test(String(l.event || ""))) {
+        add(l.ts, `log:${l.level || "info"}`, `${l.event}${l.driver ? ` · ${l.driver}` : ""}${l.reason ? ` · ${l.reason}` : ""}${l.error ? ` · ${l.error}` : ""}`);
+      }
+    }
+    for (const cm of await fetchIssueComments(repoConfig.owner, repoConfig.name, n, 30).catch(() => [])) add(cm.createdAt, "comment", (cm.body || "").split("\n").find((x: string) => x.trim()) || "");
+    if (item.mergedAt) add(item.mergedAt, "merged", `PR #${item.prNumber} merged`);
+    events.sort((x, y) => x.at.localeCompare(y.at));
+    return c.json({ issue: n, stage: item.stage || null, pr: item.prNumber ?? null, events: events.slice(-150) });
+  });
+
+  // Runtime switches for risky features (no rebuild needed).
+  app.get("/api/switches", (c) => {
+    const current = readSwitches(loadConfig().runtime.stateFile) as Record<string, unknown>;
+    return c.json({ switches: Object.entries(SWITCHES).map(([name, label]) => ({ name, label, on: typeof current[name] === "boolean" ? current[name] : true })) });
+  });
+  app.post("/api/switches", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as { name?: string; on?: boolean };
+    try {
+      setSwitch(loadConfig().runtime.stateFile, String(body.name), Boolean(body.on));
+      logger.info("switch_changed", { name: body.name, on: Boolean(body.on) });
+      return c.json({ ok: true });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+  });
   app.get("/api/inbox", async (c) => {
     await refreshWaiting();
     return c.json(inboxNow());
@@ -189,7 +287,8 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
     const ok = lastSelfTest?.ok !== false;
     // busy: pipelines mid-run; self-update waits for them so no agent work is cut off.
     const busy = (getLiveAgentsSnapshot().pipelines || []).filter((p: Record<string, any>) => ["implementing", "gate_a", "bugbot", "gate_b", "creating_pr"].includes(p.phase)).length;
-    return c.json({ ok, busy, selfTest: lastSelfTest, credentials: lastCredentials, watchdog: watchdog.status() }, ok ? 200 : 503);
+    const freeGb = freeDiskGb(path.dirname(loadConfig().runtime.stateFile));
+    return c.json({ ok, busy, freeGb: freeGb === null ? null : Math.round(freeGb * 10) / 10, backupCheck: lastBackupCheck, selfTest: lastSelfTest, credentials: lastCredentials, watchdog: watchdog.status() }, ok ? 200 : 503);
   });
 
   // The Blocked screen: blocked runs plus issues only labelled factory:blocked on GitHub (cached 1 minute).

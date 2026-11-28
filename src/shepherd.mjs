@@ -1,3 +1,4 @@
+import { failureSummary, recordFailure, shouldStop } from "./fingerprints.mjs";
 import fs from "node:fs";
 import { finishIssuePipeline } from "./drivers/stream-tracker.mjs";
 import { runCmdOrThrow } from "./exec.mjs";
@@ -360,6 +361,19 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
       const detail = String(o.reason || o.summary || o.failedCheck || o.detail || "").replace(/\s+/g, " ").slice(0, 240);
       const prev = state.getItem(repoFull, o.issue)?.fixRejections || [];
       state.upsertItem(repoFull, o.issue, { fixRejections: [...prev, `${new Date().toISOString().slice(11, 16)} UTC: ${REJECTED[o.action]}${detail ? ` (${detail})` : ""}`].slice(-3) });
+      // The same failure twice (or the attempt budget used up): stop and ask the owner once.
+      const seen = recordFailure(state, repoFull, o.issue, { stage: "pr_pilot", check: o.action, text: detail || REJECTED[o.action] });
+      const it = state.getItem(repoFull, o.issue) || {};
+      if (shouldStop(seen) && !it.stopRepeating) {
+        state.upsertItem(repoFull, o.issue, { stopRepeating: true });
+        void editIssueLabels(repoConfig.owner, repoConfig.name, o.issue, { add: [config.labels.needsApproval] }).catch(() => {});
+        void commentOnIssue(
+          repoConfig.owner,
+          repoConfig.name,
+          o.issue,
+          `### Stopped: the same failure keeps coming back\n\nThe factory stopped fixing PR #${o.pr} because ${seen.repeats >= 2 ? "the same failure happened again" : "the attempt budget is used up"}:\n\n${failureSummary(state.getItem(repoFull, o.issue))}\n\nDecide in Mission Control (Needs you): retry with instructions, Merge anyway, return to the queue, or close.`
+        ).catch(() => {});
+      }
     }
     return pushOutcome(...items);
   };
@@ -437,6 +451,11 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
       { allowedBots: [...(config.reviewBots || []), ...devinReviewerLogins()] }
     );
     const totalUnresolvedFeedback = unresolvedThreads.length + actionableComments.length;
+    // Stopped after repeating the same failure: wait for the owner instead of trying again.
+    if (prBound && issueNumber && saved?.stopRepeating && !saved?.retriedByOwner) {
+      outcomes.push({ pr: pr.number, issue: issueNumber, action: "stopped_repeating" });
+      continue;
+    }
     // Serious design findings on a design document need the owner's decision, not fixer retries.
     const docsOnly = (pr.files?.nodes || []).length > 0 && (pr.files?.nodes || []).every((f) => /\.mdx?$/i.test(f.path || ""));
     const seriousDesign = unresolvedThreads.filter((t) => /\b(High|Critical) Severity\b/i.test(t.comments?.nodes?.[0]?.body || ""));

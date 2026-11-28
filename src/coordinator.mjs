@@ -9,6 +9,7 @@ import { withDependencies } from "./orchestrator.mjs";
 import { isResearchTask, parseDependencies } from "./scheduler.mjs";
 import { checkParkingRelease, parkedBy, parkedLabelsFor } from "./parking.mjs";
 import { sendFactoryAlert } from "./alerts.mjs";
+import { isOn } from "./switches.mjs";
 
 const ACTIVE_STAGES = new Set(["implementing", "gate_a", "gate_b", "creating_pr", "pr_open", "ready_for_review", "merged", "monitoring_deploy", "blocked", "waiting_dependency"]);
 
@@ -64,7 +65,9 @@ export async function coordinateQueue({ config, repoConfig, state, logger = null
     }
   }
   // The owner's answers on waiting issues first (cheap): approved -> queue, deferred -> out, closed -> closed.
-  const decided = await readOwnerDecisions({ config, repoConfig, store, agent, api, logger, state, parked: parkedLabelsFor(repoConfig, config.runtime.stateFile) }).catch(() => []);
+  const decided = isOn(config.runtime.stateFile, "decisions")
+    ? await readOwnerDecisions({ config, repoConfig, store, agent, api, logger, state, parked: parkedLabelsFor(repoConfig, config.runtime.stateFile) }).catch(() => [])
+    : [];
   const queued = await api.fetchOpenIssuesByLabel(repoConfig.owner, repoConfig.name, labels.queued);
   // Nothing changed since the last run (same queue, same main, under 6 hours ago): skip the model work.
   const queueSig = queued.map((i) => `${i.number}:${i.updatedAt || ""}`).sort().join("|");
@@ -229,7 +232,7 @@ export async function coordinateQueue({ config, repoConfig, state, logger = null
   }
   // Backlog triage: a few unqueued issues per run are checked for readiness and proposed in "Needs you"
   // (nothing changes on GitHub until the owner queues them).
-  if (process.env.FACTORY_TRIAGE_BACKLOG !== "false" && api.fetchOpenIssues) {
+  if (process.env.FACTORY_TRIAGE_BACKLOG !== "false" && isOn(config.runtime.stateFile, "triage") && api.fetchOpenIssues) {
     const skipLabels = new Set([labels.queued, labels.inProgress, labels.blocked, labels.needsApproval, labels.readyForReview, "epic", "deferred", "maintain:drift"]);
     const open = await api.fetchOpenIssues(repoConfig.owner, repoConfig.name, 300).catch(() => []);
     const fresh = (n) => {

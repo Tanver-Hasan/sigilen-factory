@@ -1,3 +1,4 @@
+import { failureSummary, recordFailure, shouldStop } from "./fingerprints.mjs";
 import { parkedLabelsFor } from "./parking.mjs";
 import { deleteCheckpoint, restoreCheckpoint, saveCheckpoint } from "./checkpoint.mjs";
 import { runCmdOrThrow } from "./exec.mjs";
@@ -252,7 +253,24 @@ export function deployFreesCapacity(outcomes = []) {
   return outcomes.some((outcome) => outcome?.action === "deployed");
 }
 
-export async function processSingleIssue({ config, repoConfig, epic, issue, state, logger }) {
+const ISSUE_LOCKS = new Set();
+
+/** One run per issue at a time (the scheduled run, Run Next and webhook-triggered runs can overlap). */
+export async function processSingleIssue(args) {
+  const key = `${args.repoConfig.owner}/${args.repoConfig.name}#${args.issue.number}`;
+  if (ISSUE_LOCKS.has(key)) {
+    args.logger?.warn?.("issue_already_running", { issue: args.issue.number });
+    return { status: "already_running", issue: args.issue.number };
+  }
+  ISSUE_LOCKS.add(key);
+  try {
+    return await processSingleIssueUnlocked(args);
+  } finally {
+    ISSUE_LOCKS.delete(key);
+  }
+}
+
+async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, state, logger }) {
   // Strip text GitHub hides from humans but agents read in full (prompt-injection carrier).
   issue = { ...issue, body: sanitizeUntrustedText(issue.body) };
   if (epic) epic = { ...epic, body: sanitizeUntrustedText(epic.body) };
@@ -572,6 +590,7 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
           role: "implementer",
           tier,
           prompt: restoredNote ? `${implPrompt}\n\n${restoredNote}` : implPrompt,
+          expectJson: true,
           worktreePath: wt.worktreePath,
           baseRepoPath: wt.basePath,
           readOnly: false,
@@ -1317,15 +1336,20 @@ async function markBlocked(config, repoConfig, issueNumber, state, detail, baseS
     ).catch(() => {});
     state.upsertItem(repoFull, issueNumber, { prNumber: null, prUrl: null, draftPr: false });
   }
+  // A block that repeats the same failure (or uses up the attempt budget) also asks the owner, with a summary.
+  const seen = recordFailure(state, repoFull, issueNumber, { stage: "blocked", text: detail });
+  const repeating = shouldStop(seen);
   await editIssueLabels(repoConfig.owner, repoConfig.name, issueNumber, {
-    add: [config.labels.blocked],
+    add: [config.labels.blocked, ...(repeating ? [config.labels.needsApproval] : [])],
     remove: [config.labels.inProgress],
   });
   await commentOnIssue(
     repoConfig.owner,
     repoConfig.name,
     issueNumber,
-    `### Factory Blocked\n\n${detail}\n\n_Worktree cleaned up; continuing with remaining unblocked subtasks._`
+    `### Factory Blocked\n\n${detail}${
+      repeating ? `\n\n**This keeps failing the same way**, so retrying alone will not help:\n${failureSummary(state.getItem(repoFull, issueNumber))}\n\nRetry with instructions, redesign, or close it from Mission Control.` : ""
+    }\n\n_Worktree cleaned up; continuing with remaining unblocked subtasks._`
   );
   if (config?.runtime?.stateFile) {
     new LessonsAndEvalsStore(path.join(path.dirname(config.runtime.stateFile), "lessons.json")).addLesson(repoFull, {
@@ -1460,6 +1484,12 @@ export async function runFactoryPass({
   state,
   logger,
 }) {
+  // CLIs close to their usage limit: run fewer issues in parallel until their window resets.
+  const nearLimit = Object.entries(state?.data?.driverHealth || {}).filter(([, h]) => h?.nearLimitUntil && Date.parse(h.nearLimitUntil) > Date.now()).map(([d]) => d);
+  if (nearLimit.length && concurrency > 1) {
+    concurrency = Math.max(1, concurrency - nearLimit.length);
+    logger?.info?.("concurrency_reduced_near_limit", { drivers: nearLimit, concurrency });
+  }
   const evalScorecards = config?.runtime?.stateFile
     ? new LessonsAndEvalsStore(
         path.join(path.dirname(config.runtime.stateFile), "lessons.json")

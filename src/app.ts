@@ -53,6 +53,7 @@ import { rulesSummary } from "./project-rules.mjs";
 import { coordinateQueue, coordinatorStatus, hasResearchProposal, readyToQueue } from "./coordinator.mjs";
 import { mergeAnyway } from "./merge-override.mjs";
 import { registerOps } from "./ops-routes.ts";
+import { isOn } from "./switches.mjs";
 import { sendFactoryAlert } from "./alerts.mjs";
 import { fetchIssueComments, fetchOpenIssuesByLabel, fetchPrDetails, fetchSingleIssue } from "./github.mjs";
 import { backupState, buildInbox, checkCredentials, createWatchdog, digestText, runSelfTest, weeklyReport } from "./ops.mjs";
@@ -1073,6 +1074,9 @@ async function submitOwnerApproval({
     shepherdRetries: 0,
     // A retried PR that still conflicts is rebuilt on the latest main rather than patched again.
     retriedByOwner: Boolean(prevItem?.prNumber),
+    // The owner decided: the repeat-failure stop and its history start over.
+    stopRepeating: false,
+    failures: [],
     // A plain retry of a blocked PR runs once with the strongest model; instructions reset it.
     escalated: Boolean(prevItem?.prNumber && prevItem?.stage === "blocked" && isPlainRetry(comment)),
     fixRejections: [],
@@ -2662,6 +2666,11 @@ app.post("/webhooks/github", async (c) => {
   // lands well within GitHub's 10-second delivery timeout.
   if (directive.action === "factory_pass") {
     scheduleImmediateSlotRefill(`webhook:${directive.signalType}`, { force: true });
+  } else if (directive.action === "refresh") {
+    invalidateInboxRef();
+  } else if (directive.action === "decisions") {
+    invalidateInboxRef();
+    void runCoordinator("webhook");
   } else {
     requestShepherd(directive.repoName, `webhook:${directive.signalType}`);
   }
@@ -2831,6 +2840,7 @@ if (process.env.FACTORY_MAINTAIN_CRON_ENABLED !== "false") {
 // owner questions), so issues are not picked up only to be blocked half way.
 let coordinatorRunning = false;
 async function runCoordinator(reason: string) {
+  if (!isOn(loadConfig().runtime.stateFile, "coordinator")) return;
   if (coordinatorRunning) return { started: false, reason: "already running" };
   coordinatorRunning = true;
   const config = loadConfig();

@@ -1,4 +1,5 @@
 import { runCmd as runGitCmd } from "../exec.mjs";
+import { extractFinalJson } from "../gates.mjs";
 
 const AUTH_FAILURE = /not logged in|please (?:log ?in|sign in|authenticate)|login required|authentication (?:required|failed)|unauthori[sz]ed|invalid api key|session expired/i;
 import { recordAgentRun, saveTranscript, transcriptsDir } from "../evals.mjs";
@@ -450,6 +451,13 @@ export async function invokeAgent(params) {
       ? tracker.extractFinalText(result.stdout)
       : result.stdout;
     if (result.timedOut) stopReason ||= "ceiling";
+    const usageWarning = tracker.getRunSignals?.().rateLimitWarning;
+    if (usageWarning && state?.data) {
+      const until = usageWarning.resetsAt ? new Date(usageWarning.resetsAt * (usageWarning.resetsAt < 1e12 ? 1000 : 1)).toISOString() : new Date(Date.now() + 3_600_000).toISOString();
+      state.data.driverHealth ||= {};
+      state.data.driverHealth[driverName] = { ...(state.data.driverHealth[driverName] || {}), nearLimitUntil: until };
+      logger?.warn?.("driver_near_limit", { driver: driverName, until });
+    }
     if (!stopReason && !result.ok && AUTH_FAILURE.test(`${String(result.stderr || "").slice(-3000)}\n${String(result.stdout || "").slice(-1500)}`)) stopReason = "auth";
     if (stopReason === "auth") {
       state?.setDriverCooldown?.(driverName, new Date(Date.now() + 60 * 60 * 1000).toISOString(), "auth_error");
@@ -508,6 +516,19 @@ export async function invokeAgent(params) {
       if (health && ["rate_limited", "auth_error", "error"].includes(health.status)) {
         state.data.driverHealth[driverName] = { ...health, status: "healthy", checkedAt: new Date().toISOString(), detail: "Recovered: last run succeeded" };
         state.save();
+      }
+      if (params.expectJson && !extractFinalJson(lastResult.stdout)) {
+        logger?.warn?.("agent_json_missing", { driver: driverName, role });
+        const pinned = isVerifier ? { verifierDriver: driverName, verifierFailover: "" } : { implementerDriver: driverName, implementerFailover: "" };
+        const repair = await invokeAgent({
+          ...params,
+          expectJson: false,
+          readOnly: true,
+          resumeSessionId: lastResult.sessionId || null,
+          config: { ...config, runtime: { ...config.runtime, ...pinned } },
+          prompt: `Your previous answer did not end with the required fenced JSON block. Reply with only that JSON block, nothing else.\n\nYour previous answer (end):\n${String(lastResult.stdout || "").slice(-6000)}`,
+        }).catch(() => null);
+        if (repair?.ok && extractFinalJson(repair.stdout)) lastResult = { ...lastResult, stdout: `${lastResult.stdout}\n\n${repair.stdout}`, jsonRepaired: true };
       }
       return { ok: true, rateLimited: false, ...lastResult };
     }

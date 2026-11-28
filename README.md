@@ -243,6 +243,30 @@ Set a **read-only** Cloudflare token (`CLOUDFLARE_READONLY_API_TOKEN` + `CLOUDFL
   ready ones in "Needs you" to queue in bulk; nothing changes on GitHub until you queue them.
 - **Weekly report** (`FACTORY_WEEKLY_REPORT_SCHEDULE`, Mondays 08:00; `GET /api/report/weekly`): PRs merged,
   first-try success, median claim-to-merge time, and what blocks work now.
+- **Reliability**:
+  - *Same failure twice, stop*: every failure is fingerprinted (stage, check, normalised error); the same failure a
+    second time, by any path, or 8 failures in total (`FACTORY_SAME_FAILURE_LIMIT`, `FACTORY_ISSUE_ATTEMPT_BUDGET`)
+    stops the loop and posts one summary for your decision.
+  - *Reconciliation* every 10 minutes fixes contradictory labels (queued + in progress with no pipeline, blocked
+    labels on merged work, queued + deferred or waiting for approval); `GET /api/reconcile`.
+  - *Agent answers*: an implementer answer without its JSON block gets one "only the JSON" re-ask on the same CLI.
+    CLI version changes are flagged after each self-test.
+  - *Your GitHub actions count at once*: webhooks for closed or relabelled issues refresh "Needs you" and Blocked,
+    and your comment on a waiting issue is read as a decision right away.
+  - *No double work*: one run per issue at a time; the same comment is never posted twice within 10 minutes.
+  - *Usage limits*: a CLI that reports it is near its usage limit lowers parallelism until its window resets.
+  - *Backups off the machine*: the daily backup is copied to a private repo (`FACTORY_BACKUP_REPO`) and checked
+    weekly by opening every database and JSON file (`GET /api/health` shows the result).
+  - *Host*: containers restart themselves; `scripts/install-windows-tasks.ps1` starts the factory at logon, runs
+    self-update every 15 minutes and disables sleep on AC power; new work pauses below `FACTORY_MIN_FREE_GB` (10).
+  - *Staged updates*: after a self-update the factory is watched for 30 minutes and rolled back automatically if it
+    turns unhealthy or keeps erroring; a rolled-back commit is skipped until a newer one arrives.
+  - *Switches* (`GET/POST /api/switches`): claims, coordinator, decisions, triage and reconcile can be turned off at
+    runtime without a rebuild.
+  - *Settings check*: `config/repos.json` is validated at every self-test (probe URLs, generated files, parking).
+  - *Timeline*: every decision and Blocked card can show the issue's full history (`GET /api/issues/:n/timeline`).
+  - *Nightly end-to-end*: `npm run e2e:sandbox` opens a trivial issue in a sandbox repo and checks it is built,
+    merged and closed (`E2E_SANDBOX_REPO`).
 - **Agent supervision, not a timer**: agents keep working while they make progress (new output or tool calls, or
   changes in the worktree). A run is stopped only when it loops, prints nothing for 10 minutes, or makes no progress
   for 20 (`FACTORY_AGENT_NO_PROGRESS_MIN`); the next CLI continues from the partial work. A safety ceiling of 4 hours

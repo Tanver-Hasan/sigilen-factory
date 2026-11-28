@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { Timeline } from "./Timeline";
 
 interface BlockedEntry {
   issue: number;
@@ -198,6 +199,9 @@ export function BlockedView({
                   </ul>
                 </div>
               )}
+              <div className="mt-2">
+                <Timeline issue={e.issue} />
+              </div>
               <label htmlFor={`blocked-note-${e.issue}`} className="mt-3 block text-[11px] text-slate-400">
                 Instructions for the fixer, or your reason (posted on the issue)
               </label>

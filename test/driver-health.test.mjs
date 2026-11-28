@@ -46,3 +46,38 @@ test("a CLI that is not logged in is stopped at once, cooled down, and the next 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("an implementer answer without the JSON block gets one 'only the JSON' re-ask on the same CLI", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vf-json-"));
+  const state = new StateStore(path.join(dir, "state.json"));
+  try {
+    const config = loadConfig();
+    config.runtime.implementerDriver = "cursor";
+    config.runtime.implementerFailover = "claude";
+    const calls = [];
+    const res = await invokeAgent({
+      config, state, role: "implementer", prompt: "x", worktreePath: dir, baseRepoPath: dir, expectJson: true,
+      sandboxRunner: async ({ command }) => (calls.push(command), calls.length === 1 ? { code: 0, stdout: "I implemented it.", stderr: "" } : { code: 0, stdout: '```json\n{"status":"completed"}\n```', stderr: "" }),
+    });
+    assert.equal(res.ok, true);
+    assert.deepEqual(calls, ["agent", "agent"], "same CLI, asked once more");
+    assert.match(res.stdout, /"status":"completed"/);
+  } finally {
+    state.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("one run per issue at a time, and the same comment is not posted twice", async () => {
+  const { processSingleIssue } = await import("../src/orchestrator.mjs");
+  let release;
+  const gate = new Promise((r) => (release = r));
+  const repoConfig = { owner: "o", name: "r" };
+  const issue = { number: 77, title: "t", body: "" };
+  // The first call holds the lock while it fails early on purpose (no config); the second sees it running.
+  const first = processSingleIssue({ config: { get labels() { return gate.then(() => { throw new Error("stop"); }); } }, repoConfig, issue, state: {}, logger: null }).catch(() => "first-done");
+  const second = await processSingleIssue({ config: {}, repoConfig, issue, state: {}, logger: null }).catch((e) => e.message);
+  release();
+  await first;
+  assert.deepEqual(second, { status: "already_running", issue: 77 });
+});

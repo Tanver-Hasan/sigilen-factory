@@ -23,7 +23,7 @@ export function verifyGitHubWebhookSignature(
 export interface WebhookDirective {
   shouldDispatch: boolean;
   /** "shepherd": re-inspect PRs/deploys now; "factory_pass": claim newly queued work. */
-  action: "shepherd" | "factory_pass";
+  action: "shepherd" | "factory_pass" | "refresh" | "decisions";
   conversationId: string;
   signalType: string;
   body: string;
@@ -61,6 +61,19 @@ export function routeGitHubWebhook(
         "github.issue.queued",
         `Issue #${issue.number} ("${issue.title ?? ""}") in ${repoName} was labeled ${queuedLabel}. Plan the queue and process eligible subtasks.`
       );
+    }
+  }
+
+  // The owner's own actions: closing or relabelling issues refreshes "Needs you" and Blocked; a comment on a
+  // waiting issue is read as a decision right away (instead of on the next coordinator run).
+  if (eventName === "issues" && ["closed", "reopened", "labeled", "unlabeled"].includes(String(payload.action))) {
+    const issue = payload.issue as { number?: number } | undefined;
+    if (issue?.number) return directive("refresh", `github.issue.${payload.action}`, `Issue #${issue.number} in ${repoName} was ${payload.action}.`);
+  }
+  if (eventName === "issue_comment" && payload.action === "created") {
+    const issue = payload.issue as { number?: number; labels?: Array<{ name?: string }>; pull_request?: unknown } | undefined;
+    if (issue?.number && !issue.pull_request && (issue.labels || []).some((l) => l?.name === "needs-owner-approval")) {
+      return directive("decisions", "github.issue.owner_comment", `New comment on waiting issue #${issue.number} in ${repoName}.`);
     }
   }
 

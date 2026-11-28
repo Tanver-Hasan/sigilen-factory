@@ -6,10 +6,32 @@ cd "$(dirname "$0")/.."
 HEALTH_URL="${HEALTH_URL:-http://localhost:${PORT:-3000}/api/health}"
 COMPOSE=(docker compose --env-file .env -f docker/docker-compose.yml)
 
+watch="${TMPDIR:-/tmp}/verifyx-factory-update-watch"
+bad="${TMPDIR:-/tmp}/verifyx-factory-bad-shas"
 [ -z "$(git status --porcelain)" ] || { echo "self-update: local changes present; skipping"; exit 0; }
+
+# Staged rollout: for 30 minutes after an update, watch health; roll back on failure or repeated errors.
+if [ -f "$watch" ]; then
+  read -r prev_sha new_sha at < "$watch"
+  if [ $(( $(date +%s) - at )) -lt 1800 ]; then
+    body=$(curl -fsS -m 5 "$HEALTH_URL" 2>/dev/null || echo "")
+    worst=$(printf '%s' "$body" | grep -o '"count":[0-9]*' | cut -d: -f2 | sort -n | tail -1)
+    if [ -z "$body" ] || ! printf '%s' "$body" | grep -q '"ok":true' || [ "${worst:-0}" -ge 3 ]; then
+      echo "self-update: ${new_sha:0:9} is failing after the update; rolling back to ${prev_sha:0:9}"
+      echo "$new_sha" >> "$bad"; rm -f "$watch"
+      git reset --keep "$prev_sha"
+      "${COMPOSE[@]}" build flue-factory && "${COMPOSE[@]}" up -d flue-factory
+      exit 4
+    fi
+    exit 0
+  fi
+  rm -f "$watch"
+fi
+
 git fetch --quiet origin main
 local_sha=$(git rev-parse HEAD); remote_sha=$(git rev-parse origin/main)
 [ "$local_sha" != "$remote_sha" ] || exit 0
+if [ -f "$bad" ] && grep -qx "$remote_sha" "$bad"; then echo "self-update: ${remote_sha:0:9} was rolled back before; waiting for a newer commit"; exit 0; fi
 slug=$(git remote get-url origin | sed -E 's#^.*github\.com[:/]##; s#\.git$##')
 ci_ok=$(gh api "repos/$slug/commits/$remote_sha/check-runs" --jq '[.check_runs[].conclusion] | (length > 0 and all(. == "success" or . == "skipped" or . == "neutral"))')
 [ "$ci_ok" = "true" ] || { echo "self-update: CI has not passed on ${remote_sha:0:9} yet"; exit 0; }
@@ -36,8 +58,9 @@ healthy() {
 
 git merge --ff-only --quiet origin/main
 deploy
-if healthy; then echo "self-update: now on ${remote_sha:0:9}"; exit 0; fi
+if healthy; then echo "self-update: now on ${remote_sha:0:9} (watching for 30 minutes)"; echo "$local_sha $remote_sha $(date +%s)" > "$watch"; exit 0; fi
 echo "self-update: ${remote_sha:0:9} is unhealthy; rolling back to ${local_sha:0:9}"
+echo "$remote_sha" >> "$bad"
 git reset --keep "$local_sha"
 deploy
 healthy && exit 2 || { echo "self-update: rollback is unhealthy too"; exit 3; }

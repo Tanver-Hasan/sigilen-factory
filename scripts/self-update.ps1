@@ -9,11 +9,38 @@ $ErrorActionPreference = "Stop"
 Set-Location (Resolve-Path "$PSScriptRoot\..")
 $compose = @("compose", "--env-file", ".env", "-f", "docker/docker-compose.yml")
 
+$watch = Join-Path ([System.IO.Path]::GetTempPath()) "verifyx-factory-update-watch"
+$bad = Join-Path ([System.IO.Path]::GetTempPath()) "verifyx-factory-bad-shas"
 if (git status --porcelain) { Write-Output "self-update: local changes present; commit or stash them first. Skipping."; exit 0 }
+
+# Staged rollout: for 30 minutes after an update, watch health; roll back on failure or repeated errors.
+if (Test-Path $watch) {
+  $prevSha, $newSha, $at = (Get-Content $watch).Split(" ")
+  if (([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [int64]$at) -lt 1800) {
+    $failing = $false
+    try {
+      $h = Invoke-RestMethod -TimeoutSec 5 $HealthUrl
+      $worst = ($h.watchdog.errors | ForEach-Object { $_.count } | Measure-Object -Maximum).Maximum
+      if (-not $h.ok -or $worst -ge 3) { $failing = $true }
+    } catch { $failing = $true }
+    if ($failing) {
+      Write-Output "self-update: $($newSha.Substring(0,9)) is failing after the update; rolling back to $($prevSha.Substring(0,9))"
+      Add-Content $bad $newSha; Remove-Item $watch
+      git reset --keep $prevSha
+      docker @compose build flue-factory
+      docker @compose up -d flue-factory
+      exit 4
+    }
+    exit 0
+  }
+  Remove-Item $watch
+}
+
 git fetch --quiet origin main
 $local = (git rev-parse HEAD).Trim()
 $remote = (git rev-parse origin/main).Trim()
 if ($local -eq $remote) { exit 0 }
+if ((Test-Path $bad) -and ((Get-Content $bad) -contains $remote)) { Write-Output "self-update: $($remote.Substring(0,9)) was rolled back before; waiting for a newer commit."; exit 0 }
 
 $slug = ((git remote get-url origin) -replace '^.*github\.com[:/]', '' -replace '\.git$', '')
 $ciOk = gh api "repos/$slug/commits/$remote/check-runs" --jq '[.check_runs[].conclusion] | (length > 0 and all(. == "success" or . == "skipped" or . == "neutral"))'
@@ -45,9 +72,14 @@ function Healthy() {
 $changed = git diff --name-only $local $remote
 git merge --ff-only --quiet origin/main
 Deploy $changed
-if (Healthy) { Write-Output "self-update: now on $($remote.Substring(0,9))"; exit 0 }
+if (Healthy) {
+  Write-Output "self-update: now on $($remote.Substring(0,9)) (watching for 30 minutes)"
+  Set-Content $watch "$local $remote $([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"
+  exit 0
+}
 
 Write-Output "self-update: $($remote.Substring(0,9)) is unhealthy; rolling back to $($local.Substring(0,9))"
+Add-Content $bad $remote
 git reset --keep $local
 Deploy $changed
 if (Healthy) { exit 2 } else { Write-Output "self-update: rollback is unhealthy too; check the logs"; exit 3 }

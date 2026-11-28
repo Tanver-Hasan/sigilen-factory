@@ -1,3 +1,4 @@
+import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -105,11 +106,12 @@ export async function runSelfTest({ repoConfig, queuedLabel, clis = [], run = ru
   // Docker mode: the agents run inside the worker image, so check the CLIs there.
   if (workerImage && imageClis.length) {
     await check("worker-image", async () => {
-      const res = await run("docker", ["run", "--rm", "--entrypoint", "sh", workerImage, "-c", imageClis.map((b) => `command -v ${b} >/dev/null 2>&1 || echo missing:${b}`).join("; ")], { timeoutMs: 120_000 });
+      const res = await run("docker", ["run", "--rm", "--entrypoint", "sh", workerImage, "-c", imageClis.map((b) => `if command -v ${b} >/dev/null 2>&1; then echo "ver:${b}:$(${b} --version 2>/dev/null | head -n 1)"; else echo missing:${b}; fi`).join("; ")], { timeoutMs: 120_000 });
       if (res.code !== 0) throw new Error((res.stderr || `docker exit ${res.code}`).trim().slice(0, 200));
       const missing = [...String(res.stdout || "").matchAll(/missing:(\S+)/g)].map((m) => m[1]);
       if (missing.length) throw new Error(`missing in ${workerImage}: ${missing.join(", ")}`);
-      return `${imageClis.join(", ")} present`;
+      const versions = [...String(res.stdout || "").matchAll(/ver:(\S+):(.*)/g)].map((m) => `${m[1]} ${m[2].trim()}`);
+      return versions.length ? versions.join("; ") : `${imageClis.join(", ")} present`;
     });
   }
   return { at: new Date().toISOString(), ok: checks.every((c) => c.ok), checks };
@@ -331,4 +333,101 @@ export function parseSuggestion(json) {
     suggestedInstructions: clip(json?.suggested_instructions, 2500),
     questions: (Array.isArray(json?.questions) ? json.questions : []).map((q) => clip(q, 300)).filter(Boolean).slice(0, 5),
   };
+}
+
+/**
+ * Copy a backup off the machine: every file goes to a private GitHub repo (FACTORY_BACKUP_REPO, owner/name) under
+ * backups/<day>/, through a request file (no argument-size limits). Files over ~45 MB are skipped and reported.
+ */
+export async function uploadBackup({ dir, repo, run = runCmd, maxBytes = 45 * 1024 * 1024 }) {
+  const day = path.basename(dir);
+  const uploaded = [];
+  const skipped = [];
+  for (const f of fs.readdirSync(dir)) {
+    const file = path.join(dir, f);
+    if (!fs.statSync(file).isFile() || fs.statSync(file).size > maxBytes) {
+      skipped.push(f);
+      continue;
+    }
+    const target = `repos/${repo}/contents/backups/${day}/${f}`;
+    const existing = await run("gh", ["api", target, "--jq", ".sha"], { timeoutMs: 60_000 });
+    const body = path.join(os.tmpdir(), `vf-backup-${process.pid}-${f}.json`);
+    fs.writeFileSync(body, JSON.stringify({ message: `factory backup ${day} ${f}`, content: fs.readFileSync(file).toString("base64"), ...(existing.code === 0 && existing.stdout.trim() ? { sha: existing.stdout.trim() } : {}) }));
+    try {
+      const res = await run("gh", ["api", "-X", "PUT", target, "--input", body], { timeoutMs: 300_000 });
+      (res.code === 0 ? uploaded : skipped).push(f);
+    } finally {
+      fs.rmSync(body, { force: true });
+    }
+  }
+  return { uploaded, skipped };
+}
+
+/** The newest local backup directory, or null. */
+export function latestBackupDir(stateDir) {
+  const root = path.join(stateDir, "backups");
+  const days = fs.existsSync(root) ? fs.readdirSync(root).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)).sort() : [];
+  return days.length ? path.join(root, days.at(-1)) : null;
+}
+
+/** Restore check: each database in the backup opens and passes an integrity check; each JSON file parses. */
+export function verifyBackup(dir) {
+  const problems = [];
+  if (!dir || !fs.existsSync(dir)) return { ok: false, problems: ["no backup found"] };
+  for (const f of fs.readdirSync(dir)) {
+    const file = path.join(dir, f);
+    try {
+      if (/\.db$/.test(f)) {
+        const db = new DatabaseSync(file, { readOnly: true });
+        try {
+          const verdict = String(Object.values(db.prepare("PRAGMA integrity_check").get() || {})[0] || "");
+          if (verdict !== "ok") problems.push(`${f}: ${verdict}`);
+        } finally {
+          db.close();
+        }
+      } else if (/\.json$/.test(f)) JSON.parse(fs.readFileSync(file, "utf8"));
+    } catch (err) {
+      problems.push(`${f}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  return { ok: problems.length === 0, problems };
+}
+
+/** Free disk space (GB) where the factory keeps its state and worktrees; null if unknown. */
+export function freeDiskGb(dir) {
+  try {
+    const s = fs.statfsSync(dir);
+    return (s.bavail * s.bsize) / 1024 ** 3;
+  } catch {
+    return null;
+  }
+}
+
+/** Settings sanity check for one repo: readable problems, empty when fine. */
+export function validateRepoConfig(rc) {
+  const problems = [];
+  if (!rc?.owner || !rc?.name) problems.push("owner and name are required");
+  if (rc?.requiredCiChecks !== undefined && !Array.isArray(rc.requiredCiChecks)) problems.push("requiredCiChecks must be a list");
+  for (const g of rc?.generatedFiles || []) if (!g?.path || !(g?.command || g?.cmd)) problems.push(`generatedFiles entries need path and command (${JSON.stringify(g).slice(0, 80)})`);
+  if (rc?.parking && !Array.isArray(rc.parking.labels)) problems.push("parking.labels must be a list");
+  for (const p of rc?.postDeploy?.probes || []) {
+    if (!/^https?:\/\//.test(String(p?.url || ""))) problems.push(`post-deploy probe "${p?.name || "?"}" needs an http(s) url`);
+    if (p?.requests !== undefined && !(Number(p.requests) > 0)) problems.push(`post-deploy probe "${p?.name || "?"}" needs requests > 0`);
+  }
+  for (const s of rc?.monitor?.services || []) if (!s?.name || !(s?.url || s?.host)) problems.push(`monitor service needs a name and url (${JSON.stringify(s).slice(0, 80)})`);
+  return problems;
+}
+
+/** CLI versions from a self-test (local `cli:*` checks or the worker-image check). */
+export function cliVersions(selfTest) {
+  const out = {};
+  for (const c of selfTest?.checks || []) {
+    if (!c.ok) continue;
+    if (c.name.startsWith("cli:")) out[c.name.slice(4)] = c.detail;
+    if (c.name === "worker-image") for (const part of String(c.detail).split("; ")) {
+      const [cli, ...v] = part.split(" ");
+      if (cli && v.length) out[cli] = v.join(" ");
+    }
+  }
+  return out;
 }
