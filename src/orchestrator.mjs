@@ -1213,7 +1213,7 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
         return { status: "blocked", issue: issue.number };
       }
 
-      const deterministicPrecheck = ["wiring-check", "ui-coverage"].includes(gateB.driver);
+      const deterministicPrecheck = ["wiring-check", "ui-coverage", "tests-first"].includes(gateB.driver);
       if (deterministicPrecheck && precheckFixes < (config.budgets.maxFixRetries || 3)) {
         precheckFixes += 1;
         verifyCycle -= 1;
@@ -1298,7 +1298,7 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
         : [];
       const reworkVerdict = { ...gateB.verdict, defects: [...(gateB.verdict?.defects || []), ...threatModelConsistencyDefects(wt.worktreePath, gateB.verdict)] };
       const reworkRules = projectRules({ repoConfig, stateFile: config.runtime.stateFile, worktreePath: wt.worktreePath });
-      const planRes = ["wiring-check", "ui-coverage"].includes(gateB.driver) ? null : await invokeAgent({
+      const planRes = ["wiring-check", "ui-coverage", "tests-first"].includes(gateB.driver) ? null : await invokeAgent({
         config,
         state,
         logger: log,

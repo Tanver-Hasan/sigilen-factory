@@ -763,6 +763,24 @@ export async function runGateB({
     }
   }
 
+  // Layer 4d: tests first (0 tokens): an issue with acceptance criteria whose change adds or edits no test goes back to
+  // the fixer before the LLM review (write-acceptance-tests skill). Docs-only changes are exempt.
+  if (process.env.FACTORY_TESTS_FIRST_CHECK !== "false" && testsFirstGap({ issueBody: issue.body, changedFiles: diffSummary.changedFiles })) {
+    logger?.warn("gate_b_tests_first_blocked", { issue: issue.number });
+    return {
+      rateLimited: false,
+      passed: false,
+      driver: "tests-first",
+      model: "deterministic-0-token",
+      verdict: {
+        verdict: "FAIL",
+        summary: "The issue has acceptance criteria, but the change adds or edits no test.",
+        criteria: [],
+        defects: [{ severity: "major", file: (diffSummary.changedFiles || [])[0] || "", line: 1, issue: "Add one test per acceptance criterion that fails without the change (write-acceptance-tests skill).", required_fix: "Write the acceptance tests." }],
+      },
+    };
+  }
+
   const prompt = renderPrompt("verifier", {
     ISSUE_NUMBER: issue.number,
     ISSUE_TITLE: issue.title,
@@ -1158,4 +1176,16 @@ export function uiCoverageGap({ issueBody = "", changedFiles = [], uiPackages = 
   const criteria = (body.match(/#+\s*acceptance criteria[\s\S]*?(?=\n#+\s|$)/i) || [body])[0];
   const wantsUi = /\b(console|nav(?:igation)? entry|navigation|screen|settings page|in the dashboard)\b/i.test(criteria);
   return wantsUi && !(changedFiles || []).some((f) => uiPackages.some((p) => String(f).startsWith(`${p}/`)));
+}
+
+/** Criteria exist, code changed, and no test file was added or edited. */
+export function testsFirstGap({ issueBody = "", changedFiles = [] }) {
+  const section = (String(issueBody || "").match(/#+\s*acceptance criteria[\s\S]*?(?=\n#+\s|$)/i) || [""])[0];
+  if (!/^\s*[-*]\s+\S/m.test(section)) return false;
+  const files = (changedFiles || []).map(String);
+  const isTest = (f) => /\.(test|spec)\.[cm]?[jt]sx?$|(^|\/)(tests?|__tests__)\//.test(f);
+  // Only source code needs tests here: docs, config (toml, json, yml) and CI-only changes are exempt.
+  const source = files.filter((f) => !isTest(f) && /\.([cm]?[jt]sx?|py|go|rs|rb|java|kt|swift|cs|php)$/i.test(f) && !/(^|\/)\.github\//.test(f));
+  if (source.length === 0) return false;
+  return !files.some(isTest);
 }

@@ -106,3 +106,13 @@ test("#1155 / PR #1335: no second start while another run holds the lease; imple
   assert.equal(noVerifierAvailable({ runtime: { verifierDriver: "cursor", verifierFailover: "claude" } }, { isDriverCoolingDown: (d) => cooling.has(d) }), true);
   assert.equal(noVerifierAvailable({ runtime: { verifierDriver: "cursor", verifierFailover: "claude,devin" } }, { isDriverCoolingDown: (d) => cooling.has(d) }), false);
 });
+
+test("tests first: criteria plus code changes with no test file go back before Gate B; docs-only changes are exempt", async () => {
+  const { testsFirstGap } = await import("../src/gates.mjs");
+  const body = "## Acceptance criteria\n- [ ] works";
+  assert.equal(testsFirstGap({ issueBody: body, changedFiles: ["packages/server/src/a.ts"] }), true);
+  assert.equal(testsFirstGap({ issueBody: body, changedFiles: ["packages/server/src/a.ts", "packages/server/src/a.test.ts"] }), false);
+  assert.equal(testsFirstGap({ issueBody: body, changedFiles: ["docs/guide.md"] }), false);
+  assert.equal(testsFirstGap({ issueBody: body, changedFiles: ["packages/server/wrangler.toml", ".github/workflows/ci.yml"] }), false, "config and CI-only changes are exempt");
+  assert.equal(testsFirstGap({ issueBody: "No criteria here", changedFiles: ["packages/server/src/a.ts"] }), false);
+});
