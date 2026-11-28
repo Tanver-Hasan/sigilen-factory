@@ -80,6 +80,7 @@ import { raceAttempts } from "./race.mjs";
 import { scanDiffSecurity } from "./security-gate.mjs";
 import { recordReplayCandidate, summarizeTrajectory } from "./replay-candidates.mjs";
 import { failureContext } from "./failure-context.mjs";
+import { runMechanicalFix } from "./mechanical-fix.mjs";
 import { readAgentOutputs } from "./logger.mjs";
 import { shepherdOpenPrs } from "./shepherd.mjs";
 import { isTrustedAuthor, sanitizeUntrustedText } from "./untrusted-text.mjs";
@@ -977,6 +978,7 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
       let gateAPassed = reuseCachedGateA;
       let retryCheck = null;
 
+      const mechanicalTried = new Set();
       for (let fixAttempt = 0; !reuseCachedGateA && fixAttempt <= config.budgets.maxFixRetries; fixAttempt++) {
         diffSummary = await getDiffSummary(wt.worktreePath, repoConfig.defaultBranch);
         const gateAArgs = {
@@ -1016,6 +1018,12 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
         const failedStep = gateA.results.find((r) => !r.passed);
         retryCheck = (repoConfig.gateACommands ?? []).some((c) => c.name === failedStep?.name) ? failedStep.name : null;
         gateARetriesUsed += 1;
+        // Mechanical fixes first: formatting or lint autofix by the repo's own command, no agent; then Gate A again.
+        const mech = await runMechanicalFix({ config, repoConfig, failedStep, worktreePath: wt.worktreePath, baseRepoPath: wt.basePath, changedFiles: diffSummary.changedFiles, tried: mechanicalTried });
+        if (mech.applied) {
+          log.info("gate_a_mechanical_fix", { check: failedStep?.name, command: String(mech.command).slice(0, 200) });
+          continue;
+        }
         if (failedStep?.name) {
           lessonsStore.addLesson(repoFull, {
             source: `gate_a:${failedStep.name}`,
