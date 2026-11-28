@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { removeWorktreeSandbox } from "./drivers/sbx.mjs";
@@ -264,8 +265,11 @@ export async function getDiffSummary(worktreePath, defaultBranch = "main") {
       ? `${diffRes.stdout.slice(0, maxDiffChars)}\n... [diff truncated at ${maxDiffChars} chars]`
       : diffRes.stdout;
 
-  // `diff` is the prompt-sized excerpt; `scanDiff` is the full diff for the deterministic secret scan.
-  return { changedFiles, linesChanged, diff, scanDiff: diffRes.stdout };
+  // `diff` is the prompt-sized excerpt; `scanDiff` is the full diff for the deterministic secret scan. `contentHash`
+  // addresses the whole change (tracked and new files, never the truncated excerpt), so recorded evidence is only
+  // reused for exactly the code it was produced on.
+  const contentHash = crypto.createHash("sha256").update(diffRes.stdout).digest("hex");
+  return { changedFiles, linesChanged, diff, scanDiff: diffRes.stdout, contentHash };
 }
 
 /** Branches the factory may push: under FACTORY_BRANCH_PREFIX (factory/), never main or master. */

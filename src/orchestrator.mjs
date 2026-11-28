@@ -142,8 +142,11 @@ export function computeDiffHash(diffText) {
   return crypto.createHash("sha256").update(String(diffText || ""), "utf8").digest("hex");
 }
 
-function hashDiffSummary(diffSummary) {
+export function hashDiffSummary(diffSummary) {
   if (!diffSummary) return "";
+  // Content-addressed evidence: the full diff (not the 80k-char prompt excerpt) plus the runtime that produced the gate
+  // results. A different Node version, or any byte of the change, means the recorded Gate A/B results are not reused.
+  if (diffSummary.contentHash) return computeDiffHash(`${diffSummary.contentHash}\0${process.version}`);
   return computeDiffHash(`${(diffSummary.changedFiles || []).join("\n")}\0${diffSummary.diff || ""}`);
 }
 
@@ -785,18 +788,18 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
         return { status: "blocked", issue: issue.number };
       }
 
+      // Checkpoint first, then record the stage: a crash between the two never leaves "implemented" without saved work.
+      const implCkpt = await saveCheckpoint({ worktreePath: wt.worktreePath, issueNumber: issue.number }).catch(() => null);
       state.upsertItem(repoFull, issue.number, {
         implCompleted: true,
         implSummary: implJson?.summary || "",
+        ...(implCkpt?.saved ? { checkpointSha: implCkpt.sha, checkpointAt: new Date().toISOString() } : {}),
       });
       state.markStage(repoFull, issue.number, "implementedAt");
       // Durable pipeline (phase 2): the "implement" step ends here, keeping the worktree; the next step resumes at
       // Gate A from it (resolveResumeStage sees implCompleted), so a restart never re-runs a finished implementation.
       if (stopAfter === "implemented") {
         keepWorktree = true;
-        await saveCheckpoint({ worktreePath: wt.worktreePath, issueNumber: issue.number })
-          .then((r) => r.saved && state.upsertItem(repoFull, issue.number, { checkpointSha: r.sha, checkpointAt: new Date().toISOString() }))
-          .catch(() => {});
         log.info("durable_step_implemented", {});
         return { status: "implemented", issue: issue.number };
       }
@@ -955,7 +958,10 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
           defects: gateB.verdict?.defects?.length ?? 0,
         });
       } else {
+        // Checkpoint first, then record Gate A as passed: the evidence never points at work that was not saved.
+        const gateACkpt = await saveCheckpoint({ worktreePath: wt.worktreePath, issueNumber: issue.number }).catch(() => null);
         state.upsertItem(repoFull, issue.number, {
+          ...(gateACkpt?.saved ? { checkpointSha: gateACkpt.sha, checkpointAt: new Date().toISOString() } : {}),
           stage: "gate_a_passed",
           // Drop the prior blocked/fixer reason so Mission Control does not keep
           // showing "Gate A failed …" after a successful pass (resume/checkpoint).
@@ -980,9 +986,6 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
         // the next step resumes at Gate B (resolveResumeStage matches gateADiffHash), so Gate A is never re-run.
         if (stopAfter === "gate_a_passed" && verifyCycle === 1) {
           keepWorktree = true;
-          await saveCheckpoint({ worktreePath: wt.worktreePath, issueNumber: issue.number })
-            .then((r) => r.saved && state.upsertItem(repoFull, issue.number, { checkpointSha: r.sha, checkpointAt: new Date().toISOString() }))
-            .catch(() => {});
           log.info("durable_step_gate_a_passed", {});
           return { status: "gate_a_passed", issue: issue.number };
         }
