@@ -116,3 +116,12 @@ test("durable PR Pilot hands the PR back to the regular pass whenever its run en
   const src = fs.readFileSync(new URL("../workflows/pr-pilot.ts", import.meta.url), "utf8");
   assert.equal((src.match(/await release\(input\)/g) || []).length, 2, "released on merge/close and when giving up");
 });
+
+test("durable runs wake on webhooks: PR Pilot on CI/review events for its PR, after-merge on finished deploy runs", async () => {
+  const pp = fs.readFileSync(new URL("../workflows/pr-pilot.ts", import.meta.url), "utf8");
+  assert.match(pp, /createHook<\{ event: string \}>\(\{ token: prWakeToken\(input\.repo, input\.pr\) \}\)/);
+  assert.match(pp, /Promise\.race\(\[nextWake\.then\(\(\) => true\), sleep\("5m"\)/);
+  const am = fs.readFileSync(new URL("../workflows/after-merge.ts", import.meta.url), "utf8");
+  assert.match(am, /token: deployWakeToken\(input\.repo, input\.issue\)/);
+  assert.match(am, /Promise\.race\(\[nextWake\.then\(\(\) => true\), sleep\("2m"\)/);
+});

@@ -300,6 +300,17 @@ Set a **read-only** Cloudflare token (`CLOUDFLARE_READONLY_API_TOKEN` + `CLOUDFL
 - **Nightly end-to-end check**: with `E2E_SANDBOX_REPO` set (and the sandbox in `config/repos.json`), the factory opens
   a trivial issue there every night at 02:30 (`FACTORY_E2E_CRON`) and checks it is built, merged and closed by the
   real CLIs; a failure alerts. `POST /api/e2e/run` runs it now, `GET /api/e2e/last` shows the last result.
+- **Time to deploy**:
+  - *No-deploy merges free their slot in 15 minutes*: when no deploy workflow starts for a merge (path-filtered
+    deploys), it is marked `deploy_skipped` after `FACTORY_NO_DEPLOY_RELEASE_MIN` (15) instead of holding a
+    work-in-progress slot for the full deploy wait (`FACTORY_DEPLOY_WAIT_TIMEOUT_MIN`, 180, still used for a deploy
+    that started and never finished).
+  - *Webhooks wake durable runs*: CI finishing, a review or a push wakes that PR's durable PR Pilot run at once, and a
+    finished deploy workflow wakes the after-merge runs waiting for it (they otherwise check every 5 and 2 minutes).
+    Needs the GitHub webhook with "Check suites", "Workflow runs", "Pull requests" and "Pull request reviews" events.
+  - *Stuck-stage alerts*: an issue that stays in a factory-driven stage past its limit (implementing 120, gate_a 60,
+    gate_b 45, creating_pr 20, pr_open 180, merged 60, monitoring_deploy 60 minutes; `FACTORY_STAGE_LIMITS` as JSON
+    overrides) gets one alert and a "stuck" entry on its timeline. Stages waiting on a person are not timed.
 - **Architecture**:
   - *Factory identity*: with a GitHub App configured (`FACTORY_GITHUB_APP_*`), installation tokens are minted and
     refreshed every 45 minutes and every gh/git call acts as the app (`<app>[bot]`), so branch rules can keep it off

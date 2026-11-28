@@ -56,10 +56,11 @@ import { mergeAnyway } from "./merge-override.mjs";
 import { registerOps } from "./ops-routes.ts";
 import { isOn } from "./switches.mjs";
 import { startAppIdentity } from "./github-app.mjs";
-import { bootDurable, durableEnabled, ensureAfterMergeWorkflow, ensureDecisionWorkflow, ensurePrPilotWorkflow, mountDurableAdminRoutes, mountDurableRoutes, resolveDecision, runIssueDurably } from "./durable.ts";
+import { bootDurable, durableEnabled, ensureAfterMergeWorkflow, ensureDecisionWorkflow, ensurePrPilotWorkflow, mountDurableAdminRoutes, mountDurableRoutes, resolveDecision, runIssueDurably, wakeDurableFromWebhook } from "./durable.ts";
 import { durableWanted } from "./durable-flag.mjs";
 import { setDurableIssueRunner } from "./orchestrator.mjs";
 import { mergedAwaitingFollowUp, openPrsAwaitingPilot, waitingForOwner } from "./durable-steps.mjs";
+import { findStuckItems } from "./stuck.mjs";
 import { setActionSink } from "./github.mjs";
 import { setIssueLogSink } from "./logger.mjs";
 import { sendFactoryAlert } from "./alerts.mjs";
@@ -208,6 +209,18 @@ for (const route of ["/api/issues/*", "/api/inbox/*"]) {
 // Durable workflows (Workflow SDK): the SDK's internal routes, its worker, and one decision run per waiting issue.
 mountDurableRoutes(app);
 mountDurableAdminRoutes(app);
+// Stuck-stage alerts: an issue that stays in a factory-driven stage past its limit gets one alert and a timeline entry.
+const stuckAlerted = new Set<string>();
+new Cron("*/10 * * * *", { protect: true }, () => {
+  const state = getSharedStateStore();
+  for (const s of findStuckItems(state) as Array<{ item: Record<string, any>; stage: string; since: string; minutes: number; limit: number }>) {
+    const key = `${s.item.repo}#${s.item.issueNumber}:${s.stage}:${s.since}`;
+    if (stuckAlerted.has(key)) continue;
+    stuckAlerted.add(key);
+    state.recordEvent(s.item.repo, s.item.issueNumber, "stuck", { stage: s.stage, minutes: s.minutes, limit: s.limit });
+    void sendFactoryAlert({ event: "stage_stuck", title: `#${s.item.issueNumber} has been in ${s.stage} for ${s.minutes} min (limit ${s.limit})`, detail: String(s.item.title || "") }).catch(() => {});
+  }
+});
 // Alert once when durable workflows stay unavailable for 15 minutes (pipelines run directly meanwhile).
 let durableOffSince: number | null = null;
 let durableOffAlerted = false;
@@ -2774,6 +2787,13 @@ app.post("/webhooks/github", async (c) => {
     return c.json({ duplicate: true, deliveryId }, 200);
   }
   const config = loadConfig();
+  {
+    const rc = getRepoConfig(config, getFocusTarget().repo);
+    const repoFull = `${rc.owner}/${rc.name}`;
+    void wakeDurableFromWebhook(eventName, payload as Record<string, any>, repoFull, () =>
+      (getSharedStateStore().listItems?.() || []).filter((it: any) => it.repo === repoFull && (it.stage === "merged" || it.stage === "monitoring_deploy") && it.durableAfterMerge).map((it: any) => it.issueNumber)
+    ).catch(() => {});
+  }
   const directive = routeGitHubWebhook(eventName, payload, config.labels.queued);
 
   if (!directive) {

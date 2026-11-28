@@ -1,4 +1,4 @@
-import { sleep } from "workflow";
+import { createHook, sleep } from "workflow";
 
 export interface AfterMergeInput {
   repo: string;
@@ -8,6 +8,8 @@ export interface AfterMergeInput {
 
 /** Start token that admits one after-merge run per issue. */
 export const afterMergeRunToken = (repo: string, issue: number) => `after-merge-run:${repo}#${issue}`;
+/** Hook the GitHub webhook resumes when a deploy workflow run finishes, so the run checks at once. */
+export const deployWakeToken = (repo: string, issue: number) => `deploy-wake:${repo}#${issue}`;
 
 // Where PR Pilot leaves a merged issue once its deploy is decided (deployed, failed, skipped or never finished).
 const SETTLED = ["deployed", "deploy_failed", "deploy_skipped", "deploy_unverified", "completed", "pr_closed", "closed"];
@@ -19,10 +21,15 @@ const SETTLED = ["deployed", "deploy_failed", "deploy_skipped", "deploy_unverifi
  */
 export async function afterMergeWorkflow(input: AfterMergeInput) {
   "use workflow";
+  const wakes = createHook<{ event: string }>({ token: deployWakeToken(input.repo, input.issue) })[Symbol.asyncIterator]();
+  let nextWake = wakes.next();
   let stage = "merged";
   for (let i = 0; i < 360 && !SETTLED.includes(stage); i++) {
     stage = await followUpOnce(input);
-    if (!SETTLED.includes(stage)) await sleep("2m");
+    if (!SETTLED.includes(stage)) {
+      const woke = await Promise.race([nextWake.then(() => true), sleep("2m").then(() => false)]);
+      if (woke) nextWake = wakes.next();
+    }
   }
   if (!SETTLED.includes(stage)) {
     await reportStuck(input, stage);

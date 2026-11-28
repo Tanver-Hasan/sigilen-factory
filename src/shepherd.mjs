@@ -1659,7 +1659,10 @@ export async function followUpAfterMerge({ config, repoConfig, state, logger, op
       if (deploy.status === "pending") {
         const waitedMin = (Date.now() - Date.parse(item.mergedAt || item.updatedAt || "")) / 60_000;
         const limitMin = Number(process.env.FACTORY_DEPLOY_WAIT_TIMEOUT_MIN) || 180;
-        if (Number.isFinite(waitedMin) && waitedMin > limitMin && deploy.runs.length === 0) {
+        // No deploy started at all (a path-filtered deploy): release the slot after FACTORY_NO_DEPLOY_RELEASE_MIN (15),
+        // not the full wait for a deploy that started but has not finished.
+        const noDeployMin = Number(process.env.FACTORY_NO_DEPLOY_RELEASE_MIN) || 15;
+        if (Number.isFinite(waitedMin) && deploy.runs.length === 0 && waitedMin > Math.min(noDeployMin, limitMin)) {
           // No deploy ran for this merge at all (typically a path-filtered deploy): stop waiting quietly.
           state.upsertItem(repoFull, item.issueNumber, { stage: "deploy_skipped", deployTimedOutAt: new Date().toISOString() });
           logger.info("shepherd_deploy_skipped", { repo: repoFull, issue: item.issueNumber, pr: item.prNumber });

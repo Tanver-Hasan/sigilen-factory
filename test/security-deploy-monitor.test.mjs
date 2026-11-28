@@ -76,3 +76,35 @@ test("deploy checks only accept known services (no prototype keys)", async () =>
   assert.throws(() => resolveServiceSpec({ service: "__proto__" }), /Unknown VerifyX service/);
   assert.throws(() => resolveServiceSpec({ tenant: "Bad_Slug!" }), /Invalid tenant slug/);
 });
+
+test("a merge with no deploy run frees its slot after 15 minutes (not 3 hours); a newer merge keeps waiting", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vf-nodeploy-"));
+  const before = new Date(Date.now() - 6 * 3_600_000).toISOString();
+  const fake = installFakeGh({
+    prList: [],
+    deployRuns: [{ id: 1, name: "Deploy", path: ".github/workflows/deploy.yml", status: "completed", conclusion: "success", created_at: before, html_url: "https://x" }],
+  });
+  const state = new StateStore(path.join(tmp, "state.json"));
+  const silent = { info() {}, warn() {}, error() {}, debug() {}, child() { return silent; } };
+  try {
+    state.upsertItem("o/r", 7, { repo: "o/r", stage: "merged", prNumber: 70, mergedAt: new Date(Date.now() - 20 * 60_000).toISOString() });
+    state.upsertItem("o/r", 8, { repo: "o/r", stage: "merged", prNumber: 80, mergedAt: new Date(Date.now() - 5 * 60_000).toISOString() });
+    await shepherdOpenPrs({
+      config: {
+        labels: { queued: "factory:queued", inProgress: "factory:in-progress", readyForReview: "factory:ready-for-review", blocked: "factory:blocked", needsApproval: "needs-owner-approval" },
+        mergePolicy: { mode: "manual" },
+        budgets: { maxFixRetries: 3 },
+        runtime: { stateFile: path.join(tmp, "state.json") },
+      },
+      repoConfig: { owner: "o", name: "r", defaultBranch: "main", requiredCiChecks: [] },
+      state,
+      logger: silent,
+    });
+    assert.equal(state.getItem("o/r", 7).stage, "deploy_skipped", "no deploy started 20 minutes after the merge");
+    assert.equal(state.getItem("o/r", 8).stage, "merged", "5 minutes after the merge it still waits");
+  } finally {
+    state.close();
+    fake.restore();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -15,7 +15,8 @@ import * as wfWebhook from "../.well-known/workflow/v1/webhook.mjs";
 import { decisionRunToken, decisionToken, ownerDecisionWorkflow } from "../workflows/owner-decision.ts";
 import { afterMergeRunToken, afterMergeWorkflow } from "../workflows/after-merge.ts";
 import { issuePipelineWorkflow, issueRunToken } from "../workflows/issue-pipeline.ts";
-import { prPilotRunToken, prPilotWorkflow } from "../workflows/pr-pilot.ts";
+import { prPilotRunToken, prPilotWorkflow, prWakeToken } from "../workflows/pr-pilot.ts";
+import { deployWakeToken } from "../workflows/after-merge.ts";
 
 type Log = { info: (e: string, f?: Record<string, unknown>) => void; warn: (e: string, f?: Record<string, unknown>) => void };
 
@@ -234,5 +235,21 @@ export async function ensurePrPilotWorkflow(repo: string, issue: number, pr: num
   } catch (err) {
     if (/HookConflict|conflict|already/i.test(`${(err as Error)?.name} ${(err as Error)?.message}`)) return true;
     throw err;
+  }
+}
+
+/**
+ * GitHub webhook → wake the durable runs it concerns: CI or a review on a PR wakes that PR's PR Pilot run; a finished
+ * workflow run on the default branch (a deploy) wakes every after-merge run still waiting for its deploy.
+ */
+export async function wakeDurableFromWebhook(event: string, payload: Record<string, any>, repoFull: string, waitingIssues: () => number[]) {
+  if (!durableEnabled()) return;
+  const prs = new Set<number>();
+  for (const pr of [...(payload.check_suite?.pull_requests || []), ...(payload.check_run?.pull_requests || []), ...(payload.workflow_run?.pull_requests || [])]) if (pr?.number) prs.add(Number(pr.number));
+  if (payload.pull_request?.number) prs.add(Number(payload.pull_request.number));
+  if (payload.issue?.pull_request && payload.issue?.number) prs.add(Number(payload.issue.number));
+  for (const n of prs) await resumeHook(prWakeToken(repoFull, n), { event }).catch(() => {});
+  if (event === "workflow_run" && payload.action === "completed" && !(payload.workflow_run?.pull_requests || []).length) {
+    for (const issue of waitingIssues()) await resumeHook(deployWakeToken(repoFull, issue), { event }).catch(() => {});
   }
 }
