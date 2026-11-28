@@ -255,7 +255,7 @@ Everything needed to find and fix a factory bug is kept on the state volume, so 
 - **Per-issue history:** the issue timeline (`GET /api/issues/:n/timeline`) shows every stage change, durable step
   (start, end, failure, retry), GitHub action and warning.
 - **Read them over the API** (behind the same access as Mission Control):
-  - `GET /api/logs?issue=1157&level=warn&event=gate_b&since=2026-11-28T00:00:00Z&days=2&limit=300`
+  - `GET /api/logs/history?issue=1157&level=warn&event=gate_b&since=2026-11-28T00:00:00Z&days=2&limit=300`
   - `GET /api/debug/issue/1157`: the issue's state, timeline events, logs and agent output tails in one response.
 - **Why runs blocked:** `/api/evals` counts blocks by kind (`blockedByKind`, `blockedByClass`): factory failures
   (loop, paused CLIs, infrastructure) vs code failures (Gate A, wiring, UI coverage, Gate B, security, deploy).

@@ -191,7 +191,32 @@ try {
 } catch {
   // logging to files is best effort
 }
-app.get("/api/logs", (c) => {
+// One set of counts for the sidebar, nav badges and Build, with the definitions in one place (in pick order).
+const ACTIVE_STAGES_FOR_RESUME = ["implementing", "gate_a", "gate_a_passed", "gate_b", "gate_b_rework", "paused_rate_limit"];
+app.get("/api/overview", (c) => {
+  const items = (getSharedStateStore().listItems?.() || []) as Array<Record<string, any>>;
+  const brief = (it: Record<string, any>) => ({ issue: it.issueNumber, title: String(it.title || "").slice(0, 120), stage: it.stage });
+  const running = (it: Record<string, any>) => isIssueAlreadyRunning(it.repo, it.issueNumber);
+  let inbox: { total?: number; entries?: Array<{ kind?: string }> } = { total: 0, entries: [] };
+  try {
+    inbox = inboxNow() as typeof inbox;
+  } catch {
+    // inbox not ready yet
+  }
+  const kinds: Record<string, number> = {};
+  for (const e of inbox.entries || []) kinds[e.kind || "other"] = (kinds[e.kind || "other"] || 0) + 1;
+  const total = Number(inbox.total ?? (inbox.entries || []).length) || 0;
+  return c.json({
+    running: (getLiveAgentsSnapshot().pipelines || []).length,
+    waitingToResume: items.filter((it) => !it.deferred && ACTIVE_STAGES_FOR_RESUME.includes(it.stage) && !running(it)).map(brief),
+    approved: items.filter((it) => !it.deferred && it.stage === "approved" && !running(it)).map(brief),
+    blocked: items.filter((it) => it.stage === "blocked" && !it.deferred).length,
+    completed: items.filter((it) => ["deployed", "completed", "merged", "monitoring_deploy", "deploy_skipped"].includes(it.stage)).length,
+    needsYou: { total, decisions: kinds.decision || 0, ready: kinds.ready || 0, other: Math.max(0, total - (kinds.decision || 0) - (kinds.ready || 0)) },
+  });
+});
+// /api/logs (below) is Mission Control's live log feed; this reads the persisted daily files.
+app.get("/api/logs/history", (c) => {
   const q = c.req.query();
   const records = readLogs({ issue: q.issue ?? null, level: q.level || null, event: q.event || null, since: q.since || null, days: Number(q.days) || 2, limit: Number(q.limit) || 300 });
   return c.json({ count: records.length, records });

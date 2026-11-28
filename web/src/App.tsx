@@ -133,6 +133,21 @@ function displayStage(it: { stage: string; running?: boolean }): string {
   return ACTIVE_STAGES.includes(it.stage) && it.running === false ? "waiting to resume" : it.stage.replaceAll("_", " ");
 }
 
+/** /api/overview: the same counts for the sidebar, nav badges and Build. */
+interface OverviewEntry {
+  issue: number;
+  title: string;
+  stage: string;
+}
+interface Overview {
+  running: number;
+  waitingToResume: OverviewEntry[];
+  approved: OverviewEntry[];
+  blocked: number;
+  completed: number;
+  needsYou: { total: number; decisions: number; ready: number; other: number };
+}
+
 interface SubagentEntry {
   id: string;
   parentWorkerId: string;
@@ -395,6 +410,7 @@ export function App() {
   const [epic, setEpic] = useState("541");
   const [epics, setEpics] = useState<EpicSummary[]>([]);
   const [plan, setPlan] = useState<PlanPayload | null>(null);
+  const [overview, setOverview] = useState<Overview | null>(null);
   const [status, setStatus] = useState<StatusPayload | null>(null);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [logFilter, setLogFilter] = useState<"all" | "info" | "warn" | "error">("all");
@@ -602,8 +618,9 @@ export function App() {
 
   const loadLiveStatus = useCallback(async () => {
     try {
-      const statusRes = await fetch("/api/status");
+      const [statusRes, overviewRes] = await Promise.all([fetch("/api/status"), fetch("/api/overview")]);
       if (statusRes.ok) setStatus(await statusRes.json());
+      if (overviewRes.ok) setOverview(await overviewRes.json());
     } catch {
       // Ignore transient polling errors
     }
@@ -613,12 +630,14 @@ export function App() {
     try {
       const qs = new URLSearchParams({ repo });
       if (epic) qs.set("epic", epic);
-      const [planRes, statusRes] = await Promise.all([
+      const [planRes, statusRes, overviewRes] = await Promise.all([
         fetch(`/api/plan?${qs.toString()}`),
         fetch("/api/status"),
+        fetch("/api/overview"),
       ]);
       if (planRes.ok) setPlan(await planRes.json());
       if (statusRes.ok) setStatus(await statusRes.json());
+      if (overviewRes.ok) setOverview(await overviewRes.json());
     } catch {
       // Ignore transient polling errors
     }
@@ -1204,12 +1223,19 @@ export function App() {
     { id: "shell", label: "Agent Shell", icon: Terminal, count: shellMessages.length },
     { id: "capabilities", label: "Skills & MCP", icon: Wrench, count: (status?.skills?.length ?? 0) + (status?.mcp?.length ?? 0) },
     { id: "rules", label: "Rules", icon: BookCheck, count: status?.rulesPending ?? 0 },
-    { id: "inbox", label: "Needs you", icon: BookCheck, count: status?.inboxCount ?? 0 },
+    {
+      id: "inbox",
+      label: "Needs you",
+      icon: BookCheck,
+      count: overview?.needsYou.total ?? status?.inboxCount ?? 0,
+      hint: overview ? `${overview.needsYou.decisions} decisions · ${overview.needsYou.ready} ready to queue${overview.needsYou.other ? ` · ${overview.needsYou.other} other` : ""}` : undefined,
+    },
     {
       id: "blocked",
       label: "Blocked",
       icon: Ban,
-      count: (status?.items || []).filter((it) => it.stage === "blocked" && !(it as { deferred?: boolean }).deferred).length,
+      count: overview?.blocked ?? (status?.items || []).filter((it) => it.stage === "blocked" && !(it as { deferred?: boolean }).deferred).length,
+      hint: "Issues the factory stopped on and that need a retry, instructions or a decision",
     },
   ] as const;
   const logIssues = Array.from(
@@ -1492,6 +1518,7 @@ export function App() {
                 <button
                   key={item.id}
                   type="button"
+                  title={"hint" in item ? item.hint : undefined}
                   aria-current={active ? "page" : undefined}
                   onClick={() => changeView(item.id)}
                   className={`relative flex min-h-10 items-center justify-between gap-2.5 rounded-xl border px-3 py-2 text-left text-xs font-semibold transition ${active
@@ -4303,7 +4330,9 @@ export function App() {
               <span className="flex flex-1 items-center justify-between gap-2">
                 <span>Queue &amp; Progress</span>
                 <span className="rounded-full bg-white/[0.06] px-2 py-0.5 text-[11px] font-semibold tabular-nums text-slate-300">
-                  {(plan?.completed?.length ?? plan?.closedCount ?? 0)}/{plan?.epic?.progress?.total ?? ((plan?.eligible?.length ?? 0) + (plan?.skipped?.length ?? 0) + (plan?.closedCount ?? 0))}
+                  {plan?.epic
+                    ? `${plan?.completed?.length ?? plan?.closedCount ?? 0}/${plan?.epic?.progress?.total ?? (plan?.eligible?.length ?? 0) + (plan?.skipped?.length ?? 0) + (plan?.closedCount ?? 0)}`
+                    : `${overview?.completed ?? 0} done`}
                 </span>
               </span>
             </summary>
@@ -4337,6 +4366,47 @@ export function App() {
                             {p.activeDriver}/{p.activeModel || "default"}
                           </div>
                         )}
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+
+              {/* Picked before the queue, in this order: interrupted work resumes, then approved issues. */}
+              {(overview?.waitingToResume.length ?? 0) > 0 && (
+                <details className="factory-accordion rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2">
+                  <summary className="factory-accordion-summary text-[11px] font-semibold text-amber-300" title="Interrupted work with nothing running; resumed first when a slot and a CLI are free">
+                    <span className="flex flex-1 items-center justify-between gap-2">
+                      <span>Waiting to resume</span>
+                      <span className="tabular-nums">{overview?.waitingToResume.length}</span>
+                    </span>
+                  </summary>
+                  <ul className="mt-2 space-y-1.5" role="list">
+                    {overview?.waitingToResume.map((e) => (
+                      <li key={e.issue} className="rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <a href={`https://github.com/${plan?.repo}/issues/${e.issue}`} target="_blank" rel="noreferrer" className="font-mono font-semibold text-slate-300 hover:text-white hover:underline">#{e.issue}</a>
+                          <span className="rounded-full bg-amber-500/10 px-1.5 py-0.5 text-[11px] text-amber-300">{e.stage.replaceAll("_", " ")}</span>
+                        </div>
+                        <div className="mt-0.5 line-clamp-2 text-[11px] text-slate-400">{e.title}</div>
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+              {(overview?.approved.length ?? 0) > 0 && (
+                <details className="factory-accordion rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2">
+                  <summary className="factory-accordion-summary text-[11px] font-semibold text-emerald-300" title="Approved or retried by you; picked before the queue">
+                    <span className="flex flex-1 items-center justify-between gap-2">
+                      <span>Approved (next)</span>
+                      <span className="tabular-nums">{overview?.approved.length}</span>
+                    </span>
+                  </summary>
+                  <ul className="mt-2 space-y-1.5" role="list">
+                    {overview?.approved.map((e) => (
+                      <li key={e.issue} className="rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2 text-xs">
+                        <a href={`https://github.com/${plan?.repo}/issues/${e.issue}`} target="_blank" rel="noreferrer" className="font-mono font-semibold text-slate-300 hover:text-white hover:underline">#{e.issue}</a>
+                        <div className="mt-0.5 line-clamp-2 text-[11px] text-slate-400">{e.title}</div>
                       </li>
                     ))}
                   </ul>
@@ -4384,12 +4454,20 @@ export function App() {
                 </div>
               </details>
 
-              {/* Waiting / Blocked */}
+              {/* Blocked lives in its own view; the sidebar links to it with the same count as the nav badge. */}
+              {(overview?.blocked ?? 0) > 0 && (
+                <button type="button" onClick={() => changeView("blocked")} className="flex w-full items-center justify-between rounded-xl border border-rose-500/25 bg-rose-500/[0.06] px-3 py-2 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/[0.12]">
+                  <span>Blocked: needs a retry or a decision</span>
+                  <span className="tabular-nums">{overview?.blocked} →</span>
+                </button>
+              )}
+
+              {/* Waiting on other issues (dependencies) */}
               {(plan?.skipped?.length ?? 0) > 0 && (
                 <details className="factory-accordion rounded-xl border border-white/[0.06] bg-white/[0.02] px-3 py-2">
                   <summary className="factory-accordion-summary text-[11px] font-semibold text-amber-300">
                     <span className="flex flex-1 items-center justify-between gap-2">
-                      <span>Waiting / Blocked</span>
+                      <span>{(plan?.skipped ?? []).every((s) => s.reason === "waiting_on_dependencies") ? "Waiting on other issues" : "Waiting / not ready"}</span>
                       <span className="tabular-nums">{plan?.skipped?.length ?? 0}</span>
                     </span>
                   </summary>
