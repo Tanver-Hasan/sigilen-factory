@@ -402,6 +402,11 @@ export async function fetchIssueComments(owner, name, issueNumber, limit = 15) {
 }
 
 const recentComments = new Map();
+// Set by the app: has this exact comment been posted on the issue in the last 10 minutes (from the durable event log)?
+let commentPostedRecently = null;
+export function setCommentDedupe(fn) {
+  commentPostedRecently = fn;
+}
 
 // Every GitHub action the factory takes is reported to a sink (the app records it in the issue's event log).
 let actionSink = null;
@@ -424,10 +429,13 @@ export const isFactoryComment = (comment) =>
 export async function commentOnIssue(owner, name, issueNumber, rawBody) {
   const body = String(rawBody).includes(FACTORY_MARKER) ? String(rawBody) : `${rawBody}\n\n${FACTORY_MARKER}`;
   // The same comment on the same issue within 10 minutes is a duplicate (overlapping runs, retries).
-  const key = `${owner}/${name}#${issueNumber}:${crypto.createHash("sha1").update(String(body)).digest("hex")}`;
+  const hash = crypto.createHash("sha1").update(String(body)).digest("hex");
+  const key = `${owner}/${name}#${issueNumber}:${hash}`;
   if (Date.now() - (recentComments.get(key) || 0) < 10 * 60_000) return;
+  // Also across restarts: a step re-run after a crash must not post its comment a second time.
+  if (commentPostedRecently?.(`${owner}/${name}`, Number(issueNumber), hash)) return;
   recentComments.set(key, Date.now());
-  reportAction(owner, name, issueNumber, "comment", { heading: String(rawBody).split("\n").find((l) => l.trim())?.slice(0, 160) || "" });
+  reportAction(owner, name, issueNumber, "comment", { heading: String(rawBody).split("\n").find((l) => l.trim())?.slice(0, 160) || "", hash });
   if (recentComments.size > 1000) recentComments.delete(recentComments.keys().next().value);
   await ghRun(
     "gh",

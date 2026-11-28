@@ -1,0 +1,22 @@
+{
+  "after-merge.ts": {
+    "structure": "workflow:afterMergeWorkflow step:followUpOnce step:afterDeployDueAt step:runAfterDeployChecks step:reportStuck",
+    "fingerprint": "c214665ec97a"
+  },
+  "issue-pipeline.ts": {
+    "structure": "workflow:issuePipelineWorkflow step:implementStep step:verifyAndPublishStep",
+    "fingerprint": "c4979efbb6f4"
+  },
+  "owner-decision.ts": {
+    "structure": "workflow:ownerDecisionWorkflow step:remindOwner step:recordDecision",
+    "fingerprint": "6e28e1910c2b"
+  },
+  "pr-pilot.ts": {
+    "structure": "workflow:prPilotWorkflow step:release step:pilotOnce",
+    "fingerprint": "4d80569bd284"
+  },
+  "selftest.ts": {
+    "structure": "workflow:durableSelfTestWorkflow step:slowStep step:finishStep",
+    "fingerprint": "ba55e222a291"
+  }
+}

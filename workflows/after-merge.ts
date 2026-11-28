@@ -66,3 +66,9 @@ async function reportStuck(input: AfterMergeInput, stage: string) {
   const { reportAfterMergeStuck } = await import("../src/durable-steps.mjs");
   await reportAfterMergeStuck(input, stage);
 }
+
+// Retries per step: small, safe-to-repeat steps retry more; transient errors back off (RetryableError).
+(followUpOnce as unknown as { maxRetries: number }).maxRetries = 5;
+(afterDeployDueAt as unknown as { maxRetries: number }).maxRetries = 5;
+(runAfterDeployChecks as unknown as { maxRetries: number }).maxRetries = 3;
+(reportStuck as unknown as { maxRetries: number }).maxRetries = 5;

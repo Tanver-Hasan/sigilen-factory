@@ -164,6 +164,8 @@ export async function ensureDecisionWorkflow(repo: string, issue: number, title:
 /** The owner acted in Mission Control: end that issue's decision run. */
 export async function resolveDecision(repo: string, issue: number, action: string) {
   if (!durableEnabled()) return;
+  // Only a well-formed owner action may resume a decision run (borrowed from Mastra's validated resume schemas).
+  if (!/^[a-z][a-z-]{1,31}$/.test(String(action))) return;
   await resumeHook(decisionToken(repo, issue), { action }).catch(() => {});
 }
 

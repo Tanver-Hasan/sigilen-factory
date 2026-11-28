@@ -45,3 +45,7 @@ async function pilotOnce(input: PrPilotInput): Promise<string> {
   const { pilotPrOnce } = await import("../src/durable-steps.mjs");
   return pilotPrOnce(input);
 }
+
+// Retries per step: small, safe-to-repeat steps retry more; transient errors back off (RetryableError).
+(pilotOnce as unknown as { maxRetries: number }).maxRetries = 5;
+(release as unknown as { maxRetries: number }).maxRetries = 5;

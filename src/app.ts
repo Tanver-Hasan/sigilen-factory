@@ -61,7 +61,7 @@ import { durableWanted } from "./durable-flag.mjs";
 import { setDurableIssueRunner } from "./orchestrator.mjs";
 import { mergedAwaitingFollowUp, openPrsAwaitingPilot, selfTestStatus, waitingForOwner } from "./durable-steps.mjs";
 import { findStuckItems } from "./stuck.mjs";
-import { setActionSink } from "./github.mjs";
+import { setActionSink, setCommentDedupe } from "./github.mjs";
 import { setIssueLogSink } from "./logger.mjs";
 import { sendFactoryAlert } from "./alerts.mjs";
 import { fetchIssueComments, fetchOpenIssuesByLabel, fetchPrDetails, fetchSingleIssue } from "./github.mjs";
@@ -182,6 +182,9 @@ const app = new Hono();
 startAppIdentity({ logger });
 // Durable per-issue event log: every factory action on GitHub and every warning/error of an issue's pipeline.
 setActionSink((e: { repo: string; issue: number; type: string; data: Record<string, unknown> }) => getSharedStateStore().recordEvent(e.repo, e.issue, e.type, e.data));
+setCommentDedupe((repo: string, issue: number, hash: string) =>
+  getSharedStateStore().listEvents(repo, issue, 100).some((e: { type: string; at: string; data: Record<string, unknown> }) => e.type === "comment" && e.data?.hash === hash && Date.now() - Date.parse(e.at) < 10 * 60_000)
+);
 setIssueLogSink((record: Record<string, any>) => {
   if (!record.issue || !(record.level === "warn" || record.level === "error" || /claim|gate|pr_|block|checkpoint|stopped|driver_|requeue|merge|deploy|split|decision|already_running/i.test(String(record.event || "")))) return;
   const repo = record.repo || `${getRepoConfig(loadConfig(), getFocusTarget().repo).owner}/${getRepoConfig(loadConfig(), getFocusTarget().repo).name}`;

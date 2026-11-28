@@ -45,3 +45,7 @@ async function recordDecision(input: DecisionInput, decided: DecisionPayload) {
   const { recordDecisionEvent } = await import("../src/durable-steps.mjs");
   await recordDecisionEvent(input, decided);
 }
+
+// Retries per step: small, safe-to-repeat steps retry more; transient errors back off (RetryableError).
+(remindOwner as unknown as { maxRetries: number }).maxRetries = 5;
+(recordDecision as unknown as { maxRetries: number }).maxRetries = 5;

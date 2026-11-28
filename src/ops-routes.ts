@@ -219,6 +219,7 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
       if (e.type === "comment") continue; // the comments themselves are listed below
       if (e.type === "stage") add(e.at, "stage", `${d.from || "?"} → ${d.to}${d.reason ? ` (${d.reason})` : ""}`);
       else if (e.type === "log") add(e.at, `log:${d.level || "info"}`, `${d.event}${d.driver ? ` · ${d.driver}` : ""}${d.reason ? ` · ${d.reason}` : ""}${d.error ? ` · ${d.error}` : ""}`);
+      else if (e.type === "durable_step") add(e.at, `step:${d.status}`, `${d.step}: ${d.status} (${Math.round((Number(d.ms) || 0) / 60_000)} min)${d.detail ? ` · ${d.detail}` : ""}`);
       else if (e.type === "labels") add(e.at, "labels", `${(d.add || []).map((l: string) => `+${l}`).join(" ")} ${(d.remove || []).map((l: string) => `-${l}`).join(" ")}`.trim());
       else add(e.at, e.type, d.number ? `PR #${d.number}` : d.heading || "");
     }

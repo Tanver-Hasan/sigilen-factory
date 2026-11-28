@@ -6,6 +6,34 @@ import { StateStore } from "./state.mjs";
 
 // Step bodies of the durable workflows (workflows/*.ts). They run in the factory process with full Node access.
 
+import { RetryableError } from "workflow";
+
+// Transient failures (network, GitHub 5xx or rate limits) are retried by the engine with a growing delay; anything
+// else fails the attempt normally (and counts against the step's maxRetries).
+const TRANSIENT = /ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|socket hang up|fetch failed|\b50[0-4]\b|rate limit|secondary rate|timed out|temporarily unavailable/i;
+export function isTransientError(err) {
+  return TRANSIENT.test(String(err?.message || err || ""));
+}
+
+/** Run a step body: record it on the issue timeline (borrowed from LangGraph's state history) and classify failures. */
+export async function asStep(name, input, fn) {
+  const started = Date.now();
+  try {
+    const result = await fn();
+    await recordStepEvent(input, name, "completed", started, result?.status || result?.stage || (typeof result === "string" ? result : undefined));
+    return result;
+  } catch (err) {
+    await recordStepEvent(input, name, isTransientError(err) ? "retrying" : "failed", started, String(err?.message || err).slice(0, 200));
+    if (isTransientError(err)) throw new RetryableError(String(err?.message || err), { retryAfter: "1m" });
+    throw err;
+  }
+}
+
+async function recordStepEvent(input, step, status, started, detail) {
+  if (!input?.repo || !input?.issue) return;
+  await withStore((s) => s.recordEvent(input.repo, input.issue, "durable_step", { step, status, ms: Date.now() - started, ...(detail ? { detail: String(detail).slice(0, 200) } : {}) })).catch?.(() => {});
+}
+
 // Steps run inside the factory process: use its shared state store (no stale cache), else open one.
 async function withStore(fn) {
   const shared = globalThis.__vfSharedState;
@@ -49,6 +77,9 @@ export function mergedAwaitingFollowUp(items, repoFull) {
 
 /** One pass of PR Pilot's after-merge logic for this issue only; returns the issue's stage afterwards. */
 export async function followUpMergedIssue(input) {
+  return asStep("after-merge check", input, () => _followUpMergedIssue(input));
+}
+async function _followUpMergedIssue(input) {
   const { config, repoConfig } = contextFor(input.repo);
   const { followUpAfterMerge } = await import("./shepherd.mjs");
   const { createLogger } = await import("./logger.mjs");
@@ -67,6 +98,9 @@ export async function afterDeployDue(input) {
 }
 
 export async function runAfterDeploy(input) {
+  return asStep("after-deploy checks", input, () => _runAfterDeploy(input));
+}
+async function _runAfterDeploy(input) {
   const { config, repoConfig } = contextFor(input.repo);
   const { runPostDeployChecks } = await import("./post-deploy-checks.mjs");
   await withStore(async (state) => {
@@ -85,6 +119,10 @@ export async function reportAfterMergeStuck(input, stage) {
 /** The whole existing pipeline for one issue, with the scheduler's CLI choice; returns its (serializable) result. */
 /** @param {{ repo: string, issue: number, epic: number | null, runtime?: Record<string, string> }} input @param {{ stopAfter?: string | null }} [opts] */
 export async function runIssuePipelineStep(input, { stopAfter = null } = {}) {
+  return asStep(stopAfter === "implemented" ? "implement" : "verify and publish", input, () => _runIssuePipelineStep(input, { stopAfter }));
+}
+/** @param {{ repo: string, issue: number, epic: number | null, runtime?: Record<string, string> }} input @param {{ stopAfter?: string | null }} [opts] */
+async function _runIssuePipelineStep(input, { stopAfter = null } = {}) {
   const { config, repoConfig } = contextFor(input.repo);
   Object.assign(config.runtime, input.runtime || {});
   const { fetchSingleIssue } = await import("./github.mjs");
@@ -116,6 +154,9 @@ export function openPrsAwaitingPilot(items, repoFull) {
 
 /** One PR Pilot pass for this PR only (CI fixes, reviews, rebuilds, merge); returns "open", "merged" or "closed". */
 export async function pilotPrOnce(input) {
+  return asStep("PR Pilot pass", input, () => _pilotPrOnce(input));
+}
+async function _pilotPrOnce(input) {
   const { config, repoConfig } = contextFor(input.repo);
   const { shepherdOpenPrs } = await import("./shepherd.mjs");
   const { fetchPrDetails } = await import("./github.mjs");
