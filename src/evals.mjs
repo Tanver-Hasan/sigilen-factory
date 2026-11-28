@@ -204,6 +204,21 @@ function group(attempts, keyOf, minRuns) {
     .sort((x, y) => Number(y.enoughData) - Number(x.enoughData) || (y.goodRate.lo ?? -1) - (x.goodRate.lo ?? -1));
 }
 
+/** Ship rate with and without a task brief, and the average precision and recall of the briefs that were graded. */
+export function taskBriefInsight(attempts, decided = attempts) {
+  const withBrief = decided.filter((a) => a.taskBrief);
+  const withoutBrief = decided.filter((a) => !a.taskBrief);
+  const scored = attempts.filter((a) => a.briefScore && Number.isFinite(a.briefScore.precision));
+  const mean = (xs) => (xs.length ? Math.round((xs.reduce((s, x) => s + x, 0) / xs.length) * 100) / 100 : null);
+  return {
+    withBrief: wilson(withBrief.filter(isGoodOutcome).length, withBrief.length),
+    withoutBrief: wilson(withoutBrief.filter(isGoodOutcome).length, withoutBrief.length),
+    scored: scored.length,
+    avgPrecision: mean(scored.map((a) => a.briefScore.precision)),
+    avgRecall: mean(scored.map((a) => a.briefScore.recall)),
+  };
+}
+
 /** Everything the Evals view needs. Old field names are kept for the existing UI. */
 export function summarizeAttempts(attempts, { minRuns = 5 } = {}) {
   const decided = attempts.filter((a) => DECIDED.has(a.outcome) && !isFactoryBlock(a));
@@ -270,6 +285,9 @@ export function summarizeAttempts(attempts, { minRuns = 5 } = {}) {
     insights: {
       shippedByGateARetries: retryWins,
       lessons: { withLessons: wilson(withLessons.filter(isGoodOutcome).length, withLessons.length), withoutLessons: wilson(withoutLessons.filter(isGoodOutcome).length, withoutLessons.length) },
+      // Do task briefs pay for themselves? Ship rate with and without one, and how well briefs named the files that
+      // were actually changed (graded by plain code at Gate A).
+      taskBrief: taskBriefInsight(attempts, decided),
     },
   };
 }

@@ -43,12 +43,58 @@ export function groundBrief(brief, checkoutPath) {
     if (!rel || rel.includes("..") || path.isAbsolute(rel)) return false;
     return fs.existsSync(path.join(checkoutPath, rel));
   };
+  // A symbol the brief names in an existing file is looked up in that file's text: a function, route or table that is
+  // not there is flagged, so the implementer checks before building on a claim the research agent got wrong.
+  const hasSymbol = (p, symbol) => {
+    const name = String(symbol || "").replace(/\(.*$/, "").split(/[\s.#:]+/).filter(Boolean).pop();
+    if (!name || name.length < 3) return null;
+    try {
+      const file = path.join(checkoutPath, String(p).replace(/^\.?\//, ""));
+      if (fs.statSync(file).size > 1_500_000) return null;
+      return fs.readFileSync(file, "utf8").includes(name);
+    } catch {
+      return null;
+    }
+  };
+  const files = brief.files.map((f) => {
+    const there = exists(f.path);
+    return { ...f, exists: there, ...(there && f.symbol ? { symbolFound: hasSymbol(f.path, f.symbol) } : {}) };
+  });
   return {
     ...brief,
-    files: brief.files.map((f) => ({ ...f, exists: exists(f.path) })),
+    files,
     tests: brief.tests.map((t) => ({ ...t, exists: exists(t.file) })),
     exemplar: brief.exemplar && exists(brief.exemplar.ref) ? brief.exemplar : null,
+    // What plain code could and could not confirm, kept with the brief for the evals.
+    verified: {
+      filesNamed: files.length,
+      filesExisting: files.filter((f) => f.exists).length,
+      symbolsChecked: files.filter((f) => typeof f.symbolFound === "boolean").length,
+      symbolsFound: files.filter((f) => f.symbolFound === true).length,
+    },
   };
+}
+
+/** Repository paths a brief names (files to change and tests to write), for grading it against what was built. */
+export function briefPaths(brief) {
+  return [...new Set([...(brief?.files || []).map((f) => f.path), ...(brief?.tests || []).map((t) => t.file)].map((p) => String(p || "").replace(/^\.?\//, "")).filter(Boolean))];
+}
+
+/**
+ * Grade a brief against the change that was actually built, with plain code: of the paths the brief named, how many
+ * the change touched (precision), and of the files the change touched, how many the brief had named (recall).
+ * Lock files and generated output are left out. Returns null when there is nothing to compare.
+ * @param {string[]} named
+ * @param {string[]} changedFiles
+ */
+export function scoreBrief(named = [], changedFiles = []) {
+  const norm = (p) => String(p || "").replace(/^\.?\//, "");
+  const changed = [...new Set(changedFiles.map(norm))].filter((f) => f && !/(^|\/)(pnpm-lock\.yaml|package-lock\.json|yarn\.lock)$|\.generated\.|(^|\/)dist\//.test(f));
+  const names = [...new Set(named.map(norm))].filter(Boolean);
+  if (names.length === 0 || changed.length === 0) return null;
+  const hit = names.filter((n) => changed.includes(n)).length;
+  const round = (x) => Math.round(x * 100) / 100;
+  return { named: names.length, changed: changed.length, hit, precision: round(hit / names.length), recall: round(hit / changed.length) };
 }
 
 /** The brief as the section added to the issue text. */
@@ -62,7 +108,7 @@ export function formatBrief(brief) {
   if (brief.summary) out.push("", brief.summary);
   if (brief.acceptanceCriteria.length) out.push("", "### Definition of done", ...brief.acceptanceCriteria.map((c) => `- [ ] ${c}`));
   if (brief.tests.length) out.push("", "### Tests to write first (each fails before the change, passes after)", ...brief.tests.map((t) => `- \`${t.file}\`${t.exists === false ? " (new)" : ""}: ${t.case}`));
-  if (brief.files.length) out.push("", "### Where the work is", ...brief.files.map((f) => `- \`${f.path}\`${f.exists === false ? " (new file)" : ""}${f.symbol ? ` · \`${f.symbol}\`` : ""}${f.why ? `: ${f.why}` : ""}`));
+  if (brief.files.length) out.push("", "### Where the work is", ...brief.files.map((f) => `- \`${f.path}\`${f.exists === false ? " (new file)" : ""}${f.symbol ? ` · \`${f.symbol}\`${f.symbolFound === false ? " (not found in this file: locate it before you build on it)" : ""}` : ""}${f.why ? `: ${f.why}` : ""}`));
   if (brief.exemplar) out.push("", "### Follow this example", `- \`${brief.exemplar.ref}\`${brief.exemplar.copy ? `: ${brief.exemplar.copy}` : ""}`);
   if (brief.commands.length) out.push("", "### Check with", ...brief.commands.map((c) => `- \`${c}\``));
   if (brief.constraints.length) out.push("", "### Constraints", ...brief.constraints.map((c) => `- ${c}`));

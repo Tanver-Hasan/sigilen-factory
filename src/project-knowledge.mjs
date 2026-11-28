@@ -6,10 +6,12 @@
 // (`.factory/project-knowledge.md`). It is rebuilt only when the default branch moves, kept on the state volume, and
 // placed first in every research prompt, byte-for-byte the same until the repository's structure changes, so the
 // CLIs' prompt caches can reuse it across runs. Research runs are also counted against a daily budget.
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { readJsonFile, writeJsonAtomic } from "./atomic-file.mjs";
 import { runCmd } from "./exec.mjs";
+import { recordPapercuts } from "./papercuts.mjs";
 
 const MAX_MAP_CHARS = 16_000;
 const read = (file, max) => {
@@ -88,6 +90,50 @@ export function buildProjectMap({ checkoutPath, repoConfig = {} }) {
   return out.join("\n").slice(0, MAX_MAP_CHARS);
 }
 
+/**
+ * Paths the agent guides (`AGENTS.md` at the root and in each package) tell agents to use that are not in the
+ * checkout. Only plain, backticked repository paths are checked: patterns, placeholders and commands are skipped.
+ * @param {string} checkoutPath
+ * @returns {Array<{ doc: string, ref: string }>}
+ */
+export function findStaleDocReferences(checkoutPath) {
+  const docs = ["AGENTS.md"];
+  for (const group of ["packages", "apps", "services"]) {
+    for (const e of ls(path.join(checkoutPath, group)).filter((x) => x.isDirectory())) docs.push(`${group}/${e.name}/AGENTS.md`);
+  }
+  const roots = new Set(ls(checkoutPath).filter((e) => e.isDirectory() && !e.name.startsWith(".") && e.name !== "node_modules").map((e) => e.name));
+  const stale = [];
+  for (const doc of docs.sort()) {
+    const text = read(path.join(checkoutPath, doc), 200_000);
+    if (!text) continue;
+    const seen = new Set();
+    for (const m of text.matchAll(/`([^`\s]+)`/g)) {
+      const ref = m[1].replace(/^\.\//, "").replace(/[:#]\d.*$/, "");
+      // A path under a real top-level directory, with a file extension, and no pattern or placeholder characters.
+      if (seen.has(ref) || !/^[\w@.-]+\/[\w@./-]*\.[A-Za-z0-9]{1,5}$/.test(ref) || /[*<>{}$]|\.\./.test(ref)) continue;
+      seen.add(ref);
+      // Build output, local-only files and dependencies are not expected in a checkout.
+      if (/(^|\/)(dist|build|out|coverage|node_modules)\/|(^|\/)\.[^/]+$|\.(bundle|generated|min)\./.test(ref)) continue;
+      // A package's guide may write paths relative to the package or to the repository root.
+      const fromDoc = path.posix.join(path.posix.dirname(doc), ref);
+      if (!roots.has(ref.split("/")[0]) && !fs.existsSync(path.join(checkoutPath, path.posix.dirname(doc), ref.split("/")[0]))) continue;
+      if (fs.existsSync(path.join(checkoutPath, ref)) || fs.existsSync(path.join(checkoutPath, fromDoc))) continue;
+      stale.push({ doc, ref });
+    }
+  }
+  // Files git ignores (generated or machine-local) are not stale references either.
+  return stale.filter((s) => !isGitIgnored(checkoutPath, s.ref) && !isGitIgnored(checkoutPath, path.posix.join(path.posix.dirname(s.doc), s.ref))).slice(0, 30);
+}
+
+function isGitIgnored(checkoutPath, rel) {
+  try {
+    execFileSync("git", ["-c", "safe.directory=*", "-C", checkoutPath, "check-ignore", "-q", "--", rel], { stdio: "ignore", timeout: 10_000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 const memory = new Map();
 const cacheFile = (stateFile, repoConfig) => path.join(path.dirname(stateFile), "project-knowledge", `${repoConfig.owner}-${repoConfig.name}.json`);
 
@@ -111,7 +157,21 @@ export async function getProjectKnowledge({ config, repoConfig, basePath, run = 
     return stored.markdown;
   }
   const markdown = buildProjectMap({ checkoutPath: basePath, repoConfig });
-  const entry = { sha, builtAt: new Date().toISOString(), chars: markdown.length, markdown };
+  // Doc gardening, without a model: each rebuild also checks the agent guides for paths that no longer exist. A stale
+  // reference is reported as a papercut, so it reaches Needs you once it has been seen on two versions of the branch.
+  const staleDocs = findStaleDocReferences(basePath);
+  const entry = { sha, builtAt: new Date().toISOString(), chars: markdown.length, staleDocs, markdown };
+  if (staleDocs.length && config?.runtime?.stateFile && sha) {
+    try {
+      recordPapercuts(config.runtime.stateFile, {
+        repo: `${repoConfig.owner}/${repoConfig.name}`,
+        role: "docs",
+        papercuts: staleDocs.slice(0, 5).map((s) => ({ kind: "wrong_instruction", detail: `${s.doc} points agents at ${s.ref}, which does not exist`, suggestion: `Update or remove the reference in ${s.doc}` })),
+      });
+    } catch {
+      // reporting is best effort
+    }
+  }
   memory.set(key, entry);
   if (file && sha) {
     try {

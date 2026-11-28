@@ -74,7 +74,8 @@ import {
 } from "./github.mjs";
 import { extractLessonMetadata, LessonsAndEvalsStore } from "./lessons.mjs";
 import { checkIssueReadiness, clarifyUnclearIssue } from "./planner.mjs";
-import { BRIEF_MARKER, buildTaskBrief, taskBriefEnabled, withTaskBrief } from "./task-brief.mjs";
+import { BRIEF_MARKER, briefPaths, buildTaskBrief, scoreBrief, taskBriefEnabled, withTaskBrief } from "./task-brief.mjs";
+import { remediationSection } from "./remediation.mjs";
 import { researchBlockedIssues, unblockResearchEnabled } from "./unblock-research.mjs";
 import { buildResearchRuntimeConfig, getProjectKnowledge, takeResearchBudget } from "./project-knowledge.mjs";
 import { blockCause } from "./ops.mjs";
@@ -677,7 +678,7 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
         }).catch((err) => ({ brief: null, error: err instanceof Error ? err.message : String(err) }));
         const tries = (priorState?.taskBriefTries || 0) + 1;
         if (briefed.brief) {
-          const taskBrief = { at: new Date().toISOString(), driver: briefed.driver, model: briefed.model, markdown: briefed.markdown, criteria: briefed.brief.acceptanceCriteria.length, files: briefed.brief.files.length };
+          const taskBrief = { at: new Date().toISOString(), driver: briefed.driver, model: briefed.model, markdown: briefed.markdown, criteria: briefed.brief.acceptanceCriteria.length, files: briefed.brief.files.length, paths: briefPaths(briefed.brief), verified: briefed.brief.verified || null };
           state.upsertItem(repoFull, issue.number, { taskBrief, taskBriefTries: tries });
           issue = withTaskBrief(issue, { taskBrief });
           briefBuilt = true;
@@ -1120,7 +1121,9 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
           ISSUE_NUMBER: issue.number,
           ISSUE_TITLE: issue.title,
           FAILURE_STAGE: `Gate A (${failedStep?.name || "checks"})`,
-          FAILURE_DETAILS: failedStep?.output ? `${failedStep.output}${failureContext(failedStep.output) ? `\n\n${failureContext(failedStep.output)}` : ""}` : "Unknown Gate A failure",
+          FAILURE_DETAILS: failedStep?.output
+            ? [failedStep.output, failureContext(failedStep.output), remediationSection(repoConfig, failedStep)].filter(Boolean).join("\n\n")
+            : "Unknown Gate A failure",
           PREVIOUS_ATTEMPTS:
             priorAttempts.length > 0 ? priorAttempts.join("\n") : "(none — first attempt)",
           ISSUE_BODY: issue.body || "",
@@ -1198,6 +1201,15 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
       } else {
         // Checkpoint first, then record Gate A as passed: the evidence never points at work that was not saved.
         const gateACkpt = await saveCheckpoint({ worktreePath: wt.worktreePath, issueNumber: issue.number }).catch(() => null);
+        // Grade the research agent's brief against what was actually built (plain code): did it name the right files?
+        const briefNamed = state.getItem(repoFull, issue.number)?.taskBrief?.paths;
+        const briefScore = Array.isArray(briefNamed) ? scoreBrief(briefNamed, diffSummary.changedFiles) : null;
+        if (briefScore) {
+          updateAttempt(state, repoFull, issue.number, (a) => {
+            a.briefScore = briefScore;
+          });
+          log.info("task_brief_scored", briefScore);
+        }
         state.upsertItem(repoFull, issue.number, {
           ...(gateACkpt?.saved ? { checkpointSha: gateACkpt.sha, checkpointAt: new Date().toISOString() } : {}),
           stage: "gate_a_passed",

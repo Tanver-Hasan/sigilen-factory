@@ -4,6 +4,8 @@
 // the factory itself. Each block is researched once, and an issue is moved on automatically at most
 // FACTORY_UNBLOCK_RESEARCH_MAX (2) times, so research can never turn into an endless retry loop.
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import { renderPrompt } from "./config.mjs";
 import { knowledgePrefix } from "./project-knowledge.mjs";
 
@@ -62,13 +64,15 @@ export function normalizeDiagnosis(json) {
  * that does not fit the issue (re-running CI without a PR), that the block's kind forbids, or that the agent itself
  * is unsure about, becomes a question for the owner.
  */
-export function decideUnblock(diagnosis, item, { openIssues = null } = {}) {
+export function decideUnblock(diagnosis, item, { openIssues = null, evidence = null } = {}) {
   const ask = (why) => ({ action: "needs_owner", downgraded: why });
   if (!diagnosis) return ask("the research run returned no usable diagnosis");
   const reason = String(item?.reason || "");
   if (diagnosis.action === "needs_owner" || diagnosis.action === "factory_problem") return { action: diagnosis.action };
   if (NEVER_AUTO.test(reason)) return ask("this kind of block (gate integrity, secrets, security) is never retried automatically");
   if (diagnosis.confidence === "low") return ask("the research agent's confidence was low");
+  // The diagnosis rests on files: when it cites several and not one of them exists, it is not acted on.
+  if (evidence && evidence.cited >= 2 && evidence.found === 0) return ask("none of the files it cited as evidence exists in the repository or the change");
   if (diagnosis.action === "retry_with_plan") return diagnosis.plan.length > 0 ? { action: "retry_with_plan" } : ask("no plan was given for the retry");
   if (diagnosis.action === "rerun_ci") return item?.prNumber ? { action: "rerun_ci" } : ask("there is no pull request to re-run CI on");
   if (diagnosis.action === "wait_for") {
@@ -76,6 +80,28 @@ export function decideUnblock(diagnosis, item, { openIssues = null } = {}) {
     return waitFor.length > 0 ? { action: "wait_for", waitFor } : ask("none of the issues it named is open");
   }
   return ask("unknown action");
+}
+
+/**
+ * Verify the diagnosis's evidence with plain code: each entry that starts with a repository path is checked against
+ * the checkout and the issue's own changed files. Returns how many paths were cited and how many exist.
+ * @param {string[]} evidence
+ * @param {string} checkoutPath
+ * @param {string[]} [changedFiles]
+ */
+export function checkEvidencePaths(evidence = [], checkoutPath = "", changedFiles = []) {
+  const changed = new Set(changedFiles.map((f) => String(f).replace(/^\.?\//, "")));
+  let cited = 0;
+  let found = 0;
+  for (const entry of evidence) {
+    const m = String(entry).match(/^`?((?:[\w@.-]+\/)+[\w.-]+\.[A-Za-z0-9]+)/);
+    if (!m) continue;
+    const rel = m[1].replace(/^\.?\//, "");
+    if (rel.includes("..")) continue;
+    cited += 1;
+    if (changed.has(rel) || (checkoutPath && fs.existsSync(path.join(checkoutPath, rel)))) found += 1;
+  }
+  return { cited, found };
 }
 
 /** The evidence section of the prompt: everything the factory knows about the block, bounded. */
@@ -158,7 +184,8 @@ export async function researchBlockedIssues({ config, repoConfig, state, logger 
       const states = await Promise.resolve(api.fetchIssueStates(repoConfig.owner, repoConfig.name, diagnosis.waitFor)).catch(() => null);
       if (states) openIssues = new Set(diagnosis.waitFor.filter((x) => (states.get ? states.get(x) : states[x]) === "OPEN"));
     }
-    const decision = decideUnblock(diagnosis, item, { openIssues });
+    const evidence = diagnosis ? checkEvidencePaths(diagnosis.evidence, basePath, item.changedFiles || []) : null;
+    const decision = decideUnblock(diagnosis, item, { openIssues, evidence });
     const moves = (item.unblock?.moves || 0) + (["retry_with_plan", "rerun_ci", "wait_for"].includes(decision.action) ? 1 : 0);
     const record = { key, at: new Date().toISOString(), action: decision.action, moves, rootCause: diagnosis?.rootCause || "", driver: res.driver || null };
     await Promise.resolve(api.commentOnIssue(repoConfig.owner, repoConfig.name, n, formatDiagnosis(diagnosis, decision))).catch(() => {});

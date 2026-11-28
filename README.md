@@ -705,6 +705,21 @@ loop. Every diagnosis is posted on the issue and its lesson is kept. `FACTORY_UN
 - **Budget:** research runs are counted per day (`<state>/research-budget.json`); past
   `FACTORY_RESEARCH_MAX_PER_DAY` (40; 0 = no limit) briefs and unblock research are skipped until the next day.
 
+## Research quality and fix guidance (plain code, no tokens)
+
+- **Check failures carry their fix** (`src/remediation.mjs`): the Gate A fixer is told how that kind of failure is
+  fixed here, the repository's own hint first (`"fixHint"` on a `gateACommands` entry, or
+  `"remediation": { "<check name or pattern>": "..." }` in the repo's config), then a built-in hint per kind of check
+  (format, lint, typecheck, tests, Semgrep, migrations, threat model, wiring, change size, audits).
+- **Research claims are verified:** a symbol the task brief names in an existing file is looked up in that file and
+  flagged when it is not there; an unblock diagnosis that cites several files, none of which exists, is not acted on.
+- **Briefs are graded:** at Gate A the brief's named files are compared with the files the change touched (precision
+  and recall, recorded on the attempt). `/api/evals` shows `insights.taskBrief`: ship rate with and without a brief,
+  and the average precision and recall of graded briefs.
+- **Doc gardening:** whenever the project map is rebuilt, the agent guides (`AGENTS.md` at the root and per package)
+  are checked for paths that no longer exist (patterns, build output and git-ignored files excluded). A stale
+  reference is recorded as a papercut and reaches Needs you once seen on two versions of the branch.
+
 ## Research & Plan
 
 - The planner is read-only on GitHub (optional `FACTORY_PLANNER_GH_TOKEN`), issue text is treated as untrusted,
