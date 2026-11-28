@@ -214,6 +214,15 @@ Layers, in the order a change meets them:
   rework made clear progress (fewer or less serious findings), Gate B gets one extra cycle. If it still fails and the
   plan needs no decision from you, the factory posts the plan on the issue and retries once with it; only findings
   that need your decision (scope, product behaviour, a security trade-off) reach Needs you, with the question stated.
+- **Routing by results, with a floor:** model scores count code failures only (a paused CLI does not make another
+  look bad), and a CLI that ships under `FACTORY_MIN_SHIP_RATE` (20%) over `FACTORY_MIN_SHIP_RUNS` (15) runs is moved
+  to the end of the chain for anything but simple issues.
+- **Shorter waits:** the Devin review is awaited at most `FACTORY_REVIEW_WAIT_MAX_MIN` (30) minutes after green CI
+  with no open threads (Gate B already reviewed that exact change); large issues (more than 8 acceptance criteria or 3
+  packages) ship as a verified core slice with the rest split off as follow-ups.
+- **Honest state and safe resumes:** Mission Control shows "waiting to resume" for an active stage with no running
+  agent; start-up resume leaves an issue to its durable run while that run is alive; a step delivered again after its
+  PR opened returns the PR instead of starting over.
 - **Loops stop:** the same failure twice, or 8 failures, stops an issue with one summary for you
   (`FACTORY_SAME_FAILURE_LIMIT`, `FACTORY_ISSUE_ATTEMPT_BUDGET`).
 - **Retries start clean:** a branch that differs from `main` by more than `FACTORY_POLLUTED_DIFF_FILES` (150) files is
@@ -233,6 +242,25 @@ Layers, in the order a change meets them:
   VerifyX is a personal-account repository, so it stays off. CI already runs on factory drafts (VerifyX #1330).
 
 ---
+
+## Logs and debugging
+
+Everything needed to find and fix a factory bug is kept on the state volume, so it survives restarts and rebuilds:
+
+- **Factory logs:** every log record (structured JSON, secrets redacted) is also appended to
+  `<state>/logs/factory-YYYY-MM-DD.jsonl`, written synchronously so the last lines before a crash are on disk. Kept
+  `FACTORY_LOG_RETENTION_DAYS` (14) days; `FACTORY_LOG_DIR` moves them. `docker compose logs` still shows the live stream.
+- **Agent output:** the tail of every agent run (stdout, stderr, exit code, why it was stopped) is kept per issue in
+  `<state>/logs/agents/<issue>/` (the last 30 runs), so a loop or a bad answer can be read after the fact.
+- **Per-issue history:** the issue timeline (`GET /api/issues/:n/timeline`) shows every stage change, durable step
+  (start, end, failure, retry), GitHub action and warning.
+- **Read them over the API** (behind the same access as Mission Control):
+  - `GET /api/logs?issue=1157&level=warn&event=gate_b&since=2026-11-28T00:00:00Z&days=2&limit=300`
+  - `GET /api/debug/issue/1157`: the issue's state, timeline events, logs and agent output tails in one response.
+- **Why runs blocked:** `/api/evals` counts blocks by kind (`blockedByKind`, `blockedByClass`): factory failures
+  (loop, paused CLIs, infrastructure) vs code failures (Gate A, wiring, UI coverage, Gate B, security, deploy).
+- **Where time goes:** `/api/metrics/lead-time` shows p50/p90 per stage, including CI split into waiting for a
+  runner (`ci_queue`) and running (`ci_run`).
 
 ## Running on Windows (Docker Desktop)
 
