@@ -71,12 +71,15 @@ import {
   fetchOpenIssuesByLabel,
   fetchSingleIssue,
   markPullRequestReady,
+  linkSubIssue,
+  findIssuesByMarker,
 } from "./github.mjs";
 import { extractLessonMetadata, LessonsAndEvalsStore } from "./lessons.mjs";
 import { checkIssueReadiness, clarifyUnclearIssue } from "./planner.mjs";
 import { BRIEF_MARKER, briefPaths, briefReviewStats, buildTaskBrief, inBriefHoldout, scoreBrief, taskBriefEnabled, withTaskBrief } from "./task-brief.mjs";
 import { remediationSection } from "./remediation.mjs";
 import { researchContextFor } from "./past-work.mjs";
+import { failureBeyondReach, mainBrokenIssue, mainBrokenMarker } from "./gate-a-reach.mjs";
 import { researchBlockedIssues, unblockResearchEnabled } from "./unblock-research.mjs";
 import { buildResearchRuntimeConfig, getProjectKnowledge, refreshCuratedKnowledge, takeResearchBudget } from "./project-knowledge.mjs";
 import { blockCause } from "./ops.mjs";
@@ -328,14 +331,34 @@ export function findInterruptedResumableIssues({
       issue: ghIssue,
       stage: item.stage,
       priority: RESUMABLE_STAGE_PRIORITY[item.stage],
-      updatedAt: item.updatedAt || "",
+      // Work already done on it: an implemented change, or lines changed so far.
+      progress: (item.implCompleted ? 1_000_000 : 0) + (Number(item.linesChanged) || 0),
+      createdAt: item.createdAt || item.updatedAt || "",
     });
   }
 
+  // Finish what is started: by stage (closest to a pull request first), then the issue with the most work already
+  // done, then the one that has waited longest. (It used to be the most recently updated first, so an old issue with
+  // most of its work done could wait for days behind newer ones.)
   candidates.sort(
-    (a, b) => a.priority - b.priority || String(b.updatedAt).localeCompare(String(a.updatedAt))
+    (a, b) => a.priority - b.priority || (b.progress > 0 ? 1 : 0) - (a.progress > 0 ? 1 : 0) || String(a.createdAt).localeCompare(String(b.createdAt))
   );
   return candidates.map((c) => c.issue);
+}
+
+/**
+ * Started issues that are not part of the epic being worked on (so the epic's issue list does not include them):
+ * their GitHub issues, oldest first, so a free slot finishes them before it starts anything new.
+ * @returns {Promise<any[]>}
+ */
+export async function loadStartedOutsideEpic({ repoConfig, state, knownNumbers = new Set(), limit = 6, fetchIssue = fetchSingleIssue }) {
+  const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+  const started = (state?.listItems?.() || [])
+    .filter((it) => it.repo === repoFull && !it.deferred && it.stage in RESUMABLE_STAGE_PRIORITY && !it.prNumber && !knownNumbers.has(it.issueNumber))
+    .sort((a, b) => String(a.createdAt || "").localeCompare(String(b.createdAt || "")))
+    .slice(0, limit);
+  const issues = await Promise.all(started.map((it) => Promise.resolve(fetchIssue(repoConfig.owner, repoConfig.name, it.issueNumber)).catch(() => null)));
+  return issues.filter(Boolean);
 }
 
 /** Interrupted items to resume after a restart. Deferred items stay out until an engineer returns them. */
@@ -965,6 +988,7 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
           reason: implJson.summary || implJson.decision_needed || "",
           existing: prerequisiteIssues,
           missing: missingPrerequisites,
+          epic,
           log,
         });
         if (waitingOn.length > 0) return { status: "waiting_dependency", issue: issue.number, waitingOn };
@@ -1103,6 +1127,21 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
 
         const failedStep = gateA.results.find((r) => !r.passed);
         retryCheck = (repoConfig.gateACommands ?? []).some((c) => c.name === failedStep?.name) ? failedStep.name : null;
+        // Not this change's failure: every error is in a package the change does not edit and cannot affect (the
+        // default branch is broken there, or the environment drifted). No fixer runs and the issue is not blocked: one
+        // top-priority issue asks for the default branch to be fixed, and this issue waits for it and resumes by itself.
+        if (retryCheck && process.env.FACTORY_GATE_A_REACH !== "false") {
+          const verdict = failureBeyondReach({ output: failedStep.output, changedFiles: diffSummary.changedFiles, checkoutPath: wt.worktreePath });
+          if (verdict.foreign) {
+            log.warn("gate_a_failure_beyond_reach", { check: failedStep.name, packages: verdict.packages, files: verdict.files.slice(0, 5) });
+            const fixIssue = await ensureMainBrokenIssue({ config, repoConfig, check: failedStep.name, verdict, output: failedStep.output, foundOn: issue.number }).catch(() => null);
+            if (fixIssue) {
+              await saveCheckpoint({ worktreePath: wt.worktreePath, issueNumber: issue.number }).catch(() => null);
+              const waitingOn = await deferForPrerequisites({ config, repoConfig, issue, state, reason: `Gate A's ${failedStep.name} fails in ${verdict.packages.join(", ")}, which this change does not touch and cannot affect (${verdict.why}). The work done so far is saved and continues once #${fixIssue} lands.`, existing: [fixIssue], epic, log });
+              if (waitingOn.length > 0) return { status: "waiting_dependency", issue: issue.number, waitingOn };
+            }
+          }
+        }
         gateARetriesUsed += 1;
         // Mechanical fixes first: formatting or lint autofix by the repo's own command, no agent; then Gate A again.
         const mech = await runMechanicalFix({ config, repoConfig, failedStep, worktreePath: wt.worktreePath, baseRepoPath: wt.basePath, changedFiles: diffSummary.changedFiles, tried: mechanicalTried });
@@ -2137,6 +2176,9 @@ export async function runFactoryPass({
   await healBlockedIssues({ config, repoConfig, state, logger }).catch((err) =>
     logger.warn("blocked_issue_heal_failed", { error: err instanceof Error ? err.message : String(err) })
   );
+  await tendWaitingIssues({ config, repoConfig, state, logger }).catch((err) =>
+    logger.warn("waiting_issues_tend_failed", { error: err instanceof Error ? err.message : String(err) })
+  );
   // Blocked issues get a research run (diagnosis, then one next step) instead of waiting for the owner by default.
   // It runs beside the pass, one at a time, so claiming work never waits for it.
   try {
@@ -2230,9 +2272,11 @@ export async function runFactoryPass({
       livePipelineNumbers.has(num) ||
       isGloballyClaimed(repoFull, num);
 
+    // Started work is finished first wherever it lives: also issues of other epics, which this epic's list lacks.
+    const outside = await loadStartedOutsideEpic({ repoConfig, state, knownNumbers: new Set((loaded.issues || []).map((i) => i.number)) }).catch(() => []);
     const interrupted = findInterruptedResumableIssues({
       repoFull,
-      issues: loaded.issues,
+      issues: [...(loaded.issues || []), ...outside],
       state,
       labelsConfig: config.labels,
     }).filter((i) => !isClaimedElsewhere(i.number));
@@ -2490,7 +2534,7 @@ export function withDependencies(body, deps) {
  * its own issue, the dependency is declared in the issue body (so the scheduler holds it back and builds
  * the prerequisites first), and it is picked up again automatically once they are closed.
  */
-export async function deferForPrerequisites({ config, repoConfig, issue, state, reason = "", existing = [], missing = [], log = null }) {
+export async function deferForPrerequisites({ config, repoConfig, issue, state, reason = "", existing = [], missing = [], epic = null, log = null }) {
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const { owner, name } = repoConfig;
   const keepLabels = (issue.labels || []).filter((l) => !String(l).startsWith("factory:") && l !== config.labels.needsApproval);
@@ -2501,10 +2545,17 @@ export async function deferForPrerequisites({ config, repoConfig, issue, state, 
       body: `${String(p.body || "").trim()}\n\nNeeded by #${issue.number}: the factory found this must land first.`,
       labels: [...new Set([...keepLabels, config.labels.queued])],
     }).catch(() => null);
-    if (made?.number) created.push(made.number);
+    if (made?.number) {
+      created.push(made.number);
+      // The missing work belongs to the same epic as the issue that needs it.
+      if (epic?.number && !made.duplicate) await linkSubIssue(owner, name, epic.number, made.number).catch(() => {});
+    }
   }
   const waitingOn = [...new Set([...existing, ...created])];
   if (waitingOn.length === 0) return [];
+  // Work that was approved cannot wait on work nobody will start: prerequisites that are open but not in the queue
+  // are queued (see queuePrerequisites for what is left alone).
+  await queuePrerequisites({ config, repoConfig, numbers: existing, log }).catch(() => []);
   const current = await fetchIssueForUpdate(owner, name, issue.number).catch(() => null);
   if (current) await editIssueBody(owner, name, issue.number, withDependencies(current.body, waitingOn)).catch(() => {});
   const item = state.getItem(repoFull, issue.number);
@@ -2542,7 +2593,91 @@ export async function deferForPrerequisites({ config, repoConfig, issue, state, 
   return waitingOn;
 }
 
-const DEPENDENCY_PHRASE = /\b(requires?|depends? on|blocked (?:on|by)|prerequisite|needs? #|not (?:yet )?(?:implemented|merged|on (?:origin\/)?main|in (?:origin\/)?main)|cannot be implemented|does not exist (?:yet|on main))\b/i;
+/**
+ * The one open issue that asks for the default branch to be fixed for a check and a set of packages: found by its
+ * marker, or opened as a top-priority queued bug. Returns its number, or null when it could not be found or opened.
+ */
+export async function ensureMainBrokenIssue({ config, repoConfig, check, verdict, output, foundOn, find = findIssuesByMarker, create = createIssue, fetchIssue = fetchSingleIssue }) {
+  const { owner, name } = repoConfig;
+  const existing = await Promise.resolve(find(owner, name, mainBrokenMarker(check, verdict.packages))).catch(() => []);
+  for (const candidate of existing) {
+    const current = await Promise.resolve(fetchIssue(owner, name, candidate.number)).catch(() => null);
+    if (current?.state === "OPEN") return candidate.number;
+  }
+  const spec = mainBrokenIssue({ check, verdict, output, branch: repoConfig.defaultBranch || "main", foundOn });
+  const made = await Promise.resolve(create(owner, name, { ...spec, labels: ["bug", "priority:P0", config.labels.queued] })).catch(() => null);
+  return made?.number || null;
+}
+
+/**
+ * Put open prerequisites in the queue when nothing else will start them. Left alone: closed issues, epics, and issues
+ * that are already queued or in progress, blocked, waiting for the owner, deferred or parked (the owner, or the
+ * factory, has already said something about those). FACTORY_AUTO_QUEUE_PREREQUISITES=false turns it off.
+ * @returns {Promise<number[]>} the issues that were queued
+ */
+export async function queuePrerequisites({ config, repoConfig, numbers = [], log = null, fetchIssue = fetchSingleIssue, editLabels = editIssueLabels }) {
+  if (process.env.FACTORY_AUTO_QUEUE_PREREQUISITES === "false") return [];
+  const L = config.labels;
+  const hands = new Set([L.queued, L.inProgress, L.blocked, L.needsApproval, L.readyForReview, "epic", "deferred", ...(repoConfig.parking?.labels || [])]);
+  const queued = [];
+  for (const n of [...new Set(numbers)].slice(0, 8)) {
+    const dep = await Promise.resolve(fetchIssue(repoConfig.owner, repoConfig.name, n)).catch(() => null);
+    if (!dep || dep.state !== "OPEN") continue;
+    const labels = (dep.labels || []).map((l) => (typeof l === "string" ? l : l?.name)).filter(Boolean);
+    if (labels.some((l) => hands.has(l)) && !labels.includes("unparked")) continue;
+    await Promise.resolve(editLabels(repoConfig.owner, repoConfig.name, n, { add: [L.queued] })).catch(() => {});
+    queued.push(n);
+  }
+  if (queued.length) log?.info?.("prerequisites_queued", { issues: queued });
+  return queued;
+}
+
+/** Dependency cycles among waiting issues: each cycle as a list of issue numbers (a cycle never resolves by itself). */
+export function findDependencyCycles(items = [], repoFull = null) {
+  const graph = new Map();
+  for (const it of items) {
+    if (it.stage !== "waiting_dependency" || (repoFull && it.repo !== repoFull)) continue;
+    graph.set(it.issueNumber, (it.waitingOn || []).map(Number).filter(Boolean));
+  }
+  const cycles = [];
+  const seen = new Set();
+  for (const start of graph.keys()) {
+    const stack = [[start, [start]]];
+    while (stack.length) {
+      const [node, trail] = stack.pop();
+      for (const next of graph.get(node) || []) {
+        if (next === start) {
+          const key = [...trail].sort((a, b) => a - b).join(",");
+          if (!seen.has(key)) {
+            seen.add(key);
+            cycles.push(trail);
+          }
+        } else if (graph.has(next) && !trail.includes(next) && trail.length < 12) stack.push([next, [...trail, next]]);
+      }
+    }
+  }
+  return cycles;
+}
+
+/**
+ * Keep waiting issues moving: queue their open prerequisites that nothing would start, and report dependency cycles
+ * (each once) so they reach Needs you as a factory problem instead of waiting forever.
+ */
+export async function tendWaitingIssues({ config, repoConfig, state, logger = null, fetchIssue = fetchSingleIssue, editLabels = editIssueLabels }) {
+  const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+  const waiting = (state.listItems?.() || []).filter((it) => it.repo === repoFull && it.stage === "waiting_dependency");
+  const numbers = [...new Set(waiting.flatMap((it) => (it.waitingOn || []).map(Number).filter(Boolean)))];
+  const waitingSet = new Set(waiting.map((it) => it.issueNumber));
+  const queued = await queuePrerequisites({ config, repoConfig, numbers: numbers.filter((n) => !waitingSet.has(n)), log: logger, fetchIssue, editLabels });
+  const cycles = findDependencyCycles(waiting, repoFull);
+  for (const cycle of cycles) {
+    recordPapercuts(config.runtime.stateFile, { repo: repoFull, issue: cycle[0], role: "scheduler", papercuts: [{ kind: "other", detail: `Dependency cycle: issues ${cycle.map((n) => `#${n}`).join(" -> ")} wait on each other and will never start`, suggestion: "Remove one Depends on line so one of them can be built first" }] });
+  }
+  if (cycles.length) logger?.warn?.("dependency_cycles", { cycles });
+  return { queued, cycles };
+}
+
+const DEPENDENCY_PHRASE =/\b(requires?|depends? on|blocked (?:on|by)|prerequisite|needs? #|not (?:yet )?(?:implemented|merged|on (?:origin\/)?main|in (?:origin\/)?main)|cannot be implemented|does not exist (?:yet|on main))\b/i;
 
 /**
  * Self-heal blocked issues: ones blocked only because other open issues have not landed become

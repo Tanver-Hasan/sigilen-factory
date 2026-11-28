@@ -751,6 +751,13 @@ loop. Every diagnosis is posted on the issue and its lesson is kept. `FACTORY_UN
 - **Holdout scenarios** (`src/holdout.mjs`): shell scripts you keep in `<state>/holdout/<repo name>/*.sh` (never mounted into agent containers, never put in a prompt) run on the change before Gate B. The reviewer is told which scenario failed and what it printed, not the script. `FACTORY_HOLDOUT=false` turns it off.
 - **Ablation with a noise band:** `npm run eval:ablate` replays the full configuration twice; the difference is the noise, and a variant (without lessons, project rules, task brief, project map, past work) counts as better or worse only beyond it.
 
+## Fewer hand-offs to you, and finishing what is started
+
+- **A failure that is not the change's fault does not block it** (`src/gate-a-reach.mjs`): when every error of a failed Gate A check is in a package the change does not edit and that does not depend on anything it edits (worked out from the workspace manifests), no fixer runs. One top-priority "Main is broken" issue is opened (or found by its marker), and the issue waits for it and resumes by itself. Changes to root configuration are never excused. `FACTORY_GATE_A_REACH=false` turns it off.
+- **Prerequisites are queued:** an approved issue never waits on work nobody will start. Open prerequisites that are not queued, blocked, waiting on you, deferred or parked are put in the queue, when the wait starts and on every pass. Missing work the implementer reports is opened as issues under the same epic. Dependency cycles are reported as papercuts. `FACTORY_AUTO_QUEUE_PREREQUISITES=false` turns the queueing off.
+- **Questions for you go to the research agent first:** an issue that stops with `needs_owner_approval` is researched like a blocked one. When the repository answers the question, the decision becomes the retry instructions and the issue continues; otherwise you get the question with a recommendation. Cryptography, new dependencies, secrets and production infrastructure always stay with you.
+- **Finish what is started:** a free slot goes to started work first, by stage, then the issue with work already done, then the longest wait (it was newest first), including started issues of other epics.
+
 ## Research & Plan
 
 - The planner is read-only on GitHub (optional `FACTORY_PLANNER_GH_TOKEN`), issue text is treated as untrusted,

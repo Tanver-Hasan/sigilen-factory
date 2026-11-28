@@ -12,6 +12,12 @@ import { knowledgePrefix } from "./project-knowledge.mjs";
 export const UNBLOCK_ACTIONS = ["retry_with_plan", "rerun_ci", "wait_for", "needs_owner", "factory_problem"];
 // Blocks the factory never retries on its own: tampering with gates or CI config, secrets, security findings.
 const NEVER_AUTO = /gate-integrity|forbidden gate\/config|looks like a secret|security gate|security finding/i;
+// Questions the factory never answers for the owner (the implementer's hard-stop list): cryptography, new
+// dependencies, secrets and production infrastructure.
+const OWNER_ONLY = /cryptograph|signing algorithm|hashing algorithm|\bFIPS\b|TLS mode|AEAD|new (?:npm|go|runtime) dependenc|add(?:ing)? a (?:new )?dependenc|pnpm-lock|go\.mod|rotat(?:e|ing) (?:a |the )?secret|production (?:cloudflare|aws|infrastructure)|remote migration|--remote\b/i;
+
+/** Stages on which the research agent is consulted before anything reaches the owner. */
+export const RESEARCH_STAGES = ["blocked", "needs_owner_approval"];
 
 const line = (v, max = 400) => String(v ?? "").replace(/\s+/g, " ").trim().slice(0, max);
 const list = (v, max, each = 400) => (Array.isArray(v) ? v : []).map((x) => line(x, each)).filter(Boolean).slice(0, max);
@@ -31,7 +37,7 @@ export function blockKey(reason) {
  */
 export function selectUnblockCandidates({ items = [], repoFull, live = new Set(), max = unblockResearchMax() }) {
   return items
-    .filter((it) => it.repo === repoFull && it.stage === "blocked" && !it.deferred && !it.redesigning && String(it.reason || "").trim())
+    .filter((it) => it.repo === repoFull && RESEARCH_STAGES.includes(it.stage) && !it.deferred && !it.redesigning && String(it.reason || "").trim())
     .filter((it) => !live.has(it.issueNumber))
     .filter((it) => it.unblock?.key !== blockKey(it.reason))
     .filter((it) => (it.unblock?.moves || 0) < max)
@@ -70,6 +76,7 @@ export function decideUnblock(diagnosis, item, { openIssues = null, evidence = n
   const reason = String(item?.reason || "");
   if (diagnosis.action === "needs_owner" || diagnosis.action === "factory_problem") return { action: diagnosis.action };
   if (NEVER_AUTO.test(reason)) return ask("this kind of block (gate integrity, secrets, security) is never retried automatically");
+  if (item?.stage === "needs_owner_approval" && OWNER_ONLY.test(reason)) return ask("cryptography, new dependencies, secrets and production infrastructure are always the owner's decision");
   if (diagnosis.confidence === "low") return ask("the research agent's confidence was low");
   // The diagnosis rests on files: when it cites several and not one of them exists, it is not acted on.
   if (evidence && evidence.cited >= 2 && evidence.found === 0) return ask("none of the files it cited as evidence exists in the repository or the change");
@@ -106,7 +113,13 @@ export function checkEvidencePaths(evidence = [], checkoutPath = "", changedFile
 
 /** The evidence section of the prompt: everything the factory knows about the block, bounded. */
 export function buildEvidence({ item, cause = "", failures = "", outputs = [] }) {
-  const parts = [`### Why the factory stopped (${cause || "unclassified"})\n${String(item.reason || "").slice(0, 3000)}`];
+  const asked = item.stage === "needs_owner_approval";
+  const parts = [`### ${asked ? "The question an agent stopped to ask the owner" : `Why the factory stopped (${cause || "unclassified"})`}\n${String(item.reason || "").slice(0, 3000)}`];
+  if (asked) {
+    parts.push(
+      "### What to do with the question\nFirst decide whether the repository already answers it: its code, its conventions, its design documents, how the same choice was made elsewhere. If it does, choose `retry_with_plan`: make the decision in step 1 of the plan, naming the file that settles it, then continue with the work. Choose `needs_owner` only for a real product, security or contract choice the repository does not settle, and give your recommendation and the options."
+    );
+  }
   parts.push(`### State\n- Stage history: fix retries ${item.fixRetries || 0}, verify cycles ${item.verifyCycles || 0}, earlier automatic moves ${item.unblock?.moves || 0}\n- Pull request: ${item.prNumber ? `#${item.prNumber}` : "none"}\n- Changed so far: ${item.linesChanged || 0} lines in ${(item.changedFiles || []).length} files${(item.changedFiles || []).length ? ` (${(item.changedFiles || []).slice(0, 15).join(", ")})` : ""}\n- Last CLI: ${item.lastDriver || "unknown"}`);
   if (failures) parts.push(`### Earlier failures on this issue\n${String(failures).slice(0, 1500)}`);
   if (Array.isArray(item.fixRejections) && item.fixRejections.length) parts.push(`### Fix attempts that were rejected\n${item.fixRejections.slice(-5).map((r) => `- ${line(typeof r === "string" ? r : r?.reason || JSON.stringify(r), 300)}`).join("\n")}`);
@@ -194,7 +207,7 @@ export async function researchBlockedIssues({ config, repoConfig, state, logger 
 
     if (decision.action === "retry_with_plan") {
       const planText = `The research agent diagnosed the last block: ${diagnosis.rootCause}\n\nFollow this plan:\n${diagnosis.plan.map((p, i) => `${i + 1}. ${p.replace(/^\d+[.)]\s*/, "")}`).join("\n")}`;
-      await Promise.resolve(api.editIssueLabels(repoConfig.owner, repoConfig.name, n, { add: item.prNumber ? [] : [L.queued], remove: [L.blocked, L.inProgress] })).catch(() => {});
+      await Promise.resolve(api.editIssueLabels(repoConfig.owner, repoConfig.name, n, { add: item.prNumber ? [] : [L.queued], remove: [L.blocked, L.inProgress, L.needsApproval] })).catch(() => {});
       state.upsertItem(repoFull, n, { unblock: record, retryPlan: planText, stage: item.prNumber ? "pr_open" : "approved", shepherdRetries: 0, failures: [], fixRejections: [], reason: "" });
     } else if (decision.action === "rerun_ci") {
       const reran = api.rerunFailedRuns && item.headSha ? await Promise.resolve(api.rerunFailedRuns(repoConfig.owner, repoConfig.name, item.headSha)).catch(() => 0) : 0;

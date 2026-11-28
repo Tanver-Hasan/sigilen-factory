@@ -53,7 +53,7 @@ test("a blocked issue is researched and retried with the research agent's plan i
     assert.equal(item.reason, "");
     assert.match(item.retryPlan, /1\. Add the tenant check in createX/);
     assert.equal(item.unblock.moves, 1);
-    assert.deepEqual(s.calls.labels[0], { issue: 7, add: [labels.queued], remove: [labels.blocked, labels.inProgress] });
+    assert.deepEqual(s.calls.labels[0], { issue: 7, add: [labels.queued], remove: [labels.blocked, labels.inProgress, labels.needsApproval] });
     assert.match(s.calls.comments[0].body, /Why this stopped \(research agent\)/);
     assert.match(s.calls.comments[0].body, /The factory is retrying with the plan below/);
     assert.deepEqual(s.calls.lessons, [{ issue: 7, lesson: RETRY.lesson }]);
