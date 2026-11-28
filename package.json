@@ -26,7 +26,8 @@
     "e2e:sandbox": "node scripts/e2e-sandbox.mjs",
     "eval:replay": "node scripts/eval-replay.mjs",
     "workflow:web": "workflow web --backend @workflow/world-postgres",
-    "chaos": "node scripts/chaos.mjs"
+    "chaos": "node scripts/chaos.mjs",
+    "redeploy": "node scripts/redeploy.mjs"
   },
   "dependencies": {
     "@earendil-works/pi-ai": "1.6.1",

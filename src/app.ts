@@ -56,7 +56,7 @@ import { rulesSummary } from "./project-rules.mjs";
 import { coordinateQueue, coordinatorStatus, hasResearchProposal, readyToQueue } from "./coordinator.mjs";
 import { mergeAnyway } from "./merge-override.mjs";
 import { registerOps } from "./ops-routes.ts";
-import { isOn } from "./switches.mjs";
+import { isOn, setSwitch } from "./switches.mjs";
 import { startAppIdentity } from "./github-app.mjs";
 import { bootDurable, durableEnabled, ensureAfterMergeWorkflow, ensureDecisionWorkflow, ensurePrPilotWorkflow, mountDurableAdminRoutes, mountDurableRoutes, resolveDecision, runIssueDurably, startDurableSelfTest, wakeDurableFromWebhook } from "./durable.ts";
 import { durableWanted } from "./durable-flag.mjs";
@@ -3202,6 +3202,15 @@ process.on("uncaughtException", (err) => {
 
 // Graceful shutdown: stop claiming work, reap worker containers so none keep editing worktrees
 // unsupervised, then exit within the platform's stop grace period. State is already durable.
+// Drain before a redeploy (npm run redeploy): stop claiming new work and report how many agents are still running, so
+// the image is only replaced once they have finished (a redeploy then never kills an agent mid-turn).
+app.get("/api/drain", (c) => c.json({ claimsOn: isOn(loadConfig().runtime.stateFile, "claims"), activeAgents: activeRuns.length }));
+app.post("/api/drain", (c) => {
+  setSwitch(loadConfig().runtime.stateFile, "claims", false);
+  logger.warn("factory_draining", { activeAgents: activeRuns.length });
+  return c.json({ draining: true, activeAgents: activeRuns.length });
+});
+
 // Flue's server entry has its own SIGTERM handler that exits as soon as Flue has stopped. Any exit during shutdown
 // waits for the factory's own shutdown work (checkpointing active agents) first, so redeploys never lose agent work.
 const realExit = process.exit.bind(process);
