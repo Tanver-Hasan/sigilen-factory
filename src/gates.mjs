@@ -1,5 +1,5 @@
 import { captureUiScreenshots, screenshotsSection } from "./ui-screenshots.mjs";
-import { checkFindings, citedSnippets, recordFindingStats } from "./finding-check.mjs";
+import { categorizeFinding, checkFindings, citedSnippets, recordFindingStats } from "./finding-check.mjs";
 import { findUnwiredExports } from "./wiring-check.mjs";
 import { projectRules, semgrepRuleCount } from "./project-rules.mjs";
 import { recordRuleActivity, retiredSemgrepIds, semgrepRuleIdsFromOutput, suppressedRuleIds } from "./rule-store.mjs";
@@ -1215,7 +1215,9 @@ export function testsFirstGap({ issueBody = "", changedFiles = [] }) {
  * criterion passed, the verdict becomes PASS. Any failure of this pass keeps the original verdict.
  */
 async function validateFindingsWithModel({ config, state, logger, verdict, worktreePath, baseRepoPath, issue }) {
-  const serious = (verdict.defects || []).map((d, i) => ({ d, i })).filter(({ d }) => ["blocker", "major"].includes(String(d?.severity).toLowerCase()));
+  const allSerious = (verdict.defects || []).map((d, i) => ({ d, i })).filter(({ d }) => ["blocker", "major"].includes(String(d?.severity).toLowerCase()));
+  // Fail closed: a security finding is never put to this check, so a cheap model cannot wave one away.
+  const serious = allSerious.filter(({ d }) => categorizeFinding(d) !== "security");
   if (serious.length === 0 || serious.length > 8) return verdict;
   const snippets = citedSnippets(worktreePath, serious.map(({ d }) => d));
   const prompt = `You check code review findings. For each finding, look at the cited code and decide whether the finding is real (the code really has that problem) or not (it misreads the code, cites the wrong place, or the problem is handled elsewhere in the snippet). Read the files if the snippet is not enough. Do not edit anything.\n\nFindings:\n${JSON.stringify(snippets, null, 2)}\n\nEnd with one JSON block: {"results": [{"index": 0, "real": true, "reason": "one sentence"}]}`;

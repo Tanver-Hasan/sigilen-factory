@@ -74,7 +74,7 @@ import {
 } from "./github.mjs";
 import { extractLessonMetadata, LessonsAndEvalsStore } from "./lessons.mjs";
 import { checkIssueReadiness, clarifyUnclearIssue } from "./planner.mjs";
-import { buildTaskBrief, taskBriefEnabled, withTaskBrief } from "./task-brief.mjs";
+import { BRIEF_MARKER, buildTaskBrief, taskBriefEnabled, withTaskBrief } from "./task-brief.mjs";
 import { researchBlockedIssues, unblockResearchEnabled } from "./unblock-research.mjs";
 import { buildResearchRuntimeConfig, getProjectKnowledge, takeResearchBudget } from "./project-knowledge.mjs";
 import { blockCause } from "./ops.mjs";
@@ -788,8 +788,10 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
       }).catch(() => ({ markdown: "(Context pack unavailable.)", packages: [], files: [] }));
 
       // Bug triage before implementing: repro steps, suspected files, likely cause and the test to add first, posted on
-      // the issue and handed to the implementer. Once per issue (FACTORY_BUG_TRIAGE=false turns it off).
-      if (process.env.FACTORY_BUG_TRIAGE !== "false" && isBugIssue(issue) && !priorState?.bugTriaged && !/### Factory triage/.test(issue.body || "")) {
+      // the issue and handed to the implementer. Once per issue (FACTORY_BUG_TRIAGE=false turns it off). An issue that
+      // already has a task brief is not triaged as well: the brief covers the files, the tests to write first and the
+      // open questions, on the strongest model, and a second research run would only add cost.
+      if (process.env.FACTORY_BUG_TRIAGE !== "false" && isBugIssue(issue) && !priorState?.bugTriaged && !String(issue.body || "").includes(BRIEF_MARKER) && !/### Factory triage/.test(issue.body || "")) {
         updateIssuePipeline(repoFull, issue.number, { phase: "implementing", currentStep: "Triaging the bug (repro steps, suspected files)" });
         const triaged = await triageBug({ config, state, logger: log, issue, contextPack: contextPack.markdown, worktreePath: wt.worktreePath, baseRepoPath: wt.basePath }).catch(() => null);
         state.upsertItem(repoFull, issue.number, { bugTriaged: true });

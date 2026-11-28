@@ -5,8 +5,11 @@
 // finding against the cited code. Kept/dropped counts per category feed the scorecard.
 import fs from "node:fs";
 import path from "node:path";
+import { readJsonFile, writeJsonAtomic } from "./atomic-file.mjs";
 
 const SERIOUS = new Set(["blocker", "major"]);
+// The finding says something that should exist does not: the cited path is then expected to be absent.
+const MISSING_FILE_IS_THE_POINT = /\bmissing\b|\babsent\b|does not exist|doesn't exist|not (?:been )?(?:added|created|found|present|included|implemented)|should (?:exist|be added|be created)|\bno (?:unit |regression )?tests?\b/i;
 
 /** A coarse category for a finding, from its own fields and words. */
 export function categorizeFinding(d = {}) {
@@ -40,6 +43,13 @@ export function checkFindings({ verdict, worktreePath, changedFiles = [] }) {
     const file = String(d?.file || "").replace(/^\.?\//, "").split(":")[0];
     const cat = categorizeFinding(d);
     if (file && worktreePath && !changed.has(file) && !fs.existsSync(path.join(worktreePath, file))) {
+      // Fail closed: a security finding is never dropped by this check, and neither is one whose point is that the
+      // file is missing (a test or module that should have been added). Both stay, with a note for the fixer.
+      if (cat === "security" || MISSING_FILE_IS_THE_POINT.test(`${d?.issue || ""} ${d?.fix || ""}`)) {
+        kept.push({ ...d, note: `cited file ${file} is not in the worktree or the change` });
+        bump(cat, "kept");
+        continue;
+      }
       dropped.push({ ...d, droppedBecause: `cited file ${file} is not in the worktree or the change` });
       bump(cat, "dropped");
       continue;
@@ -67,17 +77,14 @@ const statsFile = (stateFile) => path.join(path.dirname(stateFile), "gate-b-find
 
 export function recordFindingStats(stateFile, stats) {
   if (!stateFile || !stats || Object.keys(stats).length === 0) return;
-  let data = {};
-  try {
-    data = JSON.parse(fs.readFileSync(statsFile(stateFile), "utf8"));
-  } catch {}
+  const stored = readJsonFile(statsFile(stateFile), null);
+  const data = stored && typeof stored === "object" ? stored : {};
   for (const [cat, s] of Object.entries(stats)) {
     const cur = (data[cat] ||= { kept: 0, dropped: 0 });
     cur.kept += s.kept || 0;
     cur.dropped += s.dropped || 0;
   }
-  fs.mkdirSync(path.dirname(statsFile(stateFile)), { recursive: true });
-  fs.writeFileSync(statsFile(stateFile), JSON.stringify(data, null, 2));
+  writeJsonAtomic(statsFile(stateFile), data);
 }
 
 export function readFindingStats(stateFile) {
