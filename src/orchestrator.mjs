@@ -81,6 +81,7 @@ import { scanDiffSecurity } from "./security-gate.mjs";
 import { recordReplayCandidate, summarizeTrajectory } from "./replay-candidates.mjs";
 import { failureContext } from "./failure-context.mjs";
 import { runMechanicalFix } from "./mechanical-fix.mjs";
+import { isBugIssue, triageBug } from "./bug-triage.mjs";
 import { readAgentOutputs } from "./logger.mjs";
 import { shepherdOpenPrs } from "./shepherd.mjs";
 import { isTrustedAuthor, sanitizeUntrustedText } from "./untrusted-text.mjs";
@@ -741,6 +742,19 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
         stateFile: config.runtime.stateFile,
         repoFull,
       }).catch(() => ({ markdown: "(Context pack unavailable.)", packages: [], files: [] }));
+
+      // Bug triage before implementing: repro steps, suspected files, likely cause and the test to add first, posted on
+      // the issue and handed to the implementer. Once per issue (FACTORY_BUG_TRIAGE=false turns it off).
+      if (process.env.FACTORY_BUG_TRIAGE !== "false" && isBugIssue(issue) && !priorState?.bugTriaged && !/### Factory triage/.test(issue.body || "")) {
+        updateIssuePipeline(repoFull, issue.number, { phase: "implementing", currentStep: "Triaging the bug (repro steps, suspected files)" });
+        const triaged = await triageBug({ config, state, logger: log, issue, contextPack: contextPack.markdown, worktreePath: wt.worktreePath, baseRepoPath: wt.basePath }).catch(() => null);
+        state.upsertItem(repoFull, issue.number, { bugTriaged: true });
+        if (triaged) {
+          await commentOnIssue(repoConfig.owner, repoConfig.name, issue.number, triaged.markdown).catch(() => {});
+          issue = { ...issue, body: `${issue.body || ""}\n\n${triaged.markdown}` };
+          log.info("bug_triaged", { severity: triaged.triage.severity || null, files: (triaged.triage.suspected_files || []).length });
+        }
+      }
 
       const issueMeta = extractLessonMetadata(
         `${issue.title || ""}\n${issue.body || ""}`,
