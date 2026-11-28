@@ -150,6 +150,17 @@ export function hashDiffSummary(diffSummary) {
   return computeDiffHash(`${(diffSummary.changedFiles || []).join("\n")}\0${diffSummary.diff || ""}`);
 }
 
+/** Acceptance criteria and packages an issue names; large past FACTORY_LARGE_ISSUE_CRITERIA (8) or _PACKAGES (3). */
+export function issueSize(body) {
+  const text = String(body || "");
+  const section = (text.match(/#+\s*acceptance criteria[\s\S]*?(?=\n#+\s|$)/i) || [""])[0];
+  const criteria = (section.match(/^\s*[-*]\s+(\[[ xX]\]\s+)?\S/gm) || []).length;
+  const packages = new Set((text.match(/packages\/[a-z0-9-]+/gi) || []).map((p) => p.toLowerCase())).size;
+  const maxCriteria = Number(process.env.FACTORY_LARGE_ISSUE_CRITERIA) || 8;
+  const maxPackages = Number(process.env.FACTORY_LARGE_ISSUE_PACKAGES) || 3;
+  return { criteria, packages, large: criteria > maxCriteria || packages > maxPackages };
+}
+
 /** The implementer chain without the CLIs to avoid (unchanged when that would leave none). */
 export function implementerChainWithout(runtime, avoid = []) {
   const chain = [runtime.implementerDriver, ...String(runtime.implementerFailover || "").split(",")].map((d) => String(d || "").trim()).filter(Boolean);
@@ -349,9 +360,22 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
   // Strip text GitHub hides from humans but agents read in full (prompt-injection carrier).
   issue = { ...issue, body: sanitizeUntrustedText(issue.body) };
   const runItem = state.getItem(`${repoConfig.owner}/${repoConfig.name}`, issue.number) || {};
+  // Idempotent publish: a step delivered again after its PR was opened (crash before the step completed) must not
+  // start the issue over. PR Pilot owns the issue from here.
+  if (runItem.prNumber && ["pr_open", "ready_for_review", "merge_queued", "merged", "monitoring_deploy", "deployed"].includes(runItem.stage)) {
+    logger?.info?.("pipeline_already_published", { issue: issue.number, pr: runItem.prNumber, stage: runItem.stage });
+    return { status: "pr_open", issue: issue.number, prNumber: runItem.prNumber, prUrl: runItem.prUrl || null };
+  }
   const autoRetryPlan = runItem.retryPlan;
   // After a loop: skip the CLI(s) that looped on this issue (when another is configured) and pass the loop as a hint.
   if (Array.isArray(runItem.avoidDrivers) && runItem.avoidDrivers.length > 0) config = { ...config, runtime: implementerChainWithout(config.runtime, runItem.avoidDrivers) };
+  // Large issues ship as a verified core slice plus follow-ups: smaller changes pass Gate B faster (live: implement p90
+  // 5.7 h, Gate B p90 5.4 h). The implementer's split_off turns the rest into follow-up issues.
+  const size = issueSize(issue.body || "");
+  if (size.large && !runItem.sizeHintGiven) {
+    issue = { ...issue, body: `${issue.body || ""}\n\n## Size note from the factory\n\nThis issue is large (${size.criteria} acceptance criteria across ${size.packages} packages). Implement a coherent core slice that fully satisfies the most important criteria, with tests, and list the rest in \`split_off\` (title and body each) so they become follow-up issues. A smaller verified change ships sooner than one large change.` };
+    logger?.info?.("issue_large_split_hint", { issue: issue.number, criteria: size.criteria, packages: size.packages });
+  }
   if (runItem.loopHint) issue = { ...issue, body: `${issue.body || ""}\n\n## Note from the last attempt\n\nThe previous CLI was stopped because ${runItem.loopHint}. Do not repeat that; continue from the saved work.` };
   if (autoRetryPlan) issue = { ...issue, body: `${issue.body || ""}\n\n## Instructions for this retry (the factory's plan after the last review)\n\n${autoRetryPlan}` };
   // Input guardrail: a secret pasted into the issue must not reach agent prompts, logs or transcripts.

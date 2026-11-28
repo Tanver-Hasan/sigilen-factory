@@ -84,6 +84,10 @@ test("durable v3: implement, Gate A, review (FAIL), rework, review (PASS), publi
     await run({ stopAfter: "gate_a_passed" });
     const review1 = await run({ stopAfter: "gate_b_reviewed", startCycle: 1 });
     assert.equal(review1.status, "gate_b_rework", JSON.stringify(review1));
+    // Re-delivered after a crash (the verdict was recorded): the step returns the recorded verdict, no second review.
+    const review1Again = await processSingleIssue({ ...args, stopAfter: "gate_b_reviewed", startCycle: 1 });
+    assert.equal(review1Again.status, "gate_b_rework", JSON.stringify(review1Again));
+    assert.equal(read("verifier"), 1, "a re-delivered review step does not review again");
     const rework = await run({ stopAfter: "rework_done", startCycle: 1 });
     assert.equal(rework.status, "gate_a_passed", JSON.stringify(rework));
     assert.equal(rework.cycle, 2);
@@ -91,6 +95,10 @@ test("durable v3: implement, Gate A, review (FAIL), rework, review (PASS), publi
     assert.equal(review2.status, "gate_b_passed", JSON.stringify(review2));
     const published = await run({ startCycle: 2 });
     assert.equal(published.status, "pr_open", JSON.stringify(published));
+    // Re-delivered publish: reuses the sealed pass and the open PR.
+    const publishedAgain = await processSingleIssue({ ...args, startCycle: 2 });
+    assert.equal(publishedAgain.status, "pr_open", JSON.stringify(publishedAgain));
+    assert.equal(publishedAgain.prNumber, published.prNumber, "the same PR is reused");
     assert.deepEqual(steps, ["implemented", "gate_a_passed", "gate_b_rework", "gate_a_passed", "gate_b_passed", "pr_open"]);
     assert.equal(read("implementer"), 1, "implemented once");
     assert.equal(read("verifier"), 2, "two reviews; publish reused the sealed pass");

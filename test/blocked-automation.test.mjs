@@ -61,3 +61,11 @@ test("lead time splits CI into waiting for a runner and running; the reviewer wa
   assert.match(src, /const limitMin = Number\(process\.env\.FACTORY_REVIEW_WAIT_MAX_MIN \?\? 30\);/);
   assert.match(src, /if \(!\(ci\.state === "SUCCESS" && limitMin > 0 && waitedMin >= limitMin\)\) \{/, "only after green CI and the time limit");
 });
+
+test("large issues: more than 8 acceptance criteria or 3 packages get a core-slice + split_off note", async () => {
+  const { issueSize } = await import("../src/orchestrator.mjs");
+  const many = `## Acceptance criteria\n${Array.from({ length: 9 }, (_, i) => `- [ ] criterion ${i + 1}`).join("\n")}\n\n## Notes\n- not a criterion`;
+  assert.deepEqual(issueSize(many), { criteria: 9, packages: 0, large: true });
+  assert.equal(issueSize("Touches packages/server, packages/management, packages/dashboard and packages/ui.\n## Acceptance criteria\n- one").large, true);
+  assert.equal(issueSize("## Acceptance criteria\n- one\n- two\nIn packages/server only").large, false);
+});
