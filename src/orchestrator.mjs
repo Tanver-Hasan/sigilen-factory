@@ -73,7 +73,8 @@ import {
   markPullRequestReady,
 } from "./github.mjs";
 import { extractLessonMetadata, LessonsAndEvalsStore } from "./lessons.mjs";
-import { checkIssueReadiness, clarifyUnclearIssue } from "./planner.mjs";
+import { buildPlannerRuntimeConfig, checkIssueReadiness, clarifyUnclearIssue } from "./planner.mjs";
+import { buildTaskBrief, taskBriefEnabled, withTaskBrief } from "./task-brief.mjs";
 import { parseDependencies, planBacklog, selectModelTier } from "./scheduler.mjs";
 import { beginAttempt, listAttempts, rankDriversByEvidence, setOutcome, updateAttempt } from "./evals.mjs";
 import { raceAttempts } from "./race.mjs";
@@ -422,6 +423,9 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
     return { status: "blocked", issue: issue.number, reason: "secret_in_issue" };
   }
   if (epic) epic = { ...epic, body: sanitizeUntrustedText(epic.body) };
+  // The research agent's brief (written before the first implementation) travels with the issue through every stage:
+  // the implementer, the fixers and the Gate B reviewer all read the same definition of done.
+  issue = withTaskBrief(issue, runItem);
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const commitMsg = `${issue.title.slice(0, 72)}\n\nCloses #${issue.number}`;
   const prTitle = `${issue.title} (#${issue.number})`;
@@ -635,9 +639,42 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
     let racedGateA = null;
 
     if (resumeStage === "implementing") {
+      // Task brief: one read-only research run on the latest main before the first implementation (at most two tries).
+      // It replaces Auto-Clarify when it succeeds, unless it found a question only the owner can answer.
+      let briefBuilt = Boolean(priorState?.taskBrief?.markdown);
+      let briefNeedsDecision = "";
+      if (taskBriefEnabled() && !briefBuilt && (priorState?.taskBriefTries || 0) < 2) {
+        updateIssuePipeline(repoFull, issue.number, { phase: "implementing", currentStep: "Research agent writing the task brief (criteria, files, tests, example)" });
+        const briefed = await buildTaskBrief({
+          config: buildPlannerRuntimeConfig(config, "auto").plannerConfig,
+          repoConfig,
+          issue,
+          state,
+          logger: log,
+          basePath: wt.basePath,
+          invoke: invokeAgent,
+          extractJson: extractFinalJson,
+        }).catch((err) => ({ brief: null, error: err instanceof Error ? err.message : String(err) }));
+        const tries = (priorState?.taskBriefTries || 0) + 1;
+        if (briefed.brief) {
+          const taskBrief = { at: new Date().toISOString(), driver: briefed.driver, model: briefed.model, markdown: briefed.markdown, criteria: briefed.brief.acceptanceCriteria.length, files: briefed.brief.files.length };
+          state.upsertItem(repoFull, issue.number, { taskBrief, taskBriefTries: tries });
+          issue = withTaskBrief(issue, { taskBrief });
+          briefBuilt = true;
+          briefNeedsDecision = briefed.needsDecision || "";
+          updateAttempt(state, repoFull, issue.number, (a) => {
+            a.taskBrief = true;
+          });
+          await commentOnIssue(repoConfig.owner, repoConfig.name, issue.number, briefed.markdown).catch(() => {});
+          log.info("task_brief_ready", { driver: briefed.driver, criteria: taskBrief.criteria, files: taskBrief.files, needsDecision: Boolean(briefNeedsDecision) });
+        } else {
+          state.upsertItem(repoFull, issue.number, { taskBriefTries: tries });
+          log.warn("task_brief_unavailable", { error: briefed.error, tries });
+        }
+      }
       // Phase 1-2 Auto-Clarify: if the issue failed readiness checks, ask the Frontier Research & Plan Agent to clarify & update instructions first
       if (
-        !readiness.ready &&
+        (briefBuilt ? Boolean(briefNeedsDecision) : !readiness.ready) &&
         !priorState?.autoClarified &&
         process.env.FACTORY_AUTO_CLARIFY_ISSUES !== "false"
       ) {

@@ -1,0 +1,107 @@
+// Task brief: before an issue is implemented, a read-only research run on the latest main writes what the implementer
+// and the independent reviewer both work from: testable acceptance criteria, the tests to write, the files and symbols,
+// one exemplar, the check commands, constraints and scope. It is stored with the issue and added to the issue text in
+// every later stage (fixers, Gate B, rework), so nothing learned in research is lost between stages.
+import fs from "node:fs";
+import path from "node:path";
+import { renderPrompt } from "./config.mjs";
+
+export const BRIEF_MARKER = "## Task brief (from the factory's research agent)";
+const MAX_BRIEF_CHARS = 7000;
+
+const line = (v, max = 300) => String(v ?? "").replace(/\s+/g, " ").trim().slice(0, max);
+const list = (v, max, each = 300) => (Array.isArray(v) ? v : []).map((x) => line(x, each)).filter(Boolean).slice(0, max);
+
+/** A parsed, bounded brief from the agent's final JSON; null when it has nothing usable. */
+export function normalizeBrief(json) {
+  if (!json || typeof json !== "object") return null;
+  const brief = {
+    summary: line(json.summary, 500),
+    acceptanceCriteria: list(json.acceptance_criteria, 8),
+    tests: (Array.isArray(json.tests) ? json.tests : []).map((t) => ({ file: line(t?.file, 200), case: line(t?.case) })).filter((t) => t.file && t.case).slice(0, 10),
+    files: (Array.isArray(json.files) ? json.files : []).map((f) => ({ path: line(f?.path, 200), symbol: line(f?.symbol, 120), why: line(f?.why) })).filter((f) => f.path).slice(0, 12),
+    exemplar: json.exemplar && line(json.exemplar.ref, 200) ? { ref: line(json.exemplar.ref, 200), copy: line(json.exemplar.copy) } : null,
+    commands: list(json.commands, 6, 200),
+    constraints: list(json.constraints, 8),
+    inScope: list(json.in_scope, 6),
+    splitOff: list(json.split_off, 6, 160),
+    decisions: (Array.isArray(json.decisions) ? json.decisions : []).map((d) => ({ question: line(d?.question), answer: line(d?.answer), basis: line(d?.basis, 200) })).filter((d) => d.question && d.answer).slice(0, 6),
+    needsDecision: line(json.needs_decision, 600),
+  };
+  return brief.acceptanceCriteria.length > 0 || brief.files.length > 0 ? brief : null;
+}
+
+/**
+ * Check the brief against the checkout with plain code: a file it names that does not exist is marked as new, and an
+ * exemplar that does not exist is dropped, so the implementer is never sent to a path the model made up.
+ */
+export function groundBrief(brief, checkoutPath) {
+  if (!brief || !checkoutPath) return brief;
+  const exists = (p) => {
+    const rel = String(p || "").replace(/^\.?\//, "");
+    if (!rel || rel.includes("..") || path.isAbsolute(rel)) return false;
+    return fs.existsSync(path.join(checkoutPath, rel));
+  };
+  return {
+    ...brief,
+    files: brief.files.map((f) => ({ ...f, exists: exists(f.path) })),
+    tests: brief.tests.map((t) => ({ ...t, exists: exists(t.file) })),
+    exemplar: brief.exemplar && exists(brief.exemplar.ref) ? brief.exemplar : null,
+  };
+}
+
+/** The brief as the section added to the issue text. */
+export function formatBrief(brief) {
+  if (!brief) return "";
+  const out = [
+    BRIEF_MARKER,
+    "",
+    "Written from the code on the latest main before work started. Implementer: build to these criteria. Reviewer: judge the change against these criteria and constraints, not against preferences outside them.",
+  ];
+  if (brief.summary) out.push("", brief.summary);
+  if (brief.acceptanceCriteria.length) out.push("", "### Definition of done", ...brief.acceptanceCriteria.map((c) => `- [ ] ${c}`));
+  if (brief.tests.length) out.push("", "### Tests to write first (each fails before the change, passes after)", ...brief.tests.map((t) => `- \`${t.file}\`${t.exists === false ? " (new)" : ""}: ${t.case}`));
+  if (brief.files.length) out.push("", "### Where the work is", ...brief.files.map((f) => `- \`${f.path}\`${f.exists === false ? " (new file)" : ""}${f.symbol ? ` · \`${f.symbol}\`` : ""}${f.why ? `: ${f.why}` : ""}`));
+  if (brief.exemplar) out.push("", "### Follow this example", `- \`${brief.exemplar.ref}\`${brief.exemplar.copy ? `: ${brief.exemplar.copy}` : ""}`);
+  if (brief.commands.length) out.push("", "### Check with", ...brief.commands.map((c) => `- \`${c}\``));
+  if (brief.constraints.length) out.push("", "### Constraints", ...brief.constraints.map((c) => `- ${c}`));
+  if (brief.inScope.length || brief.splitOff.length) {
+    out.push("", "### Scope of this PR");
+    if (brief.inScope.length) out.push(...brief.inScope.map((s) => `- In: ${s}`));
+    if (brief.splitOff.length) out.push(...brief.splitOff.map((s) => `- Leave out (list it in \`split_off\`): ${s}`));
+  }
+  if (brief.decisions.length) out.push("", "### Settled from the code", ...brief.decisions.map((d) => `- ${d.question} ${d.answer}${d.basis ? ` (\`${d.basis}\`)` : ""}`));
+  return out.join("\n").slice(0, MAX_BRIEF_CHARS);
+}
+
+/** The issue with its stored brief added to the body (once), so every stage reads the same definition of done. */
+export function withTaskBrief(issue, item) {
+  const markdown = item?.taskBrief?.markdown;
+  if (!markdown || String(issue?.body || "").includes(BRIEF_MARKER)) return issue;
+  return { ...issue, body: `${issue.body || ""}\n\n${markdown}` };
+}
+
+export const taskBriefEnabled = (env = process.env) => env.FACTORY_TASK_BRIEF !== "false";
+
+/**
+ * Run the research agent for one issue. Returns `{ brief, markdown, needsDecision, driver, model }`, or
+ * `{ brief: null, error }` when the run failed or returned nothing usable (the issue is then built without a brief).
+ * @param {{ config: any, repoConfig: any, issue: any, state?: any, logger?: any, basePath: string, invoke: Function, extractJson: Function }} params
+ */
+export async function buildTaskBrief({ config, repoConfig, issue, state = null, logger = null, basePath, invoke, extractJson }) {
+  const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+  const prompt = renderPrompt("task-brief", {
+    REPO: repoFull,
+    BRANCH: repoConfig.defaultBranch || "main",
+    ISSUE_NUMBER: issue.number,
+    ISSUE_TITLE: issue.title,
+    ISSUE_LABELS: (issue.labels || []).join(", "),
+    ISSUE_BODY: String(issue.body || "(no description)").slice(0, 12_000),
+  });
+  logger?.info?.("task_brief_start", { repo: repoFull, issue: issue.number });
+  const res = await invoke({ config, state, logger, role: "verifier", tier: "high", prompt, worktreePath: basePath, baseRepoPath: basePath, readOnly: true, allowGithubCli: false });
+  if (!res?.ok) return { brief: null, error: String(res?.stderr || res?.stdout || "research run failed").slice(0, 300) };
+  const brief = groundBrief(normalizeBrief(extractJson(String(res.stdout || ""))), basePath);
+  if (!brief) return { brief: null, error: "no usable brief in the research output" };
+  return { brief, markdown: formatBrief(brief), needsDecision: brief.needsDecision, driver: res.driver || null, model: res.model || null };
+}

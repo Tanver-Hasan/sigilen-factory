@@ -641,6 +641,18 @@ connections and skills; `observe()` logs any agent work that fails or is aborted
 - **Regression suite from your own merged PRs:** `node src/cli.mjs evals:mine`, `evals:validate`,
   `evals:run --driver claude [--trials 3] [--no-lessons]`, `evals:report` (pass@1 and pass^k per CLI).
 
+## Task brief (research before each issue)
+
+Before an issue is implemented for the first time, a read-only research run on the latest `main` writes a **task
+brief** (`prompts/task-brief.md`, `src/task-brief.mjs`): testable acceptance criteria (the definition of done), the
+tests to write first, the files and symbols to change, one existing file to follow, the check commands, constraints,
+and what to split off. Paths are checked against the checkout with plain code (a file that does not exist is marked
+as new; an example that does not exist is dropped). The brief is stored with the issue, posted on it as a comment, and
+added to the issue text in every later stage, so the implementer, the fixers and the Gate B reviewer work from the same
+criteria. It replaces Auto-Clarify when it succeeds, unless it finds a question only you can answer. One extra
+high-tier run per issue (two tries at most); `FACTORY_TASK_BRIEF=false` turns it off. Attempts record
+`taskBrief: true`, so ship rates with and without a brief can be compared.
+
 ## Research & Plan
 
 - The planner is read-only on GitHub (optional `FACTORY_PLANNER_GH_TOKEN`), issue text is treated as untrusted,

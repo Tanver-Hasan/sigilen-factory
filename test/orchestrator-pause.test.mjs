@@ -41,9 +41,11 @@ function setup() {
   fs.mkdirSync(bin);
   fs.writeFileSync(path.join(bin, "claude"), FAKE_CLAUDE, { mode: 0o755 });
   const fakeGh = installFakeGh({});
-  const prev = { PATH: process.env.PATH, FACTORY_AUTO_CLARIFY_ISSUES: process.env.FACTORY_AUTO_CLARIFY_ISSUES };
+  const prev = { PATH: process.env.PATH, FACTORY_AUTO_CLARIFY_ISSUES: process.env.FACTORY_AUTO_CLARIFY_ISSUES, FACTORY_TASK_BRIEF: process.env.FACTORY_TASK_BRIEF };
   process.env.PATH = `${bin}${path.delimiter}${process.env.PATH}`;
   process.env.FACTORY_AUTO_CLARIFY_ISSUES = "false";
+  // These tests are about the implementer's run: no research run before it (it would take the fake CLI's one answer).
+  process.env.FACTORY_TASK_BRIEF = "false";
 
   const stateFile = path.join(root, "state", "state.json");
   const silent = { info() {}, warn() {}, error() {}, debug() {}, child() { return silent; }, fields: {} };
@@ -74,6 +76,8 @@ function setup() {
       process.env.PATH = prev.PATH;
       if (prev.FACTORY_AUTO_CLARIFY_ISSUES === undefined) delete process.env.FACTORY_AUTO_CLARIFY_ISSUES;
       else process.env.FACTORY_AUTO_CLARIFY_ISSUES = prev.FACTORY_AUTO_CLARIFY_ISSUES;
+      if (prev.FACTORY_TASK_BRIEF === undefined) delete process.env.FACTORY_TASK_BRIEF;
+      else process.env.FACTORY_TASK_BRIEF = prev.FACTORY_TASK_BRIEF;
       delete process.env.FAKE_CLAUDE_MODE;
       fakeGh.restore();
       fs.rmSync(root, { recursive: true, force: true });
