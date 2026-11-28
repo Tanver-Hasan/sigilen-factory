@@ -189,9 +189,11 @@ export function evaluateDeployStatus({ mergedAt, deployRuns = [], nowMs = Date.n
 }
 
 async function runDevinPullRequestReview({ config, repoConfig, state, logger, pr, issueNumber, saved }) {
+  // Prefer GitHub's Devin Review status (assessDevinReview) when the CLI is rate-limited or logged out.
+  // Returning ok:false here used to pin pending forever even when app.devin.ai already reported SUCCESS.
   if (state?.data?.driverHealth?.devin?.status !== "healthy") {
     logger?.info("devin_review_skipped", { pr: pr.number, reason: "devin_not_healthy" });
-    return { ok: false, rateLimited: false, comments: [] };
+    return { ok: false, rateLimited: false, comments: [], skipped: true };
   }
 
   let wt = null;
@@ -1226,9 +1228,13 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
         continue;
       }
       if (!review.ok) {
-        state.upsertItem(repoFull, issueNumber, {
-          devinReview: { headOid: pr.headRefOid, cleared: false, commentCount: 0, pending: true, comments: [] },
-        });
+        // CLI skipped/unhealthy: keep waiting for GitHub Devin status (or a healthy CLI). Do not
+        // rewrite pending every minute — that hid a clear StatusContext and blocked merges (#1231).
+        if (!review.skipped) {
+          state.upsertItem(repoFull, issueNumber, {
+            devinReview: { headOid: pr.headRefOid, cleared: false, commentCount: 0, pending: true, comments: [] },
+          });
+        }
         outcomes.push({ pr: pr.number, issue: issueNumber, action: "devin_review_pending" });
         continue;
       }

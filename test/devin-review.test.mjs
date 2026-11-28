@@ -73,8 +73,24 @@ test("a passing Devin Review check run with no comments clears the PR; a bare co
   });
   assert.equal(clear.status, "clear");
 
+  const clearStatus = assessDevinReview({
+    pr: withContexts([
+      {
+        context: "Devin Review",
+        state: "SUCCESS",
+        targetUrl: "https://app.devin.ai/review/tanver-hasan/verifyx/pull/1318",
+      },
+    ]),
+  });
+  assert.equal(clearStatus.status, "clear", "Devin's real StatusContext links to app.devin.ai");
+
   const spoofedStatus = assessDevinReview({ pr: withContexts([{ context: "Devin Review", state: "SUCCESS" }]) });
-  assert.equal(spoofedStatus.status, "pending", "any token with status write access could post this");
+  assert.equal(spoofedStatus.status, "pending", "a bare commit status with no Devin URL must not clear");
+
+  const spoofedOtherHost = assessDevinReview({
+    pr: withContexts([{ context: "Devin Review", state: "SUCCESS", targetUrl: "https://example.com/devin" }]),
+  });
+  assert.equal(spoofedOtherHost.status, "pending", "non-Devin target URLs must not clear");
 
   const otherApp = assessDevinReview({
     pr: withContexts([{ name: "Devin Review", status: "COMPLETED", conclusion: "SUCCESS", app: "random-ci" }]),

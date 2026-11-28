@@ -33,14 +33,24 @@ function threadFromDevin(thread, logins) {
   );
 }
 
+const DEVIN_STATUS_HOST = /(^|\.)app\.devin\.ai$/i;
+
+function isTrustedDevinTargetUrl(url) {
+  try {
+    const host = new URL(String(url || "")).hostname;
+    return DEVIN_STATUS_HOST.test(host);
+  } catch {
+    return false;
+  }
+}
+
 function hasPassingDevinStatusContext(pr, logins) {
   const contexts = pr?.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes ?? [];
   const appNames = logins.map((login) => login.replace(/\[bot\]$/, ""));
   return contexts.some((ctx) => {
     const label = String(ctx?.context || ctx?.name || "").trim();
     if (!/^devin\b/i.test(label)) return false;
-    // Only a check run counts, and only from a Devin app: any token with commit-status write
-    // access (including the owner-chat agents' token) could post a "Devin" status.
+    // Check runs: require a Devin app slug so a random CI job named "Devin Review" does not clear.
     if (ctx.app && !appNames.includes(String(ctx.app).toLowerCase())) return false;
     if ("conclusion" in ctx) {
       return (
@@ -48,7 +58,10 @@ function hasPassingDevinStatusContext(pr, logins) {
         ["SUCCESS", "NEUTRAL", "SKIPPED"].includes(String(ctx.conclusion || "").toUpperCase())
       );
     }
-    return false;
+    // Real Devin posts a StatusContext (GraphQL has no CheckRun without extra permissions).
+    // Require the target URL on app.devin.ai so any token with commit-status write cannot spoof it.
+    const state = String(ctx.state || "").toUpperCase();
+    return ["SUCCESS", "NEUTRAL"].includes(state) && isTrustedDevinTargetUrl(ctx.targetUrl);
   });
 }
 
