@@ -1,8 +1,15 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { extractFailureSummary, extractFinalJson, validateVerifierVerdict } from "../src/gates.mjs";
+import {
+  extractFailureSummary,
+  extractFinalJson,
+  generatedFilesRegenCommands,
+  runGateA,
+  validateVerifierVerdict,
+} from "../src/gates.mjs";
 import { summarizeCiRollup } from "../src/shepherd.mjs";
 
 test("extractFinalJson extracts last fenced JSON block and fails closed on invalid text", () => {
@@ -131,4 +138,65 @@ test("worker image, sandbox, and VerifyX Gate A commands enforce git safe.direct
   assert.match(sandbox, /GIT_CONFIG_KEY_0=safe\.directory/);
   assert.match(gates, /GIT_CONFIG_KEY_0=safe\.directory/);
   assert.match(repos.repos.VerifyX.gateAPrepareCmd, /safe\.directory=\*/);
+});
+
+test("generatedFilesRegenCommands (#457): pulls commands from repo generatedFiles", () => {
+  assert.deepEqual(generatedFilesRegenCommands(null), []);
+  assert.deepEqual(generatedFilesRegenCommands({}), []);
+  assert.deepEqual(
+    generatedFilesRegenCommands({
+      generatedFiles: [
+        { path: "a.generated.ts", command: "node gen-a.mjs" },
+        { path: "b.generated.ts", cmd: "node gen-b.mjs" },
+        { path: "skip.generated.ts" },
+      ],
+    }),
+    ["node gen-a.mjs", "node gen-b.mjs"]
+  );
+  const repos = JSON.parse(fs.readFileSync(path.resolve(import.meta.dirname, "../config/repos.json"), "utf8"));
+  assert.deepEqual(generatedFilesRegenCommands(repos.repos.VerifyX), [
+    "node scripts/generate-tenant-migrations.mjs",
+  ]);
+});
+
+test("Gate A (#457): regenerates generatedFiles before prepare/checks", async () => {
+  let script = "";
+  const result = await runGateA({
+    config: { runtime: { stateFile: path.join(os.tmpdir(), "vf-gate-a-codegen-state.json") } },
+    repoConfig: {
+      owner: "o",
+      name: "r",
+      defaultBranch: "main",
+      generatedFiles: [{ path: "bundle.generated.ts", command: "node scripts/generate-tenant-migrations.mjs" }],
+      gateAPrepareCmd: "echo prepare",
+      gateACommands: [{ name: "noop", cmd: "true", timeoutSec: 30 }],
+    },
+    issue: { number: 457, labels: [], title: "poppy" },
+    worktreePath: os.tmpdir(),
+    changedFiles: ["migrations/0242_poppy_settings.sql"],
+    logger: { info() {}, warn() {}, child: () => ({ info() {}, warn() {} }) },
+    sandboxRunner: async ({ shellCmd }) => {
+      script = String(shellCmd || "");
+      return {
+        code: 0,
+        stdout: [
+          "@@GATE_START:gate-a-codegen@@",
+          "@@GATE_DONE:gate-a-codegen:0:1@@",
+          "@@GATE_START:gate-a-prepare@@",
+          "@@GATE_DONE:gate-a-prepare:0:1@@",
+          "@@GATE_START:noop@@",
+          "@@GATE_DONE:noop:0:1@@",
+        ].join("\n"),
+        stderr: "",
+      };
+    },
+  });
+  assert.equal(result.passed, true);
+  assert.match(script, /@@GATE_START:gate-a-codegen@@/);
+  // The generator command is base64-wrapped in the Gate A script (same as other checks).
+  const regenB64 = Buffer.from("node scripts/generate-tenant-migrations.mjs", "utf8").toString("base64");
+  assert.ok(script.includes(regenB64), "Gate A script must embed the tenant-migrations generator");
+  const codegenAt = script.indexOf("gate-a-codegen");
+  const prepareAt = script.indexOf("gate-a-prepare");
+  assert.ok(codegenAt >= 0 && prepareAt > codegenAt, "codegen must run before prepare");
 });

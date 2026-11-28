@@ -399,6 +399,21 @@ export async function runGateA({
     );
   }
 
+  // Regenerated artifacts (e.g. VerifyX tenant-migrations.generated.ts) before checks so a
+  // forgotten codegen after editing migrations/*.sql does not burn Gate A fix retries (#457).
+  const regenCmds = generatedFilesRegenCommands(repoConfig);
+  if (regenCmds.length > 0) {
+    scriptLines.push(
+      `echo "@@GATE_START:gate-a-codegen@@"`,
+      `_t0=$(_vf_now_ms)`,
+      `bash -euo pipefail -c "$(printf '%s' '${b64(regenCmds.join(" && "))}' | base64 -d)"`,
+      `_rc=$?`,
+      `_t1=$(_vf_now_ms)`,
+      `echo "@@GATE_DONE:gate-a-codegen:$_rc:$((_t1-_t0))@@"`,
+      `if [ "$_rc" -ne 0 ]; then exit "$_rc"; fi`
+    );
+  }
+
   if (repoConfig.gateAPrepareCmd) {
     scriptLines.push(
       `echo "@@GATE_START:gate-a-prepare@@"`,
@@ -1074,6 +1089,18 @@ export function researchOwnedViolations(repoConfig, changedFiles = []) {
   const inOwned = owned.paths.map(globToRegExp);
   const allowed = (owned.allow || []).map(globToRegExp);
   return changedFiles.filter((f) => inOwned.some((re) => re.test(f)) && !allowed.some((re) => re.test(f)));
+}
+
+/**
+ * Shell commands that refresh repoConfig.generatedFiles before Gate A checks.
+ * Idempotent generators only — used so migrations/*.sql edits cannot drift from the baked bundle.
+ * @param {{ generatedFiles?: Array<{ path?: string, command?: string, cmd?: string }> } | null | undefined} repoConfig
+ * @returns {string[]}
+ */
+export function generatedFilesRegenCommands(repoConfig) {
+  return (repoConfig?.generatedFiles || [])
+    .map((g) => String(g?.command || g?.cmd || "").trim())
+    .filter(Boolean);
 }
 
 const SIZE_EXEMPT = /(^|\/)(pnpm-lock\.yaml|package-lock\.json|yarn\.lock)$|\.(md|mdx|snap|txt)$|\.test\.[a-z]+$|(^|\/)__tests__\//;
