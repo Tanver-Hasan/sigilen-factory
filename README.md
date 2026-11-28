@@ -243,6 +243,22 @@ Layers, in the order a change meets them:
 
 ---
 
+## Skills, evals and self-improvement (learned from Uber's agent-skill work)
+
+Uber runs over 5,000 agent skills and evaluates a million skill runs a month
+([How Uber Evals 1 Million Agent Skill Invocations a Month](https://www.uber.com/us/en/blog/optimizing-ubers-agent-skills/)).
+The factory applies the parts that fit a single-owner factory:
+
+| Practice | Here |
+|---|---|
+| **Skills for each station** | `skills/write-acceptance-tests`, `fix-ci`, `resolve-review-threads`, `verifyx-migrations`, `wrangler-config` (plus the existing ones) ship to every CLI through `/opt/factory/skills` in the worker image. Each loads in stages: name and description always, the body when used. The implementer and fixer prompts name them. |
+| **Skill linter** | `npm run lint:skills` (and a test): name and a short description, body under 500 lines, numbered steps that each name a command or a check, an error-recovery table ("try again" is not a fix). |
+| **Spec first** | The implementer writes one failing test per acceptance criterion first; a deterministic pre-check sends back a change that has criteria and new source code but no test (`FACTORY_TESTS_FIRST_CHECK=false` turns it off). |
+| **Papercuts** | An agent that hits a problem with the factory itself (missing tool, wrong instruction, broken command, flaky setup) lists it in `papercuts` in its final JSON. Reports are grouped in `<state>/papercuts.json`; one seen twice appears in Needs you with the suggested fix. `GET /api/papercuts`, `POST /api/papercuts/:id/resolve`. |
+| **Failures become test cases** | Every code-caused block is recorded in `<state>/replay-candidates.json` with what the agent tried (tool calls, most repeated command, error lines). `npm run eval:replay -- --include-candidates` replays them. |
+| **Less is sometimes more** | `npm run eval:ablate` replays the same issues with the full prompt, without the learned lessons (`FACTORY_DISABLE_LESSONS`) and without the project rules (`FACTORY_DISABLE_PROJECT_RULES`), and compares success rates. |
+| **Code over models** | Failing tests, type errors and file:line locations are extracted from check output with plain code and given to the Gate A and CI fixers as "Where to look". |
+
 ## Logs and debugging
 
 Everything needed to find and fix a factory bug is kept on the state volume, so it survives restarts and rebuilds:
