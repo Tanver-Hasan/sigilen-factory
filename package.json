@@ -29,7 +29,9 @@
     "chaos": "node scripts/chaos.mjs",
     "redeploy": "node scripts/redeploy.mjs",
     "lint:skills": "node scripts/lint-skills.mjs",
-    "eval:ablate": "node scripts/eval-ablate.mjs"
+    "eval:ablate": "node scripts/eval-ablate.mjs",
+    "eval:benchmark": "node scripts/eval-benchmark.mjs",
+    "eval:review-benchmark": "node scripts/eval-review-benchmark.mjs"
   },
   "dependencies": {
     "@earendil-works/pi-ai": "1.6.1",
