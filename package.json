@@ -27,7 +27,8 @@
     "eval:replay": "node scripts/eval-replay.mjs",
     "workflow:web": "workflow web --backend @workflow/world-postgres",
     "chaos": "node scripts/chaos.mjs",
-    "redeploy": "node scripts/redeploy.mjs"
+    "redeploy": "node scripts/redeploy.mjs",
+    "lint:skills": "node scripts/lint-skills.mjs"
   },
   "dependencies": {
     "@earendil-works/pi-ai": "1.6.1",

@@ -35,3 +35,6 @@ End your response with a single fenced JSON block:
   "decision_needed": ""
 }
 ```
+
+## Skills to use
+- **fix-ci** for a failing check, test, typecheck or lint; **resolve-review-threads** for review or Gate B findings.
