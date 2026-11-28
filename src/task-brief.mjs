@@ -2,6 +2,7 @@
 // and the independent reviewer both work from: testable acceptance criteria, the tests to write, the files and symbols,
 // one exemplar, the check commands, constraints and scope. It is stored with the issue and added to the issue text in
 // every later stage (fixers, Gate B, rework), so nothing learned in research is lost between stages.
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { renderPrompt } from "./config.mjs";
@@ -130,6 +131,31 @@ export function withTaskBrief(issue, item) {
 
 export const taskBriefEnabled = (env = process.env) => env.FACTORY_TASK_BRIEF !== "false";
 
+/**
+ * True when this issue is in the control group that gets no brief (FACTORY_TASK_BRIEF_HOLDOUT_PCT, default 20; 0 = no
+ * control group). The choice depends only on the repository and the issue number, so it is the same on every retry.
+ */
+export function inBriefHoldout(repoFull, issueNumber, env = process.env) {
+  const pct = Math.min(100, Math.max(0, Number(env.FACTORY_TASK_BRIEF_HOLDOUT_PCT ?? 20) || 0));
+  if (pct === 0) return false;
+  const digest = crypto.createHash("sha256").update(`${repoFull}#${issueNumber}`).digest();
+  return digest.readUInt16BE(0) % 100 < pct;
+}
+
+/**
+ * How the definition of done held up at an independent review, from the reviewer's verdict: how many criteria it
+ * judged and passed, how many serious defects it raised, and whether it raised serious defects although every
+ * criterion passed (the criteria missed something that mattered). Null when the verdict judged no criteria.
+ */
+export function briefReviewStats(verdict) {
+  const criteria = Array.isArray(verdict?.criteria) ? verdict.criteria : [];
+  if (criteria.length === 0) return null;
+  const status = (c) => String(c?.status || "").toUpperCase();
+  const passed = criteria.filter((c) => ["PASS", "DEFERRED"].includes(status(c))).length;
+  const serious = (Array.isArray(verdict?.defects) ? verdict.defects : []).filter((d) => ["blocker", "major"].includes(String(d?.severity || "").toLowerCase())).length;
+  return { criteria: criteria.length, passed, failed: criteria.length - passed, seriousDefects: serious, criteriaMissed: passed === criteria.length && serious > 0 };
+}
+
 /** The areas an issue spans: the packages its text names that exist in the checkout (sorted, at most `max`). */
 export function researchAreas(issue, checkoutPath, max = 3) {
   const named = new Set();
@@ -188,7 +214,7 @@ export async function gatherAreaFindings({ config, repoConfig, issue, state = nu
  * `{ brief: null, error }` when the run failed or returned nothing usable (the issue is then built without a brief).
  * @param {{ config: any, repoConfig: any, issue: any, state?: any, logger?: any, basePath: string, invoke: Function, extractJson: Function, projectKnowledge?: string, fanout?: { max?: number, takeBudget?: () => boolean } | null }} params
  */
-export async function buildTaskBrief({ config, repoConfig, issue, state = null, logger = null, basePath, invoke, extractJson, projectKnowledge = "", fanout = null }) {
+export async function buildTaskBrief({ config, repoConfig, issue, state = null, logger = null, basePath, invoke, extractJson, projectKnowledge = "", fanout = null, context = "" }) {
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   // Lead and sub-agents (opt-in, for issues that span several packages): one read-only sub-agent per area researches
   // it in parallel and returns a short finding; the lead writes the brief from those instead of reading every area itself.
@@ -203,7 +229,7 @@ export async function buildTaskBrief({ config, repoConfig, issue, state = null, 
     ISSUE_NUMBER: issue.number,
     ISSUE_TITLE: issue.title,
     ISSUE_LABELS: (issue.labels || []).join(", "),
-    ISSUE_BODY: `${String(issue.body || "(no description)").slice(0, 12_000)}${findingsSection}`,
+    ISSUE_BODY: `${String(issue.body || "(no description)").slice(0, 12_000)}${context ? `\n\n${context}` : ""}${findingsSection}`,
   });
   logger?.info?.("task_brief_start", { repo: repoFull, issue: issue.number, subAgents: findings.length });
   const res = await invoke({ config, state, logger, role: "verifier", tier: "high", prompt, worktreePath: basePath, baseRepoPath: basePath, readOnly: true, allowGithubCli: false });

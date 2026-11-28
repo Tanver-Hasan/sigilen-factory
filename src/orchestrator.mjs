@@ -74,8 +74,9 @@ import {
 } from "./github.mjs";
 import { extractLessonMetadata, LessonsAndEvalsStore } from "./lessons.mjs";
 import { checkIssueReadiness, clarifyUnclearIssue } from "./planner.mjs";
-import { BRIEF_MARKER, briefPaths, buildTaskBrief, scoreBrief, taskBriefEnabled, withTaskBrief } from "./task-brief.mjs";
+import { BRIEF_MARKER, briefPaths, briefReviewStats, buildTaskBrief, inBriefHoldout, scoreBrief, taskBriefEnabled, withTaskBrief } from "./task-brief.mjs";
 import { remediationSection } from "./remediation.mjs";
+import { researchContextFor } from "./past-work.mjs";
 import { researchBlockedIssues, unblockResearchEnabled } from "./unblock-research.mjs";
 import { buildResearchRuntimeConfig, getProjectKnowledge, refreshCuratedKnowledge, takeResearchBudget } from "./project-knowledge.mjs";
 import { blockCause } from "./ops.mjs";
@@ -662,8 +663,17 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
       // It replaces Auto-Clarify when it succeeds, unless it found a question only the owner can answer.
       let briefBuilt = Boolean(priorState?.taskBrief?.markdown);
       let briefNeedsDecision = "";
+      // Control group: a fixed share of issues (chosen by issue number, so retries stay in the same group) gets no brief,
+      // which is what lets the evals say whether briefs raise the ship rate. FACTORY_TASK_BRIEF_HOLDOUT_PCT=0 turns it off.
+      const briefHeldOut = taskBriefEnabled() && !briefBuilt && inBriefHoldout(repoFull, issue.number);
+      if (briefHeldOut) {
+        updateAttempt(state, repoFull, issue.number, (a) => {
+          a.briefHoldout = true;
+        });
+        log.info("task_brief_holdout", {});
+      }
       // Effort scales with the task: a simple (fast-tier, e.g. docs) issue that already has criteria gets no research run.
-      if (taskBriefEnabled() && !briefBuilt && (priorState?.taskBriefTries || 0) < 2 && !(tier === "fast" && readiness.ready) && takeResearchBudget(config.runtime.stateFile, "task_brief")) {
+      if (taskBriefEnabled() && !briefBuilt && !briefHeldOut && (priorState?.taskBriefTries || 0) < 2 && !(tier === "fast" && readiness.ready) && takeResearchBudget(config.runtime.stateFile, "task_brief")) {
         updateIssuePipeline(repoFull, issue.number, { phase: "implementing", currentStep: "Research agent writing the task brief (criteria, files, tests, example)" });
         const briefed = await buildTaskBrief({
           config: buildResearchRuntimeConfig(config),
@@ -674,6 +684,8 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
           basePath: wt.basePath,
           projectKnowledge: await getProjectKnowledge({ config, repoConfig, basePath: wt.basePath }).catch(() => ""),
           // Parallel sub-agents only where they pay: a large issue, and only when switched on (each one is a research run).
+          // Past work on the code the issue names, and what depends on it (plain code; see src/past-work.mjs).
+          context: await researchContextFor({ checkoutPath: wt.basePath, issue, state, repoConfig }).catch(() => ""),
           fanout: process.env.FACTORY_RESEARCH_FANOUT === "true" && size.large ? { max: Number(process.env.FACTORY_RESEARCH_FANOUT_MAX) || 3, takeBudget: () => takeResearchBudget(config.runtime.stateFile, "sub_agent") } : null,
           invoke: invokeAgent,
           extractJson: extractFinalJson,
@@ -1270,6 +1282,11 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
         if (gateB.rateLimited) return await pauseForRateLimit();
         updateAttempt(state, repoFull, issue.number, (a) => {
           a.verdicts.push({ passed: Boolean(gateB.passed), defects: gateB.verdict?.defects?.length ?? 0, driver: gateB.driver || null });
+          // How the brief's definition of done held up at the first independent review (recorded once per attempt).
+          if (a.taskBrief && !a.briefReview) {
+            const review = briefReviewStats(gateB.verdict);
+            if (review) a.briefReview = review;
+          }
         });
 
         if (gateB.passed) {

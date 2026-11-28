@@ -743,6 +743,14 @@ loop. Every diagnosis is posted on the issue and its lesson is kept. `FACTORY_UN
   parallel with a fixed output and a boundary, and the lead agent writes the task brief from their findings. Each
   sub-agent is one research run and counts against the daily budget.
 
+## Past work, dependents, and proof that research pays
+
+- **Past work and dependents instead of a knowledge graph** (`src/past-work.mjs`, plain code): the task brief research run gets recent commits on the packages and files the issue names, earlier factory issues on that code that were blocked or reworked (with why), and, from the workspace manifests, which packages depend on each named package and how many test files it has. `FACTORY_PAST_WORK=false` turns it off.
+- **Control group:** a fixed share of issues (`FACTORY_TASK_BRIEF_HOLDOUT_PCT`, 20; chosen by issue number) gets no task brief. `/api/evals` -> `insights.taskBrief.controlGroup` is the fair comparison for the ship rate with a brief. Set it to 0 once the answer is clear.
+- **Was the definition of done enough?** At the first Gate B review of a briefed issue the factory records how many criteria passed and whether a serious defect was found although every criterion passed (`insights.taskBrief.avgCriteriaPassed`, `criteriaMissed`).
+- **Holdout scenarios** (`src/holdout.mjs`): shell scripts you keep in `<state>/holdout/<repo name>/*.sh` (never mounted into agent containers, never put in a prompt) run on the change before Gate B. The reviewer is told which scenario failed and what it printed, not the script. `FACTORY_HOLDOUT=false` turns it off.
+- **Ablation with a noise band:** `npm run eval:ablate` replays the full configuration twice; the difference is the noise, and a variant (without lessons, project rules, task brief, project map, past work) counts as better or worse only beyond it.
+
 ## Research & Plan
 
 - The planner is read-only on GitHub (optional `FACTORY_PLANNER_GH_TOKEN`), issue text is treated as untrusted,

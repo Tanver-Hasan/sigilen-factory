@@ -210,9 +210,19 @@ export function taskBriefInsight(attempts, decided = attempts) {
   const withoutBrief = decided.filter((a) => !a.taskBrief);
   const scored = attempts.filter((a) => a.briefScore && Number.isFinite(a.briefScore.precision));
   const mean = (xs) => (xs.length ? Math.round((xs.reduce((s, x) => s + x, 0) / xs.length) * 100) / 100 : null);
+  // The control group (issues deliberately given no brief) is the fair comparison: "without" also contains attempts
+  // from before briefs existed and issues too simple to need one.
+  const control = decided.filter((a) => a.briefHoldout && !a.taskBrief);
+  const reviewed = attempts.filter((a) => a.briefReview && a.briefReview.criteria > 0);
   return {
     withBrief: wilson(withBrief.filter(isGoodOutcome).length, withBrief.length),
     withoutBrief: wilson(withoutBrief.filter(isGoodOutcome).length, withoutBrief.length),
+    controlGroup: wilson(control.filter(isGoodOutcome).length, control.length),
+    // At the first independent review: the share of criteria that passed, and how often the reviewer found a serious
+    // defect although every criterion passed (the brief's criteria missed something).
+    reviewed: reviewed.length,
+    avgCriteriaPassed: mean(reviewed.map((a) => a.briefReview.passed / a.briefReview.criteria)),
+    criteriaMissed: wilson(reviewed.filter((a) => a.briefReview.criteriaMissed).length, reviewed.length),
     scored: scored.length,
     avgPrecision: mean(scored.map((a) => a.briefScore.precision)),
     avgRecall: mean(scored.map((a) => a.briefScore.recall)),

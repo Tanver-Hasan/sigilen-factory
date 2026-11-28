@@ -1,5 +1,6 @@
 import { captureUiScreenshots, screenshotsSection } from "./ui-screenshots.mjs";
 import { appCheckSection, runAppCheck } from "./app-check.mjs";
+import { holdoutSection, runHoldoutScenarios } from "./holdout.mjs";
 import { categorizeFinding, checkFindings, citedSnippets, recordFindingStats } from "./finding-check.mjs";
 import { findUnwiredExports } from "./wiring-check.mjs";
 import { projectRules, semgrepRuleCount } from "./project-rules.mjs";
@@ -791,8 +792,11 @@ export async function runGateB({
   // was observed. Its output must be git-ignored: it runs on the worktree under review.
   const appCheck = await runAppCheck({ config, repoConfig, worktreePath, baseRepoPath, changedFiles: diffSummary?.changedFiles || [], issueNumber: issue.number }).catch(() => ({ ran: false }));
   if (appCheck.ran) logger?.info("app_check_done", { issue: issue.number, ok: appCheck.ok, code: appCheck.code, ms: appCheck.durationMs });
+  // Holdout scenarios (the owner's behaviour checks on the state volume, never shown to coding agents).
+  const holdout = await runHoldoutScenarios({ config, repoConfig, worktreePath, baseRepoPath }).catch(() => ({ ran: false }));
+  if (holdout.ran) logger?.info("holdout_scenarios_done", { issue: issue.number, total: holdout.total, passed: holdout.passed, failed: holdout.failed.map((f) => f.name) });
   const prompt = renderPrompt("verifier", {
-    UI_SCREENSHOTS: [screenshotsSection(shots), appCheckSection(appCheck)].filter(Boolean).join("\n\n"),
+    UI_SCREENSHOTS: [screenshotsSection(shots), appCheckSection(appCheck), holdoutSection(holdout)].filter(Boolean).join("\n\n"),
     ISSUE_NUMBER: issue.number,
     ISSUE_TITLE: issue.title,
     ISSUE_LABELS: (issue.labels ?? []).join(", "),
