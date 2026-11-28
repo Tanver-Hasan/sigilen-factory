@@ -485,7 +485,8 @@ function scheduleImmediateSlotRefill(reason: string, { force = false }: { force?
         process.env.FACTORY_WAIT_FOR_PR_DEPLOY === "true"
           ? (getLiveAgentsSnapshot().pipelines || []).filter((p) => p.phase === "awaiting_deploy").length
           : 0;
-      if (activeRuns.length + reservedForDeploy >= maxSlots) return;
+      const freeSlots = Math.max(0, maxSlots - activeRuns.length - reservedForDeploy);
+      if (freeSlots <= 0) return;
 
       // No healthy implementer: do not start a pass that would only claim→pause→refill.
       const { healthyPool } = selectDistributedDrivers({ config, state, count: 1, role: "implementer" });
@@ -510,6 +511,7 @@ function scheduleImmediateSlotRefill(reason: string, { force = false }: { force?
         reason,
         repo: runEntry.repo,
         epic: runEntry.epic,
+        freeSlots,
         activeRuns: activeRuns.length,
         reservedForDeploy,
         maxSlots,
@@ -519,13 +521,15 @@ function scheduleImmediateSlotRefill(reason: string, { force = false }: { force?
         let processedAny = false;
         let hitRateLimit = false;
         try {
+          // Fill every free coding slot in this pass (same as deploy refill), not one-at-a-time.
           const out = await runFactoryPassWatched({
             config,
             repoConfig,
             epicNumber: runEntry.epic,
             requireQueuedLabel: false,
-            maxSubtasks: 1,
-            concurrency: 1,
+            maxSubtasks: freeSlots,
+            concurrency: freeSlots,
+            bypassDeployWait: true,
             state: getSharedStateStore(),
             logger,
           });
@@ -3311,11 +3315,12 @@ if (process.env.FACTORY_AUTO_PROBE !== "false") {
           const maxSlots = config.runtime.concurrency || 2;
           const freeSlots = Math.max(0, maxSlots - activeRuns.length);
           // Issues owned by a durable run are resumed by the engine (it re-delivers the interrupted step); only when the
-          // engine could not start are they resumed directly here.
+          // engine could not start are they resumed directly here. After orphan leases are cleared the prior durable
+          // run is gone — drop the flag so boot resume can fill coding slots again.
           const durableOk = await Promise.race([durableBoot, new Promise<boolean>((r) => setTimeout(() => r(false), 150_000))]);
           const resumable = state.listItems().filter((it: Record<string, any>) => {
             if (!it.durableIssueRun) return true;
-            if (durableOk) return false;
+            if (durableOk && clearedLeases === 0) return false;
             state.upsertItem(it.repo, it.issueNumber, { durableIssueRun: false });
             return true;
           });
@@ -3387,6 +3392,8 @@ if (process.env.FACTORY_AUTO_PROBE !== "false") {
               })();
             });
           }
+          // If boot resume left slots empty (or only filled some), claim more work up to concurrency.
+          scheduleImmediateSlotRefill("boot_fill_free_slots", { force: true });
         }
       } catch (err) {
         logger.warn("startup_driver_probe_skipped", {
