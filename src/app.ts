@@ -209,10 +209,7 @@ mountDurableRoutes(app);
 
 // Claimed issues run as durable workflow runs once the engine is up (the step calls the pipeline directly, so this
 // never recurses); if it cannot start, pipelines keep running directly.
-void bootDurable(logger)
-  .then((ok) => {
-    if (ok) setDurableIssueRunner((args: Parameters<typeof runIssueDurably>[0]) => runIssueDurably(args));
-  })
+void bootDurable(logger, () => setDurableIssueRunner((args: Parameters<typeof runIssueDurably>[0]) => runIssueDurably(args)))
   .catch((err) => logger.warn("durable_boot_failed", { error: err instanceof Error ? err.message : String(err) }));
 async function syncDecisionRuns() {
   if (!durableEnabled()) return { started: 0, afterMerge: 0 };

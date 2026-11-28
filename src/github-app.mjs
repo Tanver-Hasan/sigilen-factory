@@ -64,9 +64,12 @@ export function startAppIdentity({ logger = null, mint = mintInstallationToken }
       const t = await mint(cfg);
       process.env.GH_TOKEN = t.token;
       process.env.FACTORY_IDENTITY = "app";
+      delete process.env.FACTORY_IDENTITY_ERROR;
       logger?.info?.("github_app_token_refreshed", { expiresAt: t.expiresAt });
     } catch (err) {
-      logger?.error?.("github_app_token_failed", { error: err instanceof Error ? err.message : String(err) });
+      // Shown in "Needs you" (login checks); the factory keeps using GH_TOKEN meanwhile.
+      process.env.FACTORY_IDENTITY_ERROR = err instanceof Error ? err.message : String(err);
+      logger?.error?.("github_app_token_failed", { error: process.env.FACTORY_IDENTITY_ERROR });
     }
   };
   void refresh();

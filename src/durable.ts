@@ -19,19 +19,42 @@ import { durableReady, durableWanted, setDurableReady } from "./durable-flag.mjs
 export const durableEnabled = () => durableWanted() && durableReady();
 
 /** Create the Postgres World tables (idempotent) and start its worker. */
-export async function bootDurable(logger: Log): Promise<boolean> {
+/**
+ * Start the engine, retrying while Postgres comes up (about 2 minutes); if it still cannot start, pipelines run
+ * directly and it keeps trying every 5 minutes, switching over as soon as the engine is up.
+ */
+export async function bootDurable(logger: Log, onReady: () => void = () => {}): Promise<boolean> {
   if (!durableWanted()) return false;
+  for (let attempt = 1; attempt <= 12; attempt++) {
+    if (await bootDurableOnce(logger, attempt === 12)) {
+      onReady();
+      return true;
+    }
+    await new Promise((r) => setTimeout(r, 10_000));
+  }
+  const retry = setInterval(async () => {
+    if (await bootDurableOnce(logger, false)) {
+      clearInterval(retry);
+      onReady();
+    }
+  }, 5 * 60_000);
+  retry.unref?.();
+  return false;
+}
+
+async function bootDurableOnce(logger: Log, reportFailure: boolean): Promise<boolean> {
   try {
   if (process.env.WORKFLOW_TARGET_WORLD === "@workflow/world-postgres") {
-    // setupDatabase() exits its process when done, so it runs as a child (resolved from the app's node_modules).
-    const res = spawnSync(process.execPath, ["--input-type=module", "-e", "const m = await import('@workflow/world-postgres/cli'); await m.setupDatabase();"], {
-      cwd: process.cwd(),
+    // setupDatabase() exits its process when done, so it runs as a child. The module is resolved from the factory's own
+    // install (not the working directory, which may have no node_modules).
+    const cli = import.meta.resolve("@workflow/world-postgres/cli");
+    const res = spawnSync(process.execPath, ["--input-type=module", "-e", `const m = await import(${JSON.stringify(cli)}); await m.setupDatabase();`], {
       env: process.env,
       encoding: "utf8",
       timeout: 120_000,
     });
-    if (res.status !== 0) logger.warn("durable_bootstrap_failed", { error: String(res.stderr || res.stdout).slice(0, 300) });
-    else logger.info("durable_tables_ready", {});
+    if (res.status !== 0) throw new Error(`table setup failed: ${String(res.stderr || res.stdout).slice(0, 300)}`);
+    logger.info("durable_tables_ready", {});
   }
   const { getWorld } = await import("workflow/runtime");
   const world = await getWorld();
@@ -41,7 +64,9 @@ export async function bootDurable(logger: Log): Promise<boolean> {
   return true;
   } catch (err) {
     setDurableReady(false);
-    logger.warn("durable_unavailable_running_directly", { error: err instanceof Error ? err.message : String(err) });
+    const error = err instanceof Error ? err.message : String(err);
+    if (reportFailure) logger.warn("durable_unavailable_running_directly", { error });
+    else logger.info("durable_start_retry", { error: error.slice(0, 200) });
     return false;
   }
 }

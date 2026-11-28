@@ -151,6 +151,9 @@ export function backupState(stateDir, { keep = 14, today = new Date().toISOStrin
 export async function checkCredentials({ run = runCmd, fetchImpl = fetch, env = process.env, now = Date.now(), warnDays = 7 } = {}) {
   const warnings = [];
   const soon = (iso) => Number.isFinite(Date.parse(iso)) && Date.parse(iso) - now < warnDays * 86_400_000;
+  if (env.FACTORY_IDENTITY_ERROR) {
+    warnings.push({ name: "github-app", detail: `GitHub App identity is not working (${String(env.FACTORY_IDENTITY_ERROR).slice(0, 160)}). Install the app on ${env.FACTORY_GITHUB_APP_REPO || "the repository"} (app settings, Install App); the factory uses GH_TOKEN meanwhile.` });
+  }
   // A GitHub App token is renewed every 45 minutes by the factory: only check that it is accepted.
   const appIdentity = env.FACTORY_IDENTITY === "app";
   const gh = await run("gh", appIdentity ? ["api", "-i", "rate_limit"] : ["api", "-i", "user"], { timeoutMs: 30_000 }).catch(() => ({ code: 1, stdout: "" }));

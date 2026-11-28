@@ -10,6 +10,7 @@ services:
       POSTGRES_DB: world
     volumes:
       - verifyx-factory-workflow-db:/var/lib/postgresql
+    # The factory waits until Postgres accepts connections (not just until the container starts).
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U world -d world"]
       interval: 2s
