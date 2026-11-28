@@ -201,6 +201,10 @@ export function resolveResumeStage({ resumed, existingItem, currentDiffHash, cha
   if (existingItem.stage === "approved" || existingItem.stage === "needs_owner_approval") {
     return "implementing";
   }
+  // A Gate B pass sealed to this exact content: publish without reviewing again.
+  if (existingItem.gateBPassedHash && existingItem.gateBPassedHash === currentDiffHash && existingItem.gateBPassedVerdict && typeof existingItem.gateBPassedVerdict === "object") {
+    return "gate_b_passed";
+  }
   if (
     existingItem.stage === "gate_b_rework" &&
     existingItem.gateBVerdict &&
@@ -341,7 +345,7 @@ export async function processSingleIssue(args) {
   }
 }
 
-async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, state, logger, stopAfter = null }) {
+async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, state, logger, stopAfter = null, startCycle = 1 }) {
   // Strip text GitHub hides from humans but agents read in full (prompt-injection carrier).
   issue = { ...issue, body: sanitizeUntrustedText(issue.body) };
   const runItem = state.getItem(`${repoConfig.owner}/${repoConfig.name}`, issue.number) || {};
@@ -475,7 +479,7 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
         changedFilesCount: candidate.changedFiles.length,
       });
       if (priorState?.interruptedAt) state.upsertItem(repoFull, issue.number, { interruptedAt: null });
-      if (resolved === "gate_b_rework" || resolved === "gate_b" || resolved === "gate_a") {
+      if (resolved === "gate_b_passed" || resolved === "gate_b_rework" || resolved === "gate_b" || resolved === "gate_a") {
         resumeDiffSummary = candidate;
         resumeStage = resolved;
         log.info(`checkpoint_resume_${resolved}`, {
@@ -536,7 +540,7 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
             currentDiffHash: currentHash,
             changedFilesCount: candidate.changedFiles.length,
           });
-          if (resolved === "gate_b_rework" || resolved === "gate_b" || resolved === "gate_a") {
+          if (resolved === "gate_b_passed" || resolved === "gate_b_rework" || resolved === "gate_b" || resolved === "gate_a") {
             resumeDiffSummary = candidate;
             resumeStage = resolved;
             state.upsertItem(repoFull, issue.number, {
@@ -871,7 +875,7 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
 
     // Closed-loop Gate A -> Gate B verification cycles
     let gateA =
-      resumeStage === "gate_b" || resumeStage === "gate_b_rework"
+      resumeStage === "gate_b" || resumeStage === "gate_b_rework" || resumeStage === "gate_b_passed"
         ? priorState?.gateAResults || { passed: true, results: [] }
         : null;
     let gateB = null;
@@ -879,20 +883,31 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
 
     // Gate B budget: maxVerifyCycles, plus one extra cycle when the last rework made clear progress (fewer or less
     // serious findings). Each rework is planned first by a read-only high-tier reviewer (root cause, every instance).
-    let maxCycles = config.budgets.maxVerifyCycles;
-    let extraCycleUsed = false;
-    let prevDefectScore = null;
-    let lastReworkPlan = null;
+    // Durable v3 runs each review and rework as its own step (startCycle > 1): carry the Gate B bookkeeping across.
+    const carried = startCycle > 1 ? state.getItem(repoFull, issue.number) || {} : {};
+    let extraCycleUsed = Boolean(carried.gateBExtraCycle);
+    let maxCycles = Math.max(config.budgets.maxVerifyCycles + (extraCycleUsed ? 1 : 0), startCycle);
+    let prevDefectScore = typeof carried.gateBLastScore === "number" ? carried.gateBLastScore : null;
+    let lastReworkPlan = carried.gateBLastPlan && typeof carried.gateBLastPlan === "object" ? carried.gateBLastPlan : null;
     // Deterministic pre-checks (wiring, UI coverage) use the fix-retry budget, not Gate B cycles (#1042).
     let precheckFixes = 0;
-    for (let verifyCycle = 1; verifyCycle <= maxCycles; verifyCycle++) {
+    let loopIteration = 0;
+    for (let verifyCycle = startCycle; verifyCycle <= maxCycles; verifyCycle++) {
+      // Cached Gate A / Gate B results apply only to the first pass of this run: after any fix (including a pre-check fix
+      // that keeps the cycle number) the changed code is checked again.
+      const firstIteration = loopIteration++ === 0;
       // Skip Gate A on cycle 1 if resuming from a verified identical diff hash
       const reuseCachedGateA =
-        verifyCycle === 1 && (resumeStage === "gate_b" || resumeStage === "gate_b_rework");
+        firstIteration && (resumeStage === "gate_b" || resumeStage === "gate_b_rework" || resumeStage === "gate_b_passed");
       const reuseCachedGateB =
-        verifyCycle === 1 &&
+        firstIteration &&
         resumeStage === "gate_b_rework" &&
         Boolean(priorState?.gateBVerdict && typeof priorState.gateBVerdict === "object");
+      // A Gate B pass is sealed to the exact content it reviewed: the publish step reuses it instead of reviewing again.
+      const reuseCachedGatePass =
+        firstIteration &&
+        resumeStage === "gate_b_passed" &&
+        Boolean(priorState?.gateBPassedVerdict && typeof priorState.gateBPassedVerdict === "object");
       let gateAPassed = reuseCachedGateA;
       let retryCheck = null;
 
@@ -1015,6 +1030,12 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
         return { status: "blocked", issue: issue.number };
       }
 
+      if (reuseCachedGatePass) {
+        gateBCyclesUsed = verifyCycle;
+        gateB = { passed: true, malformed: false, rateLimited: false, verdict: priorState.gateBPassedVerdict, driver: priorState.gateBPassedDriver || config.runtime.verifierDriver, model: priorState.gateBPassedModel || null };
+        log.info("checkpoint_reuse_gate_b_pass", { cycle: verifyCycle });
+        break;
+      }
       if (reuseCachedGateB) {
         gateBCyclesUsed = verifyCycle;
         gateB = {
@@ -1056,10 +1077,16 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
         await publishEarlyDraft(diffSummary);
         // Durable pipeline (phase 3): the "Gate A" step ends once Gate A first passes (worktree kept, draft PR open);
         // the next step resumes at Gate B (resolveResumeStage matches gateADiffHash), so Gate A is never re-run.
-        if (stopAfter === "gate_a_passed" && verifyCycle === 1) {
+        if (stopAfter === "gate_a_passed" && firstIteration) {
           keepWorktree = true;
           log.info("durable_step_gate_a_passed", {});
           return { status: "gate_a_passed", issue: issue.number };
+        }
+        // Durable v3 "rework" step: ends once the fixed change passes Gate A again (the next step reviews it).
+        if (stopAfter === "rework_done" && !firstIteration) {
+          keepWorktree = true;
+          log.info("durable_step_rework_done", { cycle: verifyCycle });
+          return { status: "gate_a_passed", issue: issue.number, cycle: verifyCycle };
         }
 
         // Gate B: Independent read-only Verifier
@@ -1093,7 +1120,17 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
             gateBDiffHash: null,
             gateBDriver: null,
             gateBModel: null,
+            // Sealed pass: valid only for this exact content (content hash), reused by the publish step.
+            gateBPassedHash: hashDiffSummary(diffSummary),
+            gateBPassedVerdict: gateB.verdict,
+            gateBPassedDriver: gateB.driver || null,
+            gateBPassedModel: gateB.model || null,
           });
+          if (stopAfter === "gate_b_reviewed") {
+            keepWorktree = true;
+            log.info("durable_step_reviewed", { cycle: verifyCycle, passed: true });
+            return { status: "gate_b_passed", issue: issue.number, cycle: verifyCycle };
+          }
           updateIssuePipeline(repoFull, issue.number, {
             reworkNote: null,
             gateBSummary: null,
@@ -1128,6 +1165,7 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
         log.info("gate_b_extra_cycle_for_progress", { cycle: verifyCycle, before: prevDefectScore, now: defectScore });
       }
       prevDefectScore = defectScore;
+      state.upsertItem(repoFull, issue.number, { gateBLastScore: defectScore, gateBExtraCycle: extraCycleUsed });
       if (verifyCycle === maxCycles) {
         // One automatic retry when the findings need no decision from the owner: the factory's own plan becomes the
         // retry instructions (posted on the issue), so only genuine decisions reach "Needs you".
@@ -1174,6 +1212,12 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
           gateBModel: gateB.model || null,
         });
       }
+      // Durable v3 "review" step: ends once the verdict is recorded; the "rework" step resumes from it.
+      if (stopAfter === "gate_b_reviewed") {
+        keepWorktree = true;
+        log.info("durable_step_reviewed", { cycle: verifyCycle, passed: false });
+        return { status: "gate_b_rework", issue: issue.number, cycle: verifyCycle };
+      }
 
       log.warn("gate_b_rejected_rework", {
         cycle: verifyCycle,
@@ -1205,6 +1249,7 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
         readOnly: true,
       }).catch(() => null);
       lastReworkPlan = planRes?.ok ? extractFinalJson(planRes.stdout) : null;
+      state.upsertItem(repoFull, issue.number, { gateBLastPlan: lastReworkPlan });
       if (lastReworkPlan) log.info("gate_b_rework_planned", { instances: (lastReworkPlan.instances || []).length, needsOwnerDecision: Boolean(lastReworkPlan.needsOwnerDecision) });
       const reworkPrompt = renderPrompt("fixer", {
         PROJECT_RULES: reworkRules,

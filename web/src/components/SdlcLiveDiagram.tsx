@@ -142,7 +142,7 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace, rules = null, onOpen
       title: "3. Build",
       subtitle: "Impl → Gate A → Bugbot → Fix → Gate B",
       artifact: "Issue pipeline run",
-      summary: "One durable run per claimed issue, in two steps: implement, then verify and publish. A crash re-runs only the current step, and a finished implementation is never repeated.",
+      summary: "One durable run per claimed issue, one step per stage: implement, Gate A, review, rework, publish. A crash re-runs only the current step, and no stage is repeated for the same code (results are sealed to a content hash).",
       whatHappens: [
         "Claim and worktree: the scheduler claims an issue (up to the work-in-progress limit) and starts it in a pre-warmed checkout of main. A branch that has drifted far from main is rebuilt from main first.",
         "Implementer [rw]: the CLI with the best record on the issue's packages implements it (Claude Code, Cursor, Antigravity or Devin, with failover and circuit breakers). The implement step ends once the implementation is recorded; the worktree is kept and checkpointed.",
@@ -680,7 +680,7 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace, rules = null, onOpen
               live: buildLiveIssues.length,
               liveLabel: "building",
               starts: "When an issue is claimed (scheduler, Run Next, deploy fix)",
-              steps: "1. Implement (ends once the implementation is recorded, worktree kept) → 2. Verify & publish (Gate A, fixes, Gate B, PR)",
+              steps: "Implement → Gate A → review → (rework → review)* → publish; each a durable step, Gate B results sealed to the exact content",
               waits: "None: runs straight through",
               ends: "PR opened, blocked with a summary, or waiting for you",
             },

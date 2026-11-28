@@ -6,7 +6,7 @@ import { StateStore } from "./state.mjs";
 
 // Step bodies of the durable workflows (workflows/*.ts). They run in the factory process with full Node access.
 
-import { RetryableError } from "workflow";
+import { RetryableError, getStepMetadata } from "workflow";
 
 // Transient failures (network, GitHub 5xx or rate limits) are retried by the engine with a growing delay; anything
 // else fails the attempt normally (and counts against the step's maxRetries).
@@ -118,11 +118,23 @@ export async function reportAfterMergeStuck(input, stage) {
 
 /** The whole existing pipeline for one issue, with the scheduler's CLI choice; returns its (serializable) result. */
 /** @param {{ repo: string, issue: number, epic: number | null, runtime?: Record<string, string> }} input @param {{ stopAfter?: string | null }} [opts] */
-export async function runIssuePipelineStep(input, { stopAfter = null } = {}) {
-  return asStep(stopAfter === "implemented" ? "implement" : stopAfter === "gate_a_passed" ? "gate A" : "verify and publish", input, () => _runIssuePipelineStep(input, { stopAfter }));
+const STEP_NAMES = { implemented: "implement", gate_a_passed: "gate A", gate_b_reviewed: "review", rework_done: "rework" };
+/**
+ * @param {{ repo: string, issue: number, epic: number | null, runtime?: Record<string, string> }} input
+ * @param {{ stopAfter?: string | null, startCycle?: number, stepName?: string | null }} [opts]
+ */
+export async function runIssuePipelineStep(input, { stopAfter = null, startCycle = 1, stepName = null } = {}) {
+  return asStep(stepName || STEP_NAMES[stopAfter] || "verify and publish", input, () => _runIssuePipelineStep(input, { stopAfter, startCycle }));
 }
 /** @param {{ repo: string, issue: number, epic: number | null, runtime?: Record<string, string> }} input @param {{ stopAfter?: string | null }} [opts] */
-async function _runIssuePipelineStep(input, { stopAfter = null } = {}) {
+async function _runIssuePipelineStep(input, { stopAfter = null, startCycle = 1 } = {}) {
+  // A step delivered again after a crash is an interrupted step (like a graceful stop): a Gate B rework then continues
+  // on its recorded defect list with the fixer's partial edits, instead of starting the gates over.
+  let attempt = 1;
+  try {
+    attempt = Number(getStepMetadata()?.attempt) || 1;
+  } catch {}
+  if (attempt > 1) await withStore((s) => s.upsertItem(input.repo, input.issue, { interruptedAt: new Date().toISOString() }));
   const { config, repoConfig } = contextFor(input.repo);
   Object.assign(config.runtime, input.runtime || {});
   const { fetchSingleIssue } = await import("./github.mjs");
@@ -140,6 +152,7 @@ async function _runIssuePipelineStep(input, { stopAfter = null } = {}) {
       state,
       logger: createLogger({ service: "durable-issue", repo: input.repo, issue: input.issue }),
       stopAfter,
+      startCycle,
     });
     return JSON.parse(JSON.stringify(res ?? {}));
   });

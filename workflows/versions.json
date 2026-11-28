@@ -7,6 +7,10 @@
     "structure": "workflow:issuePipelineWorkflowV2 step:implementStepV2 step:gateAStepV2 step:verifyAndPublishStepV2",
     "fingerprint": "a00a9ea1b09b"
   },
+  "issue-pipeline-v3.ts": {
+    "structure": "workflow:issuePipelineWorkflowV3 step:implementStepV3 step:gateAStepV3 step:reviewStepV3 step:reworkStepV3 step:publishStepV3",
+    "fingerprint": "d1956d494651"
+  },
   "issue-pipeline.ts": {
     "structure": "workflow:issuePipelineWorkflow step:implementStep step:verifyAndPublishStep",
     "fingerprint": "c4979efbb6f4"

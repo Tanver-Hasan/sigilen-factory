@@ -128,6 +128,21 @@ The workflow routes have no authentication of their own, so requests that came t
 refused. A CLI agent run is a process, not a stored conversation, so it cannot be re-attached after a crash; the
 checkpoint the next attempt resumes from plays that role.
 
+### How each step is made durable (the factory's step runtime)
+No durable engine resumes a running agent CLI process (Temporal, Restate, DBOS, Cloudflare Workflows and the Workflow
+SDK all re-run the step that was in flight), so the factory adds an agent-step layer on top of the Workflow SDK:
+
+| Learned from | Pattern | Here |
+|---|---|---|
+| Temporal activities, Cloudflare `step.do` | One step per stage, per-step retries; transient vs fatal errors | v3 pipeline steps; `RetryableError` for network/5xx/rate limits; `maxRetries` per step |
+| Temporal heartbeats with details | A long step saves progress; the retry resumes from it | checkpoints every 5 min and before each stage is recorded; resume from worktree or checkpoint |
+| DBOS / Restate journals | A finished step never runs again | step results in Postgres; Gate A/B results sealed to a content hash |
+| Cloudflare "check before act", Restate `ctx.run` | Side effects safe to repeat | comments deduplicated across restarts; PRs reused; labels idempotent |
+| Restate virtual objects, DBOS workflow IDs | One run per key | start tokens per issue / PR; per-issue leases |
+| Temporal versioning | Code changes never break running runs | `workflows/versions.json` fingerprints; new versions get new names |
+| Postgres World 5.8 | A dead process's step is delivered again | lock renewal, `WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS=30` |
+| eve / Foreman | Validated handoffs, sealed review input | Gate B verdict schema; review of the exact sealed content |
+
 ### Crash recovery and checks
 - **Lock renewal (Workflow SDK 5.8):** a running step renews its queue lock every few seconds; if the factory dies
   mid-step, the step is delivered again within about 45 seconds (`WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS`, 30), and
@@ -135,8 +150,11 @@ checkpoint the next attempt resumes from plays that role.
 - **After a restart** the previous process's queue locks are released, so each interrupted step is delivered again and
   its run continues (durable runs are kept, never cancelled; `FACTORY_DURABLE_CANCEL_ORPHANS=true` is an escape hatch).
   Start-up resume leaves issues a durable run owns to the engine.
-- **The issue pipeline (v2)** has three steps: implement → Gate A (ends once Gate A passes; the draft PR is open) →
-  verify and publish (resumes at Gate B, reusing the Gate A result). A crash re-runs only the current step.
+- **The issue pipeline (v3)** runs one durable step per stage: implement → Gate A → review → (rework → review)* →
+  publish. Every result is sealed to the exact content it was produced on (a content hash of the full diff plus the
+  runtime): Gate A's result, each Gate B verdict, and the final pass. A crash re-runs only the current step, once, and
+  no stage is repeated for the same code (publishing reuses the sealed pass instead of reviewing again). Versions 1
+  and 2 stay bundled for runs started before.
 - **Steps retry by kind:** network, GitHub 5xx and rate-limit errors back off and retry; every step's start, end and
   failure appear on the issue timeline. Comments are never posted twice, even across a restart.
 - **Versioned workflows:** `workflows/versions.json` records each released workflow's structure; a test fails if it
