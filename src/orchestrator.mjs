@@ -725,6 +725,9 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
         worktreePath: wt.worktreePath,
         issueBody: issue.body || "",
         epicBody: epic?.body || "",
+        issueTitle: issue.title || "",
+        stateFile: config.runtime.stateFile,
+        repoFull,
       }).catch(() => ({ markdown: "(Context pack unavailable.)", packages: [], files: [] }));
 
       const issueMeta = extractLessonMetadata(
