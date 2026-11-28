@@ -78,6 +78,7 @@ import { beginAttempt, listAttempts, rankDriversByEvidence, setOutcome, updateAt
 import { raceAttempts } from "./race.mjs";
 import { scanDiffSecurity } from "./security-gate.mjs";
 import { recordReplayCandidate, summarizeTrajectory } from "./replay-candidates.mjs";
+import { failureContext } from "./failure-context.mjs";
 import { readAgentOutputs } from "./logger.mjs";
 import { shepherdOpenPrs } from "./shepherd.mjs";
 import { isTrustedAuthor, sanitizeUntrustedText } from "./untrusted-text.mjs";
@@ -1036,7 +1037,7 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
           ISSUE_NUMBER: issue.number,
           ISSUE_TITLE: issue.title,
           FAILURE_STAGE: `Gate A (${failedStep?.name || "checks"})`,
-          FAILURE_DETAILS: failedStep?.output || "Unknown Gate A failure",
+          FAILURE_DETAILS: failedStep?.output ? `${failedStep.output}${failureContext(failedStep.output) ? `\n\n${failureContext(failedStep.output)}` : ""}` : "Unknown Gate A failure",
           PREVIOUS_ATTEMPTS:
             priorAttempts.length > 0 ? priorAttempts.join("\n") : "(none — first attempt)",
           ISSUE_BODY: issue.body || "",

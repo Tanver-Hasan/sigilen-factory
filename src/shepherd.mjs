@@ -1,3 +1,4 @@
+import { failureContext } from "./failure-context.mjs";
 import { durableReady } from "./durable-flag.mjs";
 import { failureSummary, recordFailure, shouldStop } from "./fingerprints.mjs";
 import fs from "node:fs";
@@ -1100,6 +1101,7 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
                 ? `\n## Reproduced locally\n\`${repro.command}\` fails here too:\n\`\`\`\n${repro.summary}\n\`\`\`\nMake this command pass; it is re-run before your fix is pushed.`
                 : `\n## Local reproduction\n\`${repro.command}\` passes here, so the failure may depend on the CI environment; fix the cause shown in the CI log.`
               : "",
+            failureContext(`${ciLogs || ""}\n${repro.summary || ""}`),
           ].join("\n");
           const prompt = renderPrompt("fixer", {
             PROJECT_RULES: projectRules({ repoConfig, stateFile: config.runtime.stateFile, worktreePath: wt.worktreePath }),
