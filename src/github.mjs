@@ -6,6 +6,7 @@ const ghRead = (args, options) => withRetry(() => runCmdOrThrow("gh", args, opti
 
 const FACTORY_LABEL_SPECS = [
   { name: "factory:queued", color: "0e8a16", description: "Queued for VerifyX software factory" },
+  { name: "unparked", color: "c2e0c6", description: "Brought back from parking: the factory treats it as current work" },
   { name: "deferred", color: "bfd4f2", description: "Owner deferred this issue; the factory leaves it out of the queue" },
   { name: "research-approved", color: "5319e7", description: "Owner approved the research proposal; the factory may write the design document" },
   { name: "factory:in-progress", color: "fbca04", description: "Claimed by a factory worker" },

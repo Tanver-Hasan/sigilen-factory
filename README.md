@@ -204,6 +204,11 @@ Set a **read-only** Cloudflare token (`CLOUDFLARE_READONLY_API_TOKEN` + `CLOUDFL
   The list includes issues labelled on GitHub (not only tracked runs) and issues ready to queue, oldest first, with how
   long each has waited; select several to approve, queue, defer or close them at once. **Show card in Build** jumps to
   the issue's card.
+  Each item opens into a decision card (**Decide**): labels, block reason, rejected fix attempts, open review
+  findings, the description and latest comments; **Summarize & suggest** (a quick read-only model run, cached 30
+  minutes) gives a summary, a recommendation and suggested instructions you can use as your decision; then
+  **Approve & queue** (with your comment), **Approve & run now**, **Defer**, **Park**, **Close issue**, **Discuss in
+  Research & Plan** or **Card in Build**.
   **Discuss** on a decision or blocked item opens a Research & Plan conversation linked to the issue, seeded with
   its status, the reasons fix attempts were rejected, open review findings and recent comments. A decision bar on
   that conversation then acts on what you concluded: **Retry with instructions** (used as the fixer's
@@ -212,6 +217,14 @@ Set a **read-only** Cloudflare token (`CLOUDFLARE_READONLY_API_TOKEN` + `CLOUDFL
 - **Watchdog**: a start-up self-test (GitHub, the queue, git, CLIs; `GET /api/health`, `POST /api/self-test`), an
   alert when work is queued but passes claim nothing, when the same error repeats, and when a pipeline in an active
   step goes quiet for 30 minutes.
+- **Blocked** (Mission Control): every blocked issue on one screen, oldest first, filterable by cause (agent stopped,
+  CI, review findings, Gate A, Gate B, infrastructure, merge conflicts). Each card shows the full reason and why the
+  last fix attempts were not pushed, with all actions on the card: Retry (with or without instructions), Return to
+  queue, Merge anyway (when there is a PR), Discuss, Defer and Close, plus bulk actions.
+- **Parking** (`parking` per repo; VerifyX: `sdk`, `horizon:next`, `horizon:later`): parked issues are left out of
+  "Needs you" (shown in a collapsed "Parked for later" section grouped as SDK, Integrations, Next, Later), the queue,
+  decision reading and triage. **Park** adds `horizon:later`; **Bring back** adds `unparked`. A release rule frees
+  SDK work automatically once no open, unparked `phase-0`..`phase-3` issue remains, and tells you.
 - **Your decisions are read**: on issues labelled `needs-owner-approval`, the coordinator reads your latest comment.
   Approved goes back in the queue, "not approved" or "deferred" gets the `deferred` label (out of the queue), an
   explicit close is closed, and questions stay. Each comment is handled once.

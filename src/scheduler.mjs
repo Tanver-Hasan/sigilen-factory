@@ -107,6 +107,7 @@ export function planBacklog({
   labelsConfig,
   requireQueuedLabel = false,
   activeIssues = [],
+  parkedLabels = [],
 }) {
   const activeAreas = new Set();
   for (const active of activeIssues) {
@@ -138,6 +139,11 @@ export function planBacklog({
 
     if (labelSet.has(labelsConfig.needsApproval)) {
       skipped.push({ issue, reason: "needs_owner_approval" });
+      continue;
+    }
+
+    if (!labelSet.has("unparked") && parkedLabels.some((l) => labelSet.has(l))) {
+      skipped.push({ issue, reason: "parked" });
       continue;
     }
 

@@ -7,6 +7,8 @@ import { closeIssue, commentOnIssue, createIssue, editIssueBody, editIssueLabels
 import { currentMainSha, ensureMainWorktree } from "./main-worktree.mjs";
 import { withDependencies } from "./orchestrator.mjs";
 import { isResearchTask, parseDependencies } from "./scheduler.mjs";
+import { checkParkingRelease, parkedBy, parkedLabelsFor } from "./parking.mjs";
+import { sendFactoryAlert } from "./alerts.mjs";
 
 const ACTIVE_STAGES = new Set(["implementing", "gate_a", "gate_b", "creating_pr", "pr_open", "ready_for_review", "merged", "monitoring_deploy", "blocked", "waiting_dependency"]);
 
@@ -50,8 +52,19 @@ export async function coordinateQueue({ config, repoConfig, state, logger = null
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const store = storeFor(config.runtime.stateFile);
   const labels = config.labels;
+  const parked = parkedLabelsFor(repoConfig, config.runtime.stateFile);
+  // Milestone release (e.g. SDK work once the server-build phases are done): tell the owner once.
+  if (repoConfig.parking?.releaseWhen && api.fetchOpenIssues) {
+    const open = await api.fetchOpenIssues(repoConfig.owner, repoConfig.name, 500).catch(() => null);
+    const released = open ? checkParkingRelease({ repoConfig, stateFile: config.runtime.stateFile, openIssues: open }) : [];
+    if (released.length) {
+      const count = open.filter((i) => (i.labels || []).some((l) => released.includes(l))).length;
+      logger?.info?.("parking_released", { repo: repoFull, labels: released, issues: count });
+      await sendFactoryAlert({ event: "parking_released", title: "Parked work released", detail: `The ${(repoConfig.parking.releaseWhen.phaseLabels || []).join(", ")} work is done: ${count} issue(s) labelled ${released.join(", ")} are now in Needs you.` }).catch(() => {});
+    }
+  }
   // The owner's answers on waiting issues first (cheap): approved -> queue, deferred -> out, closed -> closed.
-  const decided = await readOwnerDecisions({ config, repoConfig, store, agent, api, logger, state }).catch(() => []);
+  const decided = await readOwnerDecisions({ config, repoConfig, store, agent, api, logger, state, parked: parkedLabelsFor(repoConfig, config.runtime.stateFile) }).catch(() => []);
   const queued = await api.fetchOpenIssuesByLabel(repoConfig.owner, repoConfig.name, labels.queued);
   // Nothing changed since the last run (same queue, same main, under 6 hours ago): skip the model work.
   const queueSig = queued.map((i) => `${i.number}:${i.updatedAt || ""}`).sort().join("|");
@@ -67,6 +80,7 @@ export async function coordinateQueue({ config, repoConfig, state, logger = null
     .filter((i) => {
       const names = (i.labels || []).map((l) => (typeof l === "string" ? l : l.name));
       if ([labels.inProgress, labels.blocked, labels.needsApproval, labels.readyForReview, "epic"].some((l) => names.includes(l))) return false;
+      if (parkedBy(names, parked)) return false;
       if (busy.has(i.number)) return false;
       const prev = store.data.issues[`${repoFull}#${i.number}`];
       if (!prev) return true;
@@ -211,7 +225,7 @@ export async function coordinateQueue({ config, repoConfig, state, logger = null
       const t = store.data.issues[`${repoFull}#${n}`]?.triagedAt;
       return t && Date.now() - Date.parse(t) < 7 * 86_400_000;
     };
-    const batch = open.filter((i) => !(i.labels || []).some((l) => skipLabels.has(l)) && !fresh(i.number)).slice(0, Number(process.env.FACTORY_TRIAGE_BATCH) || 3);
+    const batch = open.filter((i) => !(i.labels || []).some((l) => skipLabels.has(l)) && !parkedBy(i.labels || [], parked) && !fresh(i.number)).slice(0, Number(process.env.FACTORY_TRIAGE_BATCH) || 3);
     if (batch.length) {
       const tres = await agent({
         config, state, logger, role: "verifier", tier: "fast", readOnly: true, worktreePath: main.path, baseRepoPath: main.basePath,
@@ -256,7 +270,7 @@ const FACTORY_COMMENT = /^(<!-- factory|### (Factory|Claimed|Auto-Clarified|Coor
  * Read the owner's answers on issues waiting for them: the latest human (non-factory) comment is classified
  * as approve, defer, close or question, and applied. Each comment is handled once.
  */
-export async function readOwnerDecisions({ config, repoConfig, store, agent, api, logger = null, state = null, limit = 8 }) {
+export async function readOwnerDecisions({ config, repoConfig, store, agent, api, logger = null, state = null, limit = 8, parked = [] }) {
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const labels = config.labels;
   const waiting = await api.fetchOpenIssuesByLabel(repoConfig.owner, repoConfig.name, labels.needsApproval);
@@ -264,6 +278,7 @@ export async function readOwnerDecisions({ config, repoConfig, store, agent, api
   const batch = [];
   for (const issue of waiting) {
     if (batch.length >= limit) break;
+    if (parkedBy(issue.labels || [], parked)) continue;
     const comments = (await api.fetchIssueComments(repoConfig.owner, repoConfig.name, issue.number, 10).catch(() => [])) || [];
     const owner = [...comments].reverse().find((x) => x.body?.trim() && !FACTORY_COMMENT.test(x.body.trim()));
     if (!owner || seen[`${repoFull}#${issue.number}`] === owner.createdAt) continue;

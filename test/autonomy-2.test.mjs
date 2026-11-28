@@ -223,3 +223,24 @@ test("Needs you clears what was acted on: deferred or redesigning items, resolve
   assert.deepEqual(w.status().active, [], "the pipeline finished, so nothing is active");
   assert.ok(w.status().alerts.length >= 2, "history is kept, just not shown as needing you");
 });
+
+test("the Blocked screen lists blocked runs and GitHub-only blocked issues by cause, oldest first", async () => {
+  const { buildBlockedList, blockCause } = await import("../src/ops.mjs");
+  assert.equal(blockCause("The implementer was stopped because there were no new changes"), "agent stopped");
+  assert.equal(blockCause("Factory PR #1258 exceeded PR Pilot fix retries (3): CI failed (Verify / Checks: FAILURE)."), "CI");
+  assert.equal(blockCause("3 unresolved review item(s)"), "review findings");
+  const now = Date.parse("2026-11-28T00:00:00Z");
+  const list = buildBlockedList({
+    now,
+    items: [
+      { issueNumber: 1146, stage: "blocked", reason: "Every implementer CLI failed (last: cursor, exit 124).", updatedAt: "2026-11-27T00:03:00Z", fixRejections: ["21:05 UTC: Gate B rejected the fix"] },
+      { issueNumber: 1261, stage: "blocked", reason: "3 unresolved review item(s)", prNumber: 1261, updatedAt: "2026-11-20T00:00:00Z" },
+      { issueNumber: 7, stage: "blocked", reason: "x", deferred: true },
+      { issueNumber: 8, stage: "pr_open" },
+    ],
+    labelledIssues: [{ number: 538, title: "Old", updatedAt: "2026-11-01T00:00:00Z" }, { number: 1146, title: "dup" }],
+  });
+  assert.deepEqual(list.entries.map((e) => e.issue), [538, 1261, 1146], "oldest first; deferred and non-blocked excluded; no duplicates");
+  assert.deepEqual(list.causes, { other: 1, "review findings": 1, "agent stopped": 1 });
+  assert.deepEqual(list.entries[2].rejections, ["21:05 UTC: Gate B rejected the fix"]);
+});

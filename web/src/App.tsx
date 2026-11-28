@@ -4,6 +4,7 @@ import { flushSync } from "react-dom";
 import { ConversationList } from "./components/ConversationList";
 import { CoordinatorBar } from "./components/CoordinatorBar";
 import { DecisionBar, type LinkedIssue } from "./components/DecisionBar";
+import { BlockedView } from "./components/BlockedView";
 import { InboxView } from "./components/InboxView";
 import { RulesView } from "./components/RulesView";
 import { EvalQualityPanel } from "./components/EvalQualityPanel";
@@ -23,6 +24,7 @@ import {
   RefreshCw,
   Send,
   ShieldAlert,
+  Ban,
   Sparkles,
   Terminal,
   Trash2,
@@ -37,7 +39,7 @@ import { ReadableDetails } from "./components/ReadableDetails";
 import { SecurityCenterView } from "./components/SecurityCenterView";
 import { getModelContextWindow } from "./components/model-meta";
 
-type ViewId = "overview" | "backlog" | "agents" | "planner" | "sdlc" | "security" | "subscriptions" | "shell" | "capabilities" | "rules" | "inbox";
+type ViewId = "overview" | "backlog" | "agents" | "planner" | "sdlc" | "security" | "subscriptions" | "shell" | "capabilities" | "rules" | "inbox" | "blocked";
 
 interface EpicSummary {
   number: number;
@@ -444,6 +446,22 @@ export function App() {
   const [plannerBusy, setPlannerBusy] = useState(false);
   const [plannerMode, setPlannerMode] = useState<"deep" | "quick">("deep");
   const [plannerLinkedIssue, setPlannerLinkedIssue] = useState<LinkedIssue | null>(null);
+  // "Discuss" from Needs you or Blocked: a Research & Plan conversation linked to the issue, seeded with context.
+  const startDiscussion = async (issue: number) => {
+    const res = await fetch(`/api/inbox/${issue}/discuss`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ repo }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      flash(data.error || "Could not start the discussion");
+      return;
+    }
+    changeView("planner");
+    await loadPlannerChat();
+    void sendPlannerMessage(data.seedMessage);
+  };
   // "Show card in Build" from Needs you: scroll to and highlight that issue's card.
   const [focusIssue, setFocusIssue] = useState<number | null>(null);
   useEffect(() => {
@@ -1178,6 +1196,12 @@ export function App() {
     { id: "capabilities", label: "Skills & MCP", icon: Wrench, count: (status?.skills?.length ?? 0) + (status?.mcp?.length ?? 0) },
     { id: "rules", label: "Rules", icon: BookCheck, count: status?.rulesPending ?? 0 },
     { id: "inbox", label: "Needs you", icon: BookCheck, count: status?.inboxCount ?? 0 },
+    {
+      id: "blocked",
+      label: "Blocked",
+      icon: Ban,
+      count: (status?.items || []).filter((it) => it.stage === "blocked" && !(it as { deferred?: boolean }).deferred).length,
+    },
   ] as const;
   const logIssues = Array.from(
     new Set(logs.map((l) => (l.issue != null ? String(l.issue) : null)).filter((x): x is string => Boolean(x)))
@@ -3941,20 +3965,19 @@ export function App() {
                 if (issue) setFocusIssue(issue);
                 changeView(v);
               }}
-              onDiscuss={async (issue) => {
-                const res = await fetch(`/api/inbox/${issue}/discuss`, {
-                  method: "POST",
-                  headers: { "content-type": "application/json" },
-                  body: JSON.stringify({ repo }),
-                });
-                const data = await res.json().catch(() => ({}));
-                if (!res.ok) {
-                  flash(data.error || "Could not start the discussion");
-                  return;
-                }
-                changeView("planner");
-                await loadPlannerChat();
-                void sendPlannerMessage(data.seedMessage);
+              onDiscuss={(issue) => void startDiscussion(issue)}
+              flash={flash}
+            />
+          )}
+          {view === "blocked" && (
+            <BlockedView
+              repo={repo}
+              repoFull={repoFull}
+              flash={flash}
+              onDiscuss={(issue) => void startDiscussion(issue)}
+              onShowCard={(issue) => {
+                setFocusIssue(issue);
+                changeView("backlog");
               }}
             />
           )}

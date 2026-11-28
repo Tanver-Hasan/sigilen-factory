@@ -175,6 +175,30 @@
           "maxFiles": 8,
           "maxLines": 300
         }
+      },
+      "parking": {
+        "labels": [
+          "sdk",
+          "horizon:next",
+          "horizon:later"
+        ],
+        "groups": {
+          "sdk": "SDK",
+          "integrations": "Integrations",
+          "horizon:next": "Next",
+          "horizon:later": "Later"
+        },
+        "releaseWhen": {
+          "phaseLabels": [
+            "phase-0",
+            "phase-1",
+            "phase-2",
+            "phase-3"
+          ],
+          "release": [
+            "sdk"
+          ]
+        }
       }
     },
     "verifyx-agentd": {

@@ -170,12 +170,24 @@ export async function checkCredentials({ run = runCmd, fetchImpl = fetch, env = 
 }
 
 /** Everything that needs the owner, in one list (Mission Control "Needs you" and the daily digest). */
-/** @param {{ items?: any[], rulesPending?: number, coordinator?: any, credentials?: any, watchdog?: any, selfTest?: any, waitingIssues?: any[], readyToQueue?: any[], now?: number }} params */
-export function buildInbox({ items = [], rulesPending = 0, coordinator = null, credentials = null, watchdog = null, selfTest = null, waitingIssues = [], readyToQueue = [], now = Date.now() }) {
+/** @param {{ items?: any[], rulesPending?: number, coordinator?: any, credentials?: any, watchdog?: any, selfTest?: any, waitingIssues?: any[], readyToQueue?: any[], now?: number, parkedLabels?: string[], parkGroup?: Function | null }} params */
+export function buildInbox({ items = [], rulesPending = 0, coordinator = null, credentials = null, watchdog = null, selfTest = null, waitingIssues = [], readyToQueue = [], now = Date.now(), parkedLabels = [], parkGroup = null }) {
   const entries = [];
   const ageDays = (iso) => (Number.isFinite(Date.parse(iso || "")) ? Math.floor((now - Date.parse(iso)) / 86_400_000) : null);
   const tracked = new Set();
   const hidden = new Set(items.filter((it) => it.deferred || it.redesigning).map((it) => it.issueNumber));
+  // Parked on purpose (e.g. SDK work for later): listed separately, not counted as waiting on you now.
+  const labelsOf = new Map(waitingIssues.map((w) => [w.number, w.labels || []]));
+  for (const it of items) if (it.labels && !labelsOf.has(it.issueNumber)) labelsOf.set(it.issueNumber, it.labels);
+  const parkedGroups = {};
+  for (const [n, labels] of labelsOf) {
+    const by = parkedLabels.find((l) => labels.includes(l));
+    if (!by || labels.includes("unparked") || hidden.has(n)) continue;
+    const w = waitingIssues.find((x) => x.number === n) || items.find((x) => x.issueNumber === n) || {};
+    const group = parkGroup ? parkGroup(labels) : by;
+    (parkedGroups[group] ||= []).push({ issue: n, title: w.title || "", parkedBy: by });
+    hidden.add(n);
+  }
   for (const it of items) {
     if (hidden.has(it.issueNumber)) continue;
     const age = ageDays(it.updatedAt);
@@ -198,7 +210,8 @@ export function buildInbox({ items = [], rulesPending = 0, coordinator = null, c
   for (const w of credentials?.warnings || []) entries.push({ kind: "credentials", detail: `${w.name}: ${w.detail}` });
   for (const a of watchdog?.active || []) entries.push({ kind: "watchdog", detail: `${a.title}: ${a.detail}` });
   for (const c of (selfTest?.checks || []).filter((x) => !x.ok)) entries.push({ kind: "self_test", detail: `${c.name}: ${c.detail}` });
-  return { total: entries.length, entries };
+  const groups = Object.entries(parkedGroups).map(([name, list]) => ({ name, items: list.sort((a, b) => a.issue - b.issue) }));
+  return { total: entries.length, entries, parked: { total: groups.reduce((n, g) => n + g.items.length, 0), groups } };
 }
 
 export function digestText(inbox) {
@@ -219,8 +232,7 @@ export function weeklyReport({ attempts = [], items = [], now = Date.now() }) {
     .filter((m) => Number.isFinite(m) && m >= 0)
     .sort((x, y) => x - y);
   const median = leads.length ? leads[Math.floor(leads.length / 2)] : null;
-  const cause = (r) =>
-    /stopped because|timed out|exit (?:124|143)/i.test(r) ? "agent stopped" : /\bCI\b/.test(r) ? "CI" : /review item|finding/i.test(r) ? "review findings" : /Gate A|gate-integrity|change-size/i.test(r) ? "Gate A" : /Verifier|Gate B/i.test(r) ? "Gate B" : /Infrastructure|not found|logged in/i.test(r) ? "infrastructure" : "other";
+  const cause = blockCause;
   const blocked = items.filter((it) => it.stage === "blocked");
   const causes = {};
   for (const it of blocked) causes[cause(String(it.reason || ""))] = (causes[cause(String(it.reason || ""))] || 0) + 1;
@@ -232,5 +244,91 @@ export function weeklyReport({ attempts = [], items = [], now = Date.now() }) {
     blocked: blocked.length,
     causes,
     text: `Last 7 days: ${merged.length} PR(s) merged${merged.length ? `, ${Math.round((100 * firstTry.length) / merged.length)}% on the first try` : ""}${median === null ? "" : `, median claim-to-merge ${Math.round(median / 6) / 10} h`}. Blocked now: ${blocked.length}${top ? ` (${top})` : ""}.`,
+  };
+}
+
+/** Why an issue is blocked, in one of a few plain categories (filters on the Blocked screen, weekly report). */
+export function blockCause(reason) {
+  const r = String(reason || "");
+  if (/stopped because|timed out|exit (?:124|143)|Every implementer CLI failed/i.test(r)) return "agent stopped";
+  if (/\bCI\b|Verify \/ Checks|checks failing/.test(r)) return "CI";
+  if (/review item|finding|Bugbot|Devin Review/i.test(r)) return "review findings";
+  if (/Gate A|gate-integrity|change-size|research-owned/i.test(r)) return "Gate A";
+  if (/Verifier|Gate B|criterion/i.test(r)) return "Gate B";
+  if (/Infrastructure|not found|logged in|docker|rate-limited/i.test(r)) return "infrastructure";
+  if (/conflict/i.test(r)) return "merge conflicts";
+  return "other";
+}
+
+/** Blocked issues for the Blocked screen: tracked runs plus issues only labelled on GitHub, oldest first. */
+/** @param {{ items?: any[], labelledIssues?: any[], now?: number }} params */
+export function buildBlockedList({ items = [], labelledIssues = [], now = Date.now() }) {
+  const age = (iso) => (Number.isFinite(Date.parse(iso || "")) ? Math.floor((now - Date.parse(iso)) / 86_400_000) : null);
+  const blocked = items.filter((it) => it.stage === "blocked" && !it.deferred);
+  const tracked = new Set(blocked.map((it) => it.issueNumber));
+  const entries = [
+    ...blocked.map((it) => ({
+      issue: it.issueNumber,
+      title: it.title || "",
+      pr: it.prNumber ?? null,
+      prUrl: it.prUrl ?? null,
+      reason: String(it.reason || "Blocked"),
+      cause: blockCause(it.reason),
+      rejections: it.fixRejections || [],
+      escalated: Boolean(it.escalated),
+      ageDays: age(it.updatedAt),
+      tracked: true,
+    })),
+    ...labelledIssues
+      .filter((i) => !tracked.has(i.number))
+      .map((i) => ({ issue: i.number, title: i.title || "", pr: null, prUrl: null, reason: "Labelled factory:blocked on GitHub (the factory has no record of the run).", cause: "other", rejections: [], escalated: false, ageDays: age(i.updatedAt), tracked: false })),
+  ].sort((a, b) => (b.ageDays ?? -1) - (a.ageDays ?? -1));
+  const causes = {};
+  for (const e of entries) causes[e.cause] = (causes[e.cause] || 0) + 1;
+  return { total: entries.length, causes, entries };
+}
+
+const clip = (t, n) => String(t || "").replace(/<[^>]*>/g, "").replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim().slice(0, n);
+
+/** Everything the owner needs to decide on one issue: description, labels, recent comments, block reason, findings. */
+/** @param {{ issue?: any, comments?: any[], item?: any, pr?: any }} params */
+export function buildIssueContext({ issue = null, comments = [], item = {}, pr = null }) {
+  const findings = (pr?.reviewThreads?.nodes || [])
+    .filter((t) => !t.isResolved)
+    .map((t) => ({ where: `${t.path || "?"}${t.line ? `:${t.line}` : ""}`, text: clip(t.comments?.nodes?.[0]?.body, 400) }));
+  const ctx = {
+    title: issue?.title || item?.title || "",
+    labels: (issue?.labels || []).map((l) => (typeof l === "string" ? l : l?.name)).filter(Boolean),
+    body: clip(issue?.body, 1800),
+    comments: comments.slice(-3).map((c) => ({ author: c.author || "", at: c.createdAt || "", body: clip(c.body, 600) })),
+    stage: item?.stage || null,
+    reason: clip(item?.reason, 900),
+    rejections: item?.fixRejections || [],
+    pr: item?.prNumber ?? null,
+    findings,
+  };
+  const md = [
+    `**#${issue?.number ?? ""} ${ctx.title}**${ctx.labels.length ? ` (labels: ${ctx.labels.join(", ")})` : ""}`,
+    ctx.stage ? `Factory status: ${String(ctx.stage).replaceAll("_", " ")}${ctx.reason ? ` — ${ctx.reason}` : ""}` : "",
+    ctx.pr ? `PR: #${ctx.pr}` : "",
+    ctx.rejections.length ? `Why the last fix attempts were not pushed:\n${ctx.rejections.map((r) => `- ${r}`).join("\n")}` : "",
+    findings.length ? `Open review findings:\n${findings.map((f) => `- ${f.where}: ${f.text}`).join("\n")}` : "",
+    ctx.comments.length ? `Latest comments:\n${ctx.comments.map((c) => `> (${c.at.slice(0, 10)}) ${c.body.replace(/\n/g, "\n> ")}`).join("\n\n")}` : "",
+    `Description:\n${ctx.body || "(empty)"}`,
+  ].filter(Boolean);
+  return { ...ctx, markdown: md.join("\n\n") };
+}
+
+const RECOMMENDATIONS = new Set(["approve", "retry", "defer", "park", "close", "redesign", "discuss"]);
+
+/** Normalise the suggestion model's answer for the UI. */
+export function parseSuggestion(json) {
+  const rec = String(json?.recommendation || "").toLowerCase().trim();
+  return {
+    summary: clip(json?.summary, 1200),
+    recommendation: RECOMMENDATIONS.has(rec) ? rec : "discuss",
+    reason: clip(json?.reason, 600),
+    suggestedInstructions: clip(json?.suggested_instructions, 2500),
+    questions: (Array.isArray(json?.questions) ? json.questions : []).map((q) => clip(q, 300)).filter(Boolean).slice(0, 5),
   };
 }

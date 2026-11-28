@@ -1,3 +1,4 @@
+import { parkedLabelsFor } from "./parking.mjs";
 import { deleteCheckpoint, restoreCheckpoint, saveCheckpoint } from "./checkpoint.mjs";
 import { runCmdOrThrow } from "./exec.mjs";
 import { countRules, postBugbotStatus, projectRules, semgrepRuleCount } from "./project-rules.mjs";
@@ -89,6 +90,7 @@ export async function loadBacklogPlan({
   requireQueuedLabel,
   activeIssues = [],
   state = null,
+  parkedLabels = [],
 }) {
   let epic = null;
   let issues = [];
@@ -121,6 +123,7 @@ export async function loadBacklogPlan({
   const combinedActive = [...inProgressIssues, ...activeIssues];
 
   const plan = planBacklog({
+    parkedLabels,
     issues,
     issueStates,
     labelsConfig: config.labels,
@@ -1668,6 +1671,7 @@ export async function runFactoryPass({
       requireQueuedLabel,
       activeIssues: [...activeIssues, ...inFlightPrIssues],
       state,
+      parkedLabels: parkedLabelsFor(repoConfig, config?.runtime?.stateFile),
     });
     const deferredIssueNumbers = new Set(
       (state.listItems?.() || [])

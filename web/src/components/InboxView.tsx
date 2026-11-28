@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { InboxCard } from "./InboxCard";
 
 interface InboxEntry {
   kind: "decision" | "blocked" | "ready" | "rules" | "coordinator" | "credentials" | "watchdog" | "self_test";
@@ -27,12 +28,18 @@ export function InboxView({
   repoFull,
   onOpen,
   onDiscuss,
+  flash,
 }: {
   repoFull: string;
   onOpen: (view: "backlog" | "rules", issue?: number) => void;
   onDiscuss: (issue: number) => void;
+  flash?: (message: string) => void;
 }) {
-  const [data, setData] = useState<{ total: number; entries: InboxEntry[] } | null>(null);
+  const [data, setData] = useState<{
+    total: number;
+    entries: InboxEntry[];
+    parked?: { total: number; groups: Array<{ name: string; items: Array<{ issue: number; title: string; parkedBy: string }> }> };
+  } | null>(null);
   const [error, setError] = useState("");
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [bulkBusy, setBulkBusy] = useState(false);
@@ -44,7 +51,12 @@ export function InboxView({
       else next.add(n);
       return next;
     });
-  const bulk = async (action: "approve" | "defer" | "close" | "queue") => {
+  const one = async (issue: number, action: "park" | "unpark") => {
+    const res = await fetch("/api/inbox/bulk", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ repo: repoFull, issues: [issue], action }) });
+    if (!res.ok) setError((await res.json().catch(() => ({}))).error || `HTTP ${res.status}`);
+    setReloadKey((k) => k + 1);
+  };
+  const bulk = async (action: "approve" | "defer" | "close" | "queue" | "park") => {
     setBulkBusy(true);
     try {
       const res = await fetch("/api/inbox/bulk", {
@@ -106,6 +118,9 @@ export function InboxView({
           <button type="button" className="btn" disabled={bulkBusy} onClick={() => void bulk("defer")}>
             Defer
           </button>
+          <button type="button" className="btn" disabled={bulkBusy} onClick={() => void bulk("park")} title="Leave for later (adds horizon:later)">
+            Park
+          </button>
           <button type="button" className="btn btn-danger" disabled={bulkBusy} onClick={() => void bulk("close")}>
             Close
           </button>
@@ -115,7 +130,22 @@ export function InboxView({
         </div>
       )}
       <ul className="mt-3 space-y-2">
-        {data?.entries.map((e, i) => (
+        {data?.entries.map((e, i) =>
+          e.issue && ["decision", "blocked", "ready"].includes(e.kind) ? (
+            <InboxCard
+              key={`${e.kind}-${e.issue}`}
+              entry={{ ...e, issue: e.issue }}
+              repoFull={repoFull}
+              selected={selected.has(e.issue)}
+              onToggleSelect={() => toggle(e.issue as number)}
+              onDiscuss={onDiscuss}
+              onShowCard={(n) => onOpen("backlog", n)}
+              onDone={(message) => {
+                flash?.(message);
+                setReloadKey((k) => k + 1);
+              }}
+            />
+          ) : (
           <li key={`${e.kind}-${e.issue ?? i}`} className="rounded-xl border border-white/[0.07] bg-white/[0.02] px-3 py-2.5 text-[12px]">
             <div className="flex flex-wrap items-center gap-2">
               {e.issue && ["decision", "blocked", "ready"].includes(e.kind) ? (
@@ -153,6 +183,11 @@ export function InboxView({
                   </button>
                 </span>
               ) : null}
+              {e.kind === "decision" && e.issue ? (
+                <button type="button" className="btn" onClick={() => void one(e.issue as number, "park")} title="Leave for later (adds horizon:later)">
+                  Park
+                </button>
+              ) : null}
               {e.kind === "rules" && (
                 <button type="button" className="btn ml-auto" onClick={() => onOpen("rules")}>
                   Open Rules
@@ -163,6 +198,33 @@ export function InboxView({
           </li>
         ))}
       </ul>
+      {(data?.parked?.total ?? 0) > 0 && (
+        <details className="mt-4 rounded-xl border border-white/[0.07] bg-white/[0.02] p-3">
+          <summary className="cursor-pointer text-[12px] font-semibold text-slate-300">
+            Parked for later ({data!.parked!.total}): not counted, not queued, not asked about until you bring them back or their milestone is done
+          </summary>
+          {data!.parked!.groups.map((g) => (
+            <div key={g.name} className="mt-3">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                {g.name} ({g.items.length})
+              </div>
+              <ul className="mt-1 space-y-1">
+                {g.items.map((p) => (
+                  <li key={p.issue} className="flex flex-wrap items-center gap-2 text-[12px]">
+                    <a href={`https://github.com/${repoFull}/issues/${p.issue}`} target="_blank" rel="noreferrer" className="text-slate-200 hover:underline">
+                      #{p.issue} {p.title}
+                    </a>
+                    <span className="text-[11px] text-slate-500">({p.parkedBy})</span>
+                    <button type="button" className="btn ml-auto" onClick={() => void one(p.issue, "unpark")} title="Treat as current work (adds unparked)">
+                      Bring back
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ))}
+        </details>
+      )}
     </section>
   );
 }
