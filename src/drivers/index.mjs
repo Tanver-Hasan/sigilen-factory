@@ -1,7 +1,8 @@
 import { runCmd as runGitCmd } from "../exec.mjs";
 import { extractFinalJson } from "../gates.mjs";
 
-const AUTH_FAILURE = /not logged in|please (?:log ?in|sign in|authenticate)|login required|authentication (?:required|failed)|unauthori[sz]ed|invalid api key|session expired/i;
+// CLI login failures only — never bare "unauthorized" (prompts/code say "unauthorized changes").
+const AUTH_FAILURE = /not logged in|please (?:log ?in|sign in)|please run[^\n]{0,80}(?:log ?in|login)|login required|authentication (?:required|failed)|authentication_error|invalid(?:\s+|[_-])api(?:\s+|[_-])key|invalid x-api-key|session expired/i;
 import { recordAgentRun, saveTranscript, transcriptsDir } from "../evals.mjs";
 import { buildAntigravityInvocation } from "./antigravity.mjs";
 import { buildClaudeInvocation } from "./claude.mjs";
@@ -43,9 +44,59 @@ const AUTH_OR_CREDIT_PATTERNS = [
   /invalid x-api-key/i,
   /not logged in/i,
   /please run[^\n]*login/i,
-  /unauthorized/i,
+  // Avoid bare "unauthorized" — verifier prompts and threat-model text use that word.
+  /unauthorized(?::|\s+(?:request|access|user|client)|\s*\(|$)/i,
   /\b401\b/,
 ];
+
+/**
+ * Mid-stream auth abort must ignore prompt/assistant/tool JSON — those often quote
+ * "unauthorized" from verifier.md / AGENTS.md and were killing healthy Cursor runs.
+ * @param {string} line
+ */
+export function streamLineIsCliAuthFailure(line) {
+  const raw = String(line || "");
+  if (!raw.trim()) return false;
+  let evt;
+  try {
+    evt = JSON.parse(raw);
+  } catch {
+    return AUTH_FAILURE.test(raw);
+  }
+  if (!evt || typeof evt !== "object") return AUTH_FAILURE.test(raw);
+  const type = String(evt.type || evt.event || "").toLowerCase();
+  // Content / progress / tool I/O: never treat as CLI auth loss.
+  if (
+    type === "user" ||
+    type === "assistant" ||
+    type === "thinking" ||
+    type === "tool_call" ||
+    type === "tool_result" ||
+    type === "step_update" ||
+    type === "rate_limit_event"
+  ) {
+    return false;
+  }
+  if (type === "system" && !/error|auth|login/i.test(String(evt.subtype || evt.message || ""))) {
+    return false;
+  }
+  const isErrorish =
+    type === "error" ||
+    type === "result" ||
+    evt.is_error === true ||
+    (type === "system" && /error|auth|login/i.test(String(evt.subtype || evt.message || "")));
+  if (!isErrorish) return false;
+  const hay = [
+    evt.result,
+    evt.error,
+    evt.message,
+    evt.subtype,
+    typeof evt.error === "object" ? JSON.stringify(evt.error) : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+  return AUTH_FAILURE.test(hay) || AUTH_FAILURE.test(raw.slice(0, 800));
+}
 
 export function isRateLimitError(result) {
   if (!result || result.code === 0) return false;
@@ -430,7 +481,7 @@ export async function invokeAgent(params) {
                 resetIdleTimer();
               }
               noteProgressLine(line);
-              if (!stopReason && AUTH_FAILURE.test(line)) {
+              if (!stopReason && streamLineIsCliAuthFailure(line)) {
                 stopReason = "auth";
                 logger?.warn?.("driver_auth_failure", { driver: driverName, role });
                 abortController.abort();

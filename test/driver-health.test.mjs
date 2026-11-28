@@ -4,8 +4,59 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { loadConfig } from "../src/config.mjs";
-import { invokeAgent } from "../src/drivers/index.mjs";
+import { invokeAgent, streamLineIsCliAuthFailure } from "../src/drivers/index.mjs";
 import { StateStore } from "../src/state.mjs";
+
+test("stream auth detector ignores verifier prompt text that says unauthorized", () => {
+  const promptEcho = JSON.stringify({
+    type: "assistant",
+    message: { content: [{ type: "text", text: "No unauthorized crypto changes, new dependencies, or weakened CI baselines." }] },
+  });
+  assert.equal(streamLineIsCliAuthFailure(promptEcho), false);
+  assert.equal(
+    streamLineIsCliAuthFailure(JSON.stringify({ type: "user", message: { content: [{ type: "text", text: "login required for deploy" }] } })),
+    false,
+  );
+  assert.equal(streamLineIsCliAuthFailure("Error: not logged in. Please run /login."), true);
+  assert.equal(
+    streamLineIsCliAuthFailure(JSON.stringify({ type: "result", is_error: true, result: "Error: not logged in" })),
+    true,
+  );
+});
+
+test("streaming a verifier prompt with 'unauthorized' does not auth-fail a healthy CLI", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vf-auth-fp-"));
+  const state = new StateStore(path.join(dir, "state.json"));
+  try {
+    const config = loadConfig();
+    config.runtime.implementerDriver = "cursor";
+    config.runtime.implementerFailover = "claude";
+    const res = await invokeAgent({
+      config,
+      state,
+      role: "verifier",
+      prompt: "x",
+      worktreePath: dir,
+      baseRepoPath: dir,
+      sandboxRunner: async ({ onStdoutLine }) => {
+        onStdoutLine?.(
+          JSON.stringify({
+            type: "assistant",
+            message: {
+              content: [{ type: "text", text: "- No unauthorized crypto changes, new dependencies, or weakened CI baselines." }],
+            },
+          }),
+        );
+        return { code: 0, stdout: '```json\n{"verdict":"PASS"}\n```', stderr: "" };
+      },
+    });
+    assert.equal(res.ok, true);
+    assert.notEqual(state.data.driverHealth?.cursor?.status, "auth_error");
+  } finally {
+    state.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("#1231: an unhealthy CLI goes last, so the one healthy CLI gets the work first", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vf-health-"));
