@@ -71,8 +71,8 @@ export function createWatchdog({ alert = async () => {}, now = () => Date.now(),
 }
 
 /** Start-up self-test: GitHub access, the queue query, git access to the repo, and each configured CLI. */
-/** @param {{ repoConfig: any, queuedLabel?: string, clis?: string[], run?: Function, fetchQueue?: Function | null }} params */
-export async function runSelfTest({ repoConfig, queuedLabel, clis = [], run = runCmd, fetchQueue = null }) {
+/** @param {{ repoConfig: any, queuedLabel?: string, clis?: string[], run?: Function, fetchQueue?: Function | null, workerImage?: string | null, imageClis?: string[] }} params */
+export async function runSelfTest({ repoConfig, queuedLabel, clis = [], run = runCmd, fetchQueue = null, workerImage = null, imageClis = [] }) {
   const checks = [];
   const check = async (name, fn) => {
     try {
@@ -91,6 +91,16 @@ export async function runSelfTest({ repoConfig, queuedLabel, clis = [], run = ru
   if (fetchQueue) await check("queue", async () => `${(await fetchQueue(repoConfig.owner, repoConfig.name, queuedLabel)).length} queued`);
   await check("git", () => ok("git", ["ls-remote", "--heads", `https://github.com/${repoConfig.owner}/${repoConfig.name}.git`, repoConfig.defaultBranch || "main"]));
   for (const cli of clis) await check(`cli:${cli}`, () => ok(cli, ["--version"]));
+  // Docker mode: the agents run inside the worker image, so check the CLIs there.
+  if (workerImage && imageClis.length) {
+    await check("worker-image", async () => {
+      const res = await run("docker", ["run", "--rm", "--entrypoint", "sh", workerImage, "-c", imageClis.map((b) => `command -v ${b} >/dev/null 2>&1 || echo missing:${b}`).join("; ")], { timeoutMs: 120_000 });
+      if (res.code !== 0) throw new Error((res.stderr || `docker exit ${res.code}`).trim().slice(0, 200));
+      const missing = [...String(res.stdout || "").matchAll(/missing:(\S+)/g)].map((m) => m[1]);
+      if (missing.length) throw new Error(`missing in ${workerImage}: ${missing.join(", ")}`);
+      return `${imageClis.join(", ")} present`;
+    });
+  }
   return { at: new Date().toISOString(), ok: checks.every((c) => c.ok), checks };
 }
 
@@ -149,13 +159,27 @@ export async function checkCredentials({ run = runCmd, fetchImpl = fetch, env = 
 }
 
 /** Everything that needs the owner, in one list (Mission Control "Needs you" and the daily digest). */
-/** @param {{ items?: any[], rulesPending?: number, coordinator?: any, credentials?: any, watchdog?: any, selfTest?: any }} params */
-export function buildInbox({ items = [], rulesPending = 0, coordinator = null, credentials = null, watchdog = null, selfTest = null }) {
+/** @param {{ items?: any[], rulesPending?: number, coordinator?: any, credentials?: any, watchdog?: any, selfTest?: any, waitingIssues?: any[], readyToQueue?: any[], now?: number }} params */
+export function buildInbox({ items = [], rulesPending = 0, coordinator = null, credentials = null, watchdog = null, selfTest = null, waitingIssues = [], readyToQueue = [], now = Date.now() }) {
   const entries = [];
+  const ageDays = (iso) => (Number.isFinite(Date.parse(iso || "")) ? Math.floor((now - Date.parse(iso)) / 86_400_000) : null);
+  const tracked = new Set();
   for (const it of items) {
-    if (it.stage === "needs_owner_approval") entries.push({ kind: "decision", issue: it.issueNumber, pr: it.prNumber ?? null, title: it.title || "", detail: it.reason || "Waiting for your decision" });
-    else if (it.stage === "blocked") entries.push({ kind: "blocked", issue: it.issueNumber, pr: it.prNumber ?? null, title: it.title || "", detail: it.reason || "Blocked" });
+    const age = ageDays(it.updatedAt);
+    const base = { issue: it.issueNumber, pr: it.prNumber ?? null, title: it.title || "", ageDays: age, stale: age !== null && age >= 7 };
+    if (it.stage === "needs_owner_approval") entries.push({ kind: "decision", ...base, detail: it.reason || "Waiting for your decision" });
+    else if (it.stage === "blocked") entries.push({ kind: "blocked", ...base, detail: it.reason || "Blocked" });
+    else continue;
+    tracked.add(it.issueNumber);
   }
+  for (const w of waitingIssues) {
+    if (tracked.has(w.number)) continue;
+    const age = ageDays(w.updatedAt);
+    entries.push({ kind: "decision", issue: w.number, pr: null, title: w.title || "", ageDays: age, stale: age !== null && age >= 7, detail: "Labelled needs-owner-approval on GitHub (no factory run yet)" });
+  }
+  // Oldest decisions first: they have waited longest.
+  entries.sort((a, b) => (b.ageDays ?? -1) - (a.ageDays ?? -1));
+  for (const r of readyToQueue) entries.push({ kind: "ready", issue: r.number, pr: null, title: r.title || "", detail: r.notes || "Ready to build on main (found by the coordinator)" });
   if (rulesPending > 0) entries.push({ kind: "rules", detail: `${rulesPending} learned rule(s) waiting for approval` });
   if (coordinator?.needDecision > 0) entries.push({ kind: "coordinator", detail: `${coordinator.needDecision} queued issue(s) need a product decision` });
   for (const w of credentials?.warnings || []) entries.push({ kind: "credentials", detail: `${w.name}: ${w.detail}` });
@@ -166,6 +190,34 @@ export function buildInbox({ items = [], rulesPending = 0, coordinator = null, c
 
 export function digestText(inbox) {
   if (!inbox.total) return "Nothing needs you today.";
-  const lines = inbox.entries.slice(0, 20).map((e) => `- ${e.issue ? `#${e.issue}${e.pr ? ` (PR #${e.pr})` : ""} ` : ""}${e.kind}: ${String(e.detail).replace(/\s+/g, " ").slice(0, 160)}`);
-  return `${inbox.total} item(s) need you:\n${lines.join("\n")}`;
+  const stale = inbox.entries.filter((e) => e.stale).length;
+  const lines = inbox.entries.slice(0, 20).map((e) => `- ${e.issue ? `#${e.issue}${e.pr ? ` (PR #${e.pr})` : ""} ` : ""}${e.kind}${e.stale ? ` (${e.ageDays} days)` : ""}: ${String(e.detail).replace(/\s+/g, " ").slice(0, 160)}`);
+  return `${inbox.total} item(s) need you${stale ? ` (${stale} waiting 7+ days)` : ""}:\n${lines.join("\n")}`;
+}
+
+/** Weekly numbers for the digest: throughput, first-try success, lead time, and what blocks work now. */
+/** @param {{ attempts?: any[], items?: any[], now?: number }} params */
+export function weeklyReport({ attempts = [], items = [], now = Date.now() }) {
+  const week = now - 7 * 86_400_000;
+  const merged = attempts.filter((a) => Date.parse(a.mergedAt || "") >= week);
+  const firstTry = merged.filter((a) => !(a.gateARetries > 0) && !(a.verdicts || []).slice(0, 1).some((v) => v.passed === false));
+  const leads = merged
+    .map((a) => (Date.parse(a.mergedAt) - Date.parse(a.startedAt || a.createdAt || a.claimedAt || "")) / 60_000)
+    .filter((m) => Number.isFinite(m) && m >= 0)
+    .sort((x, y) => x - y);
+  const median = leads.length ? leads[Math.floor(leads.length / 2)] : null;
+  const cause = (r) =>
+    /stopped because|timed out|exit (?:124|143)/i.test(r) ? "agent stopped" : /\bCI\b/.test(r) ? "CI" : /review item|finding/i.test(r) ? "review findings" : /Gate A|gate-integrity|change-size/i.test(r) ? "Gate A" : /Verifier|Gate B/i.test(r) ? "Gate B" : /Infrastructure|not found|logged in/i.test(r) ? "infrastructure" : "other";
+  const blocked = items.filter((it) => it.stage === "blocked");
+  const causes = {};
+  for (const it of blocked) causes[cause(String(it.reason || ""))] = (causes[cause(String(it.reason || ""))] || 0) + 1;
+  const top = Object.entries(causes).sort((x, y) => y[1] - x[1]).map(([k, n]) => `${k} ${n}`).join(", ");
+  return {
+    merged: merged.length,
+    firstTryPct: merged.length ? Math.round((100 * firstTry.length) / merged.length) : null,
+    medianLeadHours: median === null ? null : Math.round(median / 6) / 10,
+    blocked: blocked.length,
+    causes,
+    text: `Last 7 days: ${merged.length} PR(s) merged${merged.length ? `, ${Math.round((100 * firstTry.length) / merged.length)}% on the first try` : ""}${median === null ? "" : `, median claim-to-merge ${Math.round(median / 6) / 10} h`}. Blocked now: ${blocked.length}${top ? ` (${top})` : ""}.`,
+  };
 }

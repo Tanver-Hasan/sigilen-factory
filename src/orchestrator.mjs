@@ -668,6 +668,17 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
         });
         if (waitingOn.length > 0) return { status: "waiting_dependency", issue: issue.number, waitingOn };
       }
+      // A missing CLI, an expired login, Docker trouble or every CLI rate-limited is not the issue's fault:
+      // put it back in the queue (at most 3 times) instead of blocking it.
+      if (!implRes.ok && isInfraFailure(implRes)) {
+        const tries = (state.getItem(repoFull, issue.number)?.infraRequeues || 0) + 1;
+        if (tries <= 3) {
+          await editIssueLabels(repoConfig.owner, repoConfig.name, issue.number, { add: [config.labels.queued], remove: [config.labels.inProgress] }).catch(() => {});
+          state.upsertItem(repoFull, issue.number, { stage: "queued", infraRequeues: tries, reason: `Infrastructure problem (retry ${tries}/3): ${infraSummary(implRes)}` });
+          log.warn("issue_requeued_infra", { tries, reason: infraSummary(implRes) });
+          return { status: "requeued_infra", issue: issue.number };
+        }
+      }
       if (!implRes.ok || implJson?.status === "blocked") {
         const failure = implRes.ok
           ? ""
@@ -717,6 +728,7 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
           config,
           repoConfig,
           issue,
+          enforceSize: true,
           worktreePath: wt.worktreePath,
           baseRepoPath: wt.basePath,
           changedFiles: diffSummary.changedFiles,
@@ -1140,7 +1152,7 @@ export function resolveWipLimit(concurrency) {
   const raw = process.env.FACTORY_MAX_OPEN_PRS;
   if (raw !== undefined && String(raw).trim() !== "") return Math.max(0, Math.floor(Number(raw)) || 0);
   if (process.env.FACTORY_WAIT_FOR_PR_DEPLOY === "true") return 1;
-  return Math.max(1, Number(concurrency) || 1);
+  return Math.max(3, Number(concurrency) || 1);
 }
 
 /**
@@ -1212,6 +1224,7 @@ async function raceImplementers({ config, repoConfig, issue, wt, tier, prompt, s
           config,
           repoConfig,
           issue,
+          enforceSize: true,
           worktreePath: attemptWt.worktreePath,
           baseRepoPath: attemptWt.basePath,
           changedFiles: diff.changedFiles,
@@ -1595,6 +1608,9 @@ export async function runFactoryPass({
     "devin_review_comments",
   ]);
   void blockingActions;
+  await releaseStaleClaims({ config, repoConfig, state, logger }).catch((err) =>
+    logger.warn("stale_claims_release_failed", { error: err instanceof Error ? err.message : String(err) })
+  );
   await healBlockedIssues({ config, repoConfig, state, logger }).catch((err) =>
     logger.warn("blocked_issue_heal_failed", { error: err instanceof Error ? err.message : String(err) })
   );
@@ -1954,12 +1970,19 @@ const DEPENDENCY_PHRASE = /\b(requires?|depends? on|blocked (?:on|by)|prerequisi
 export async function healBlockedIssues({ config, repoConfig, state, logger = null, limit = 10, issueStates = fetchIssueStates }) {
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const candidates = (state.listItems?.() || [])
-    .filter((it) => it.repo === repoFull && it.stage === "blocked" && !it.prNumber && !it.healInspected)
+    .filter((it) => it.repo === repoFull && it.stage === "blocked" && !it.prNumber && (it.healVersion || 0) < 2)
     .slice(0, limit);
   const healed = [];
   for (const it of candidates) {
-    state.upsertItem(repoFull, it.issueNumber, { healInspected: true });
+    state.upsertItem(repoFull, it.issueNumber, { healInspected: true, healVersion: 2 });
     const reason = String(it.reason || "");
+    if (/Every implementer CLI failed|timed out|exit (?:124|143)\b|: not found\b|not logged in/i.test(reason)) {
+      await editIssueLabels(repoConfig.owner, repoConfig.name, it.issueNumber, { add: [config.labels.queued], remove: [config.labels.blocked] }).catch(() => {});
+      await commentOnIssue(repoConfig.owner, repoConfig.name, it.issueNumber, "### Back in the queue\n\nThis issue was blocked by a factory limit that has since been fixed (a hard time limit or a missing CLI). Retrying it; any saved progress is restored.").catch(() => {});
+      state.resetItem(repoFull, it.issueNumber);
+      healed.push({ issue: it.issueNumber, action: "requeued_fixed_cause" });
+      continue;
+    }
     if (/^\s*One concise paragraph describing/.test(reason)) {
       await editIssueLabels(repoConfig.owner, repoConfig.name, it.issueNumber, { add: [config.labels.queued], remove: [config.labels.blocked] }).catch(() => {});
       await commentOnIssue(repoConfig.owner, repoConfig.name, it.issueNumber, "### Back in the queue\n\nThis issue was blocked with placeholder text instead of a real reason (a factory bug, now fixed). Retrying it.").catch(() => {});
@@ -2012,4 +2035,43 @@ export function quoteAgentTail(text, max = 800) {
   }
   const lines = tail.replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").split("\n");
   return `\n\nLast output:\n${lines.map((l) => `> ${l}`).join("\n")}`;
+}
+
+const INFRA_FAILURE = /command not found|exec: [\w-]+: not found|\bENOENT\b|not logged in|login required|please (?:log ?in|sign in)|unauthori[sz]ed|authentication failed|cannot connect to the docker daemon|docker: error|no space left on device|ECONNRESET|ETIMEDOUT|EAI_AGAIN/i;
+
+/** A failure caused by the factory's environment rather than by the issue. */
+export function isInfraFailure(res) {
+  if (res?.rateLimited) return true;
+  return INFRA_FAILURE.test(`${String(res?.stderr || "").slice(-4000)}\n${String(res?.stdout || "").slice(-2000)}`);
+}
+
+function infraSummary(res) {
+  if (res?.rateLimited) return "every CLI is rate-limited";
+  const text = `${res?.stderr || ""}\n${res?.stdout || ""}`;
+  return (INFRA_FAILURE.exec(text)?.[0] || `exit ${res?.code}`).slice(0, 120);
+}
+
+/**
+ * Issues marked in progress with no running pipeline and no activity for 2 hours were left behind by a crash
+ * or restart: put them back in the queue (saved progress is restored when they run again).
+ */
+export async function releaseStaleClaims({ config, repoConfig, state, logger = null, livePipelines = null, now = Date.now(), staleMs = 2 * 3_600_000, uptimeSec = process.uptime(), fetchLabelled = fetchOpenIssuesByLabel }) {
+  if (uptimeSec < 900) return [];
+  const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+  const live = new Set((livePipelines ?? getLiveAgentsSnapshot().pipelines ?? []).filter((p) => p.repo === repoFull).map((p) => p.issueNumber));
+  const labelled = await fetchLabelled(repoConfig.owner, repoConfig.name, config.labels.inProgress).catch(() => []);
+  const released = [];
+  for (const iss of labelled) {
+    if (live.has(iss.number)) continue;
+    const it = state.getItem(repoFull, iss.number);
+    if (it && ["pr_open", "ready_for_review", "merged", "monitoring_deploy"].includes(it.stage)) continue;
+    const last = Math.max(Date.parse(it?.updatedAt || "") || 0, Date.parse(iss.updatedAt || "") || 0);
+    if (now - last < staleMs) continue;
+    await editIssueLabels(repoConfig.owner, repoConfig.name, iss.number, { add: [config.labels.queued], remove: [config.labels.inProgress] }).catch(() => {});
+    await commentOnIssue(repoConfig.owner, repoConfig.name, iss.number, "### Back in the queue\n\nThe previous run stopped without finishing (no activity for 2 hours). Picking it up again; any saved progress is restored.").catch(() => {});
+    if (it) state.upsertItem(repoFull, iss.number, { stage: "queued", reason: "Interrupted run; back in the queue" });
+    released.push(iss.number);
+  }
+  if (released.length) logger?.info?.("stale_claims_released", { repo: repoFull, released });
+  return released;
 }

@@ -6,6 +6,7 @@ const ghRead = (args, options) => withRetry(() => runCmdOrThrow("gh", args, opti
 
 const FACTORY_LABEL_SPECS = [
   { name: "factory:queued", color: "0e8a16", description: "Queued for VerifyX software factory" },
+  { name: "deferred", color: "bfd4f2", description: "Owner deferred this issue; the factory leaves it out of the queue" },
   { name: "research-approved", color: "5319e7", description: "Owner approved the research proposal; the factory may write the design document" },
   { name: "factory:in-progress", color: "fbca04", description: "Claimed by a factory worker" },
   {
@@ -174,7 +175,7 @@ export async function fetchOpenIssuesByLabel(owner, name, label) {
       "--limit",
       "100",
       "--json",
-      "number,title,state,body,labels",
+      "number,title,state,body,labels,updatedAt",
     ],
     { timeoutMs: 60_000 }
   );
@@ -185,8 +186,15 @@ export async function fetchOpenIssuesByLabel(owner, name, label) {
     state: (item.state || "OPEN").toUpperCase(),
     body: item.body ?? "",
     labels: (item.labels ?? []).map((l) => l.name),
+    updatedAt: item.updatedAt || "",
     hasOpenPr: false,
   }));
+}
+
+/** All open issues (for backlog triage). */
+export async function fetchOpenIssues(owner, name, limit = 300) {
+  const { stdout } = await ghRead(["issue", "list", "-R", `${owner}/${name}`, "--state", "open", "--limit", String(limit), "--json", "number,title,body,labels,updatedAt"], { timeoutMs: 60_000 });
+  return JSON.parse(stdout || "[]").map((i) => ({ number: i.number, title: i.title, body: i.body ?? "", labels: (i.labels ?? []).map((l) => l.name), updatedAt: i.updatedAt || "" }));
 }
 
 /**

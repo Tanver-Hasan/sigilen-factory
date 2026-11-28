@@ -201,6 +201,9 @@ Set a **read-only** Cloudflare token (`CLOUDFLARE_READONLY_API_TOKEN` + `CLOUDFL
 
 - **Needs you** (Mission Control): one list of decisions, blocked work, rule approvals, login warnings and factory
   health, with a daily digest to your alert channel (`FACTORY_DIGEST_SCHEDULE`, Slack/Discord/webhook settings).
+  The list includes issues labelled on GitHub (not only tracked runs) and issues ready to queue, oldest first, with how
+  long each has waited; select several to approve, queue, defer or close them at once. **Show card in Build** jumps to
+  the issue's card.
   **Discuss** on a decision or blocked item opens a Research & Plan conversation linked to the issue, seeded with
   its status, the reasons fix attempts were rejected, open review findings and recent comments. A decision bar on
   that conversation then acts on what you concluded: **Retry with instructions** (used as the fixer's
@@ -209,6 +212,24 @@ Set a **read-only** Cloudflare token (`CLOUDFLARE_READONLY_API_TOKEN` + `CLOUDFL
 - **Watchdog**: a start-up self-test (GitHub, the queue, git, CLIs; `GET /api/health`, `POST /api/self-test`), an
   alert when work is queued but passes claim nothing, when the same error repeats, and when a pipeline in an active
   step goes quiet for 30 minutes.
+- **Your decisions are read**: on issues labelled `needs-owner-approval`, the coordinator reads your latest comment.
+  Approved goes back in the queue, "not approved" or "deferred" gets the `deferred` label (out of the queue), an
+  explicit close is closed, and questions stay. Each comment is handled once.
+- **Nothing stays stuck by accident**: issues marked in progress with no running pipeline and no activity for 2 hours
+  go back in the queue; infrastructure failures (a missing CLI, an expired login, Docker trouble, every CLI
+  rate-limited) requeue the issue up to 3 times instead of blocking it; issues blocked by causes that are now fixed
+  (the old time limit, a missing CLI) are retried once.
+- **Gate A**: forbidden CI/config edits are reverted to `main` instead of costing fix attempts
+  (`FACTORY_REVERT_FORBIDDEN=false` to turn off), and a first build over `FACTORY_PR_MAX_LINES` (1200, not counting
+  tests, docs, generated and lock files) fails with "split the rest into split_off" (label `large-change-ok` to
+  allow a larger one). The coordinator also splits clearly too-large issues into parts before they are claimed.
+- **Throughput and cost**: the open-PR limit defaults to 3 (`FACTORY_MAX_OPEN_PRS`); small, docs-only and test-only
+  changes use the fast verifier (security-sensitive ones never do); the coordinator skips a run when the queue and
+  `main` have not changed (under 6 hours).
+- **Backlog triage**: each coordinator run checks a few unqueued issues (`FACTORY_TRIAGE_BATCH`, 3) and lists the
+  ready ones in "Needs you" to queue in bulk; nothing changes on GitHub until you queue them.
+- **Weekly report** (`FACTORY_WEEKLY_REPORT_SCHEDULE`, Mondays 08:00; `GET /api/report/weekly`): PRs merged,
+  first-try success, median claim-to-merge time, and what blocks work now.
 - **Agent supervision, not a timer**: agents keep working while they make progress (new output or tool calls, or
   changes in the worktree). A run is stopped only when it loops, prints nothing for 10 minutes, or makes no progress
   for 20 (`FACTORY_AGENT_NO_PROGRESS_MIN`); the next CLI continues from the partial work. A safety ceiling of 4 hours

@@ -3,8 +3,8 @@ import path from "node:path";
 import { renderPrompt } from "./config.mjs";
 import { invokeAgent } from "./drivers/index.mjs";
 import { extractFinalJson } from "./gates.mjs";
-import { closeIssue, commentOnIssue, createIssue, editIssueBody, editIssueLabels, fetchIssueComments, fetchIssueForUpdate, fetchIssueStates, fetchOpenIssuesByLabel } from "./github.mjs";
-import { ensureMainWorktree } from "./main-worktree.mjs";
+import { closeIssue, commentOnIssue, createIssue, editIssueBody, editIssueLabels, fetchIssueComments, fetchIssueForUpdate, fetchIssueStates, fetchOpenIssues, fetchOpenIssuesByLabel } from "./github.mjs";
+import { currentMainSha, ensureMainWorktree } from "./main-worktree.mjs";
 import { withDependencies } from "./orchestrator.mjs";
 import { isResearchTask, parseDependencies } from "./scheduler.mjs";
 
@@ -44,13 +44,22 @@ export function coordinatorStatus(stateFile, repoFull) {
  * Hidden dependencies are declared in the issue ("Depends on #N", so the scheduler holds it and builds the
  * prerequisite first), missing prerequisites get their own issues, and owner questions are raised up front.
  */
-/** @param {{ config: any, repoConfig: any, state: any, logger?: any, limit?: number, agent?: Function, gh?: any, mainWorktree?: Function }} params */
-export async function coordinateQueue({ config, repoConfig, state, logger = null, limit = Number(process.env.FACTORY_COORDINATOR_BATCH) || 5, agent = invokeAgent, gh = null, mainWorktree = ensureMainWorktree }) {
-  const api = gh || { closeIssue, commentOnIssue, createIssue, editIssueBody, editIssueLabels, fetchIssueComments, fetchIssueForUpdate, fetchIssueStates, fetchOpenIssuesByLabel };
+/** @param {{ config: any, repoConfig: any, state: any, logger?: any, limit?: number, agent?: Function, gh?: any, mainWorktree?: Function, force?: boolean, mainSha?: Function }} params */
+export async function coordinateQueue({ config, repoConfig, state, logger = null, limit = Number(process.env.FACTORY_COORDINATOR_BATCH) || 5, agent = invokeAgent, gh = null, mainWorktree = ensureMainWorktree, force = false, mainSha = currentMainSha }) {
+  const api = gh || { closeIssue, commentOnIssue, createIssue, editIssueBody, editIssueLabels, fetchIssueComments, fetchIssueForUpdate, fetchIssueStates, fetchOpenIssues, fetchOpenIssuesByLabel };
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const store = storeFor(config.runtime.stateFile);
   const labels = config.labels;
+  // The owner's answers on waiting issues first (cheap): approved -> queue, deferred -> out, closed -> closed.
+  const decided = await readOwnerDecisions({ config, repoConfig, store, agent, api, logger, state }).catch(() => []);
   const queued = await api.fetchOpenIssuesByLabel(repoConfig.owner, repoConfig.name, labels.queued);
+  // Nothing changed since the last run (same queue, same main, under 6 hours ago): skip the model work.
+  const queueSig = queued.map((i) => `${i.number}:${i.updatedAt || ""}`).sort().join("|");
+  const prevRun = store.data.runs.filter((r) => r.repo === repoFull).at(-1);
+  const sha = await mainSha(config, repoConfig).catch(() => "");
+  if (!force && !decided.length && prevRun && sha && prevRun.mainSha === sha && (store.data.queueSig || {})[repoFull] === queueSig && Date.now() - Date.parse(prevRun.at) < 6 * 3_600_000) {
+    return { ...prevRun, skipped: "nothing changed since the last run" };
+  }
   const main = await mainWorktree(config, repoConfig);
   const busy = new Set((state.listItems?.() || []).filter((it) => it.repo === repoFull && ACTIVE_STAGES.has(it.stage)).map((it) => it.issueNumber));
   const reanalyzeMs = (Number(process.env.FACTORY_COORDINATOR_REANALYZE_HOURS) || 24) * 3_600_000;
@@ -120,6 +129,29 @@ export async function coordinateQueue({ config, repoConfig, state, logger = null
   for (const issue of candidates) {
     const v = verdicts.get(issue.number);
     if (!v) continue;
+    // Too large for one reviewable PR: split into parts (queued); the original becomes their epic.
+    const parts = (Array.isArray(v.split) ? v.split : []).filter((p) => p?.title).slice(0, 5);
+    if (parts.length >= 2) {
+      const keep = (issue.labels || []).map((l) => (typeof l === "string" ? l : l.name)).filter((l) => !String(l).startsWith("factory:") && l !== labels.needsApproval && l !== "epic");
+      const made = [];
+      for (const [i, p] of parts.entries()) {
+        const m = await api
+          .createIssue(repoConfig.owner, repoConfig.name, {
+            title: String(p.title).slice(0, 200),
+            body: `${String(p.body || "").trim()}\n\nPart ${i + 1} of ${parts.length}, split from #${issue.number} by the coordinator (one reviewable PR each).${made.length && p.after_previous ? `\n\nDepends on #${made.at(-1)}` : ""}`,
+            labels: [...new Set([...keep, labels.queued])],
+          })
+          .catch(() => null);
+        if (m?.number) made.push(m.number);
+      }
+      if (made.length) {
+        await api.editIssueLabels(repoConfig.owner, repoConfig.name, issue.number, { add: ["epic"], remove: [labels.queued] }).catch(() => {});
+        await api.commentOnIssue(repoConfig.owner, repoConfig.name, issue.number, `### Split into ${made.length} smaller issues\n\nToo large for one reviewable PR, so the coordinator split it: ${made.map((n) => `#${n}`).join(", ")}. This issue now tracks them.`).catch(() => {});
+        store.data.issues[`${repoFull}#${issue.number}`] = { repo: repoFull, number: issue.number, ready: false, splitInto: made, analyzedAt: new Date().toISOString(), mainSha: main.sha };
+        run.split = (run.split || 0) + 1;
+        continue;
+      }
+    }
     const dup = Number(v.duplicate_of);
     if (Number.isInteger(dup) && dup > 0 && dup !== issue.number) {
       const known = await api.fetchIssueStates(repoConfig.owner, repoConfig.name, [dup]).catch(() => new Map());
@@ -170,10 +202,99 @@ export async function coordinateQueue({ config, repoConfig, state, logger = null
       mainSha: main.sha,
     };
   }
+  // Backlog triage: a few unqueued issues per run are checked for readiness and proposed in "Needs you"
+  // (nothing changes on GitHub until the owner queues them).
+  if (process.env.FACTORY_TRIAGE_BACKLOG !== "false" && api.fetchOpenIssues) {
+    const skipLabels = new Set([labels.queued, labels.inProgress, labels.blocked, labels.needsApproval, labels.readyForReview, "epic", "deferred", "maintain:drift"]);
+    const open = await api.fetchOpenIssues(repoConfig.owner, repoConfig.name, 300).catch(() => []);
+    const fresh = (n) => {
+      const t = store.data.issues[`${repoFull}#${n}`]?.triagedAt;
+      return t && Date.now() - Date.parse(t) < 7 * 86_400_000;
+    };
+    const batch = open.filter((i) => !(i.labels || []).some((l) => skipLabels.has(l)) && !fresh(i.number)).slice(0, Number(process.env.FACTORY_TRIAGE_BATCH) || 3);
+    if (batch.length) {
+      const tres = await agent({
+        config, state, logger, role: "verifier", tier: "fast", readOnly: true, worktreePath: main.path, baseRepoPath: main.basePath,
+        prompt: renderPrompt("coordinator", { REPO: repoFull, BRANCH: repoConfig.defaultBranch || "main", MAIN_SHA: main.sha.slice(0, 9), ISSUES: batch.map((i) => `### #${i.number}: ${i.title}\n${String(i.body || "").slice(0, 2500)}`).join("\n\n"), OPEN_ISSUES: open.map((i) => `- #${i.number} — ${i.title}`).slice(0, 150).join("\n") }),
+      });
+      if (tres.ok) {
+        const tv = new Map((extractFinalJson(tres.stdout)?.issues || []).map((x) => [Number(x.number), x]));
+        for (const i of batch) {
+          const x = tv.get(i.number);
+          const key = `${repoFull}#${i.number}`;
+          store.data.issues[key] = {
+            ...(store.data.issues[key] || { repo: repoFull, number: i.number }),
+            title: i.title,
+            triagedAt: new Date().toISOString(),
+            triage: !x ? "unknown" : x.duplicate_of ? "duplicate" : x.needs_decision ? "decision" : (x.depends_on || []).length ? "waiting" : x.ready ? "ready" : "not_ready",
+            triageNotes: String(x?.notes || x?.needs_decision || "").slice(0, 300),
+          };
+        }
+        run.triaged = batch.length;
+      }
+    }
+  }
+  store.data.queueSig = { ...(store.data.queueSig || {}), [repoFull]: queueSig };
   store.data.runs = [...store.data.runs.slice(-20), run];
   store.save();
   logger?.info?.("coordinator_run", run);
   return run;
+}
+
+/** Unqueued issues the coordinator found ready to build (proposed in "Needs you" for bulk queueing). */
+export function readyToQueue(stateFile, repoFull) {
+  try {
+    return Object.values(storeFor(stateFile).data.issues).filter((i) => i.repo === repoFull && i.triage === "ready").map((i) => ({ number: i.number, title: i.title || "", notes: i.triageNotes || "" }));
+  } catch {
+    return [];
+  }
+}
+
+const FACTORY_COMMENT = /^(<!-- factory|### (Factory|Claimed|Auto-Clarified|Coordinator|Waiting for prerequisites|Back in the queue|Design decision needed|Research proposal|Merged by the owner|Closed via Mission Control|Closed after|Owner Approval \(via Mission Control\)|Post-Merge|After-deploy|Being redesigned|Superseded|Picked up your decision|Deferred, per|Closed, per|Split into|Independent Verification)|Factory PR #|Closing PR #|Closing:|Duplicate of #|Opened #|CI on PR #)/;
+
+/**
+ * Read the owner's answers on issues waiting for them: the latest human (non-factory) comment is classified
+ * as approve, defer, close or question, and applied. Each comment is handled once.
+ */
+export async function readOwnerDecisions({ config, repoConfig, store, agent, api, logger = null, state = null, limit = 8 }) {
+  const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+  const labels = config.labels;
+  const waiting = await api.fetchOpenIssuesByLabel(repoConfig.owner, repoConfig.name, labels.needsApproval);
+  const seen = (store.data.decisionsSeen ||= {});
+  const batch = [];
+  for (const issue of waiting) {
+    if (batch.length >= limit) break;
+    const comments = (await api.fetchIssueComments(repoConfig.owner, repoConfig.name, issue.number, 10).catch(() => [])) || [];
+    const owner = [...comments].reverse().find((x) => x.body?.trim() && !FACTORY_COMMENT.test(x.body.trim()));
+    if (!owner || seen[`${repoFull}#${issue.number}`] === owner.createdAt) continue;
+    batch.push({ issue, comment: owner });
+  }
+  if (!batch.length) return [];
+  const res = await agent({
+    config, state, logger, role: "verifier", tier: "fast", readOnly: true, worktreePath: config.runtime.reposDir, baseRepoPath: config.runtime.reposDir,
+    prompt: renderPrompt("owner-decisions", { REPO: repoFull, ISSUES: batch.map((b) => `### #${b.issue.number}: ${b.issue.title}\nOwner's latest comment (${b.comment.createdAt}):\n${String(b.comment.body).slice(0, 1500)}`).join("\n\n") }),
+  });
+  if (!res.ok) return [];
+  const decisions = new Map((extractFinalJson(res.stdout)?.decisions || []).map((d) => [Number(d.number), d]));
+  const applied = [];
+  for (const b of batch) {
+    const d = decisions.get(b.issue.number);
+    seen[`${repoFull}#${b.issue.number}`] = b.comment.createdAt;
+    const why = String(d?.reason || "").replace(/\s+/g, " ").slice(0, 400);
+    if (d?.decision === "approve") {
+      await api.editIssueLabels(repoConfig.owner, repoConfig.name, b.issue.number, { add: [labels.queued], remove: [labels.needsApproval] }).catch(() => {});
+      await api.commentOnIssue(repoConfig.owner, repoConfig.name, b.issue.number, `### Picked up your decision\n\nApproved${why ? `: ${why}` : ""}. Back in the queue.`).catch(() => {});
+    } else if (d?.decision === "defer") {
+      await api.editIssueLabels(repoConfig.owner, repoConfig.name, b.issue.number, { add: ["deferred"], remove: [labels.needsApproval, labels.queued] }).catch(() => {});
+      await api.commentOnIssue(repoConfig.owner, repoConfig.name, b.issue.number, `### Deferred, per your decision\n\n${why || "Not now."} Remove the \`deferred\` label to bring it back.`).catch(() => {});
+    } else if (d?.decision === "close") {
+      await api.closeIssue(repoConfig.owner, repoConfig.name, b.issue.number, `### Closed, per your decision\n\n${why || "Closed as you asked."}`).catch(() => {});
+    } else continue;
+    applied.push({ issue: b.issue.number, decision: d.decision });
+  }
+  store.save();
+  if (applied.length) logger?.info?.("owner_decisions_applied", { repo: repoFull, applied });
+  return applied;
 }
 
 /** Whether the coordinator posted a research proposal for this issue (approving it allows the design document). */

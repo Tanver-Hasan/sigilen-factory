@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import { useAutoAnimate } from "@formkit/auto-animate/react";
 import { flushSync } from "react-dom";
 import { ConversationList } from "./components/ConversationList";
+import { CoordinatorBar } from "./components/CoordinatorBar";
 import { DecisionBar, type LinkedIssue } from "./components/DecisionBar";
 import { InboxView } from "./components/InboxView";
 import { RulesView } from "./components/RulesView";
@@ -443,6 +444,21 @@ export function App() {
   const [plannerBusy, setPlannerBusy] = useState(false);
   const [plannerMode, setPlannerMode] = useState<"deep" | "quick">("deep");
   const [plannerLinkedIssue, setPlannerLinkedIssue] = useState<LinkedIssue | null>(null);
+  // "Show card in Build" from Needs you: scroll to and highlight that issue's card.
+  const [focusIssue, setFocusIssue] = useState<number | null>(null);
+  useEffect(() => {
+    if (view !== "backlog" || !focusIssue) return;
+    const t = window.setTimeout(() => {
+      const el = document.getElementById(`tracked-${focusIssue}`);
+      if (el) el.scrollIntoView({ block: "center", behavior: "smooth" });
+      else flash(`#${focusIssue} has no card in Build yet; use Discuss or open it on GitHub.`);
+    }, 250);
+    const clear = window.setTimeout(() => setFocusIssue(null), 6000);
+    return () => {
+      window.clearTimeout(t);
+      window.clearTimeout(clear);
+    };
+  }, [view, focusIssue]);
   const [plannerThreads, setPlannerThreads] = useState<
     Array<{ id: string; title: string; updatedAt: string; messages: number; hasDraft: boolean; published: boolean; active: boolean }>
   >([]);
@@ -1653,25 +1669,7 @@ export function App() {
                 </div>
               )}
               {status?.coordinator && (
-                <div className="flex flex-wrap items-center gap-2 rounded-xl border border-white/[0.07] bg-surface-1 px-3.5 py-2 text-[12px] text-slate-300" role="status">
-                  <span className="font-semibold text-slate-200">Coordinator</span>
-                  <span className="text-slate-400">
-                    {status.coordinator.running
-                      ? "checking queued issues against main…"
-                      : status.coordinator.lastRun
-                        ? `last run ${new Date(status.coordinator.lastRun.at).toLocaleTimeString()}: ${status.coordinator.lastRun.checked} checked, ${status.coordinator.lastRun.duplicates ?? 0} duplicates closed, ${status.coordinator.lastRun.declared} dependencies declared, ${status.coordinator.lastRun.created} prerequisites opened, ${status.coordinator.lastRun.decisions} questions for you${status.coordinator.lastRun.error ? ` (${status.coordinator.lastRun.error})` : ""}`
-                        : "not run yet"}
-                  </span>
-                  <span className="text-slate-500">· {status.coordinator.waiting ?? 0} waiting on prerequisites · {status.coordinator.needDecision ?? 0} need a decision</span>
-                  <button
-                    type="button"
-                    className="btn ml-auto"
-                    disabled={Boolean(status.coordinator.running)}
-                    onClick={() => void fetch("/api/coordinator/run", { method: "POST" }).then(() => flash("Coordinator started"))}
-                  >
-                    Check queue now
-                  </button>
-                </div>
+                <CoordinatorBar coordinator={status.coordinator} onRun={() => void fetch("/api/coordinator/run", { method: "POST" }).then(() => flash("Coordinator started"))} />
               )}
               <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
                 {/* Multi-Epic Progress Card */}
@@ -2287,7 +2285,11 @@ export function App() {
                     trackedItems.map((it) => {
                       const needsAction = it.stage === "needs_owner_approval" || it.stage === "blocked";
                       return (
-                        <li key={`${it.repo}#${it.issueNumber}`} className="rounded-xl border border-white/[0.08] bg-surface-2 p-4">
+                        <li
+                          key={`${it.repo}#${it.issueNumber}`}
+                          id={`tracked-${it.issueNumber}`}
+                          className={`rounded-xl border border-white/[0.08] bg-surface-2 p-4 transition-shadow ${focusIssue === it.issueNumber ? "ring-2 ring-amber-400/80" : ""}`}
+                        >
                           <div className="flex items-start justify-between gap-2">
                             <a
                               href={`https://github.com/${it.repo}/issues/${it.issueNumber}`}
@@ -3935,7 +3937,10 @@ export function App() {
           {view === "inbox" && (
             <InboxView
               repoFull={repoFull}
-              onOpen={(v) => changeView(v)}
+              onOpen={(v, issue) => {
+                if (issue) setFocusIssue(issue);
+                changeView(v);
+              }}
               onDiscuss={async (issue) => {
                 const res = await fetch(`/api/inbox/${issue}/discuss`, {
                   method: "POST",

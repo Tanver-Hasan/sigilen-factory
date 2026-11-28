@@ -50,11 +50,12 @@ import { finishIssuePipeline, getLiveAgentsSnapshot, syncPipelinesWithTrackedIte
 import { closeIssue, closePullRequest, commentOnIssue, editIssueLabels, fetchOpenEpics } from "./github.mjs";
 import { LessonsAndEvalsStore } from "./lessons.mjs";
 import { rulesSummary } from "./project-rules.mjs";
-import { coordinateQueue, coordinatorStatus, hasResearchProposal } from "./coordinator.mjs";
+import { coordinateQueue, coordinatorStatus, hasResearchProposal, readyToQueue } from "./coordinator.mjs";
 import { mergeAnyway } from "./merge-override.mjs";
+import { registerOps } from "./ops-routes.ts";
 import { sendFactoryAlert } from "./alerts.mjs";
 import { fetchIssueComments, fetchOpenIssuesByLabel, fetchPrDetails, fetchSingleIssue } from "./github.mjs";
-import { backupState, buildInbox, checkCredentials, createWatchdog, digestText, runSelfTest } from "./ops.mjs";
+import { backupState, buildInbox, checkCredentials, createWatchdog, digestText, runSelfTest, weeklyReport } from "./ops.mjs";
 import { learnRules, openRulesPr } from "./rule-learning.mjs";
 import { ruleStoreFor } from "./rule-store.mjs";
 import { clearRecentLogs, createLogger, getIssueLogs, getRecentLogs } from "./logger.mjs";
@@ -2826,7 +2827,7 @@ async function runCoordinator(reason: string) {
   coordinatorRunning = true;
   const config = loadConfig();
   const repoConfig = getRepoConfig(config, getFocusTarget().repo);
-  void coordinateQueue({ config, repoConfig, state: getSharedStateStore(), logger: logger.child({ purpose: "coordinator", reason }) })
+  void coordinateQueue({ config, repoConfig, state: getSharedStateStore(), logger: logger.child({ purpose: "coordinator", reason }), force: reason === "manual" })
     .catch((err) => logger.warn("coordinator_failed", { error: err instanceof Error ? err.message : String(err) }))
     .finally(() => {
       coordinatorRunning = false;
@@ -2840,83 +2841,8 @@ if (process.env.FACTORY_COORDINATOR !== "false") {
 }
 app.post("/api/coordinator/run", async (c) => c.json(await runCoordinator("manual"), 202));
 
-// ---- Operations: watchdog, self-test, login checks, backups, "Needs you" inbox and daily digest ----
-const opsAlert = (a: { event: string; title: string; detail: string; severity?: string }) =>
-  sendFactoryAlert({ event: a.event, title: a.title, detail: a.detail, kind: a.severity || "error" });
-const watchdog = createWatchdog({ alert: opsAlert });
-let lastSelfTest: Awaited<ReturnType<typeof runSelfTest>> | null = null;
-let lastCredentials: Awaited<ReturnType<typeof checkCredentials>> | null = null;
-async function runFactoryPassWatched(args: Parameters<typeof runFactoryPass>[0]) {
-  try {
-    const out = await runFactoryPass(args);
-    let queued = 0;
-    if (!(out?.results || []).length && !out?.waitingOnOpenPrs) {
-      queued = (await fetchOpenIssuesByLabel(args.repoConfig.owner, args.repoConfig.name, args.config.labels.queued).catch(() => [])).length;
-    }
-    watchdog.recordPass(out, { queued });
-    return out;
-  } catch (err) {
-    watchdog.recordError("factory_pass_failed", err);
-    throw err;
-  }
-}
-async function selfTestNow() {
-  const config = loadConfig();
-  const repoConfig = getRepoConfig(config, getFocusTarget().repo);
-  const clis = [...new Set([config.runtime.implementerDriver, ...String(config.runtime.implementerFailover || "").split(",")].map((d) => String(d || "").trim()).filter(Boolean))]
-    .map((d) => ({ claude: "claude", cursor: "cursor-agent", devin: "devin", antigravity: "gemini" })[d] || d);
-  lastSelfTest = await runSelfTest({ repoConfig, queuedLabel: config.labels.queued, clis: config.runtime.executionMode === "local" ? clis : [], fetchQueue: fetchOpenIssuesByLabel });
-  if (!lastSelfTest.ok) await opsAlert({ event: "self_test_failed", title: "Factory self-test failed", detail: lastSelfTest.checks.filter((c) => !c.ok).map((c) => `${c.name}: ${c.detail}`).join("; ") });
-  return lastSelfTest;
-}
-async function credentialsNow() {
-  lastCredentials = await checkCredentials();
-  if (lastCredentials.warnings.length) await opsAlert({ event: "credentials_expiring", title: "Factory logins need attention", detail: lastCredentials.warnings.map((w) => `${w.name}: ${w.detail}`).join("; "), severity: "warning" });
-  return lastCredentials;
-}
-function inboxNow() {
-  const config = loadConfig();
-  const repoConfig = getRepoConfig(config, getFocusTarget().repo);
-  const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
-  let rulesPending = 0;
-  try {
-    rulesPending = ruleStoreFor(config.runtime.stateFile).list(repoFull).filter((p: Record<string, any>) => p.status === "pending").length;
-  } catch {
-    // no rule store yet
-  }
-  return buildInbox({
-    items: (getSharedStateStore().listItems?.() || []).filter((it: Record<string, any>) => it.repo === repoFull),
-    rulesPending,
-    coordinator: coordinatorStatus(config.runtime.stateFile, repoFull),
-    credentials: lastCredentials,
-    watchdog: watchdog.status(),
-    selfTest: lastSelfTest,
-  });
-}
-setTimeout(() => void selfTestNow().catch(() => {}), 10_000);
-setTimeout(() => void credentialsNow().catch(() => {}), 20_000);
-setInterval(() => watchdog.checkPipelines(getLiveAgentsSnapshot().pipelines || []), 5 * 60_000);
-new Cron(process.env.FACTORY_CREDENTIALS_SCHEDULE || "0 7 * * *", { protect: true }, () => void credentialsNow().catch(() => {}));
-new Cron(process.env.FACTORY_BACKUP_SCHEDULE || "15 2 * * *", { protect: true }, () => {
-  try {
-    const res = backupState(path.dirname(loadConfig().runtime.stateFile), { keep: Number(process.env.FACTORY_BACKUP_KEEP) || 14 });
-    logger.info("state_backup_done", res);
-  } catch (err) {
-    watchdog.recordError("state_backup_failed", err);
-  }
-});
-new Cron(process.env.FACTORY_DIGEST_SCHEDULE || "0 8 * * *", { protect: true }, () => {
-  const inbox = inboxNow();
-  void opsAlert({ event: "daily_digest", title: "Factory daily digest", detail: digestText(inbox), severity: "info" });
-});
-app.get("/api/inbox", (c) => c.json(inboxNow()));
-app.post("/api/self-test", async (c) => c.json(await selfTestNow()));
-app.get("/api/health", (c) => {
-  const ok = lastSelfTest?.ok !== false;
-  // busy: pipelines mid-run; self-update waits for them so no agent work is cut off.
-  const busy = (getLiveAgentsSnapshot().pipelines || []).filter((p: Record<string, any>) => ["implementing", "gate_a", "bugbot", "gate_b", "creating_pr"].includes(p.phase)).length;
-  return c.json({ ok, busy, selfTest: lastSelfTest, credentials: lastCredentials, watchdog: watchdog.status() }, ok ? 200 : 503);
-});
+// Operations for running unattended live in src/ops-routes.ts.
+const { runFactoryPassWatched, inboxNow } = registerOps({ app, logger, getFocusTarget, getSharedStateStore, submitOwnerApproval, scheduleImmediateSlotRefill });
 
 // ---- "Needs you" -> discuss with the research agent, then act on the decision ----
 app.post("/api/inbox/:issue/discuss", async (c) => {

@@ -141,6 +141,11 @@ export function planBacklog({
       continue;
     }
 
+    if (labelSet.has("deferred")) {
+      skipped.push({ issue, reason: "deferred" });
+      continue;
+    }
+
     if (labelSet.has(labelsConfig.blocked)) {
       skipped.push({ issue, reason: "factory_blocked" });
       continue;

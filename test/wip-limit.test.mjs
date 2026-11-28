@@ -23,8 +23,9 @@ function withEnv(vars, fn) {
   }
 }
 
-test("the work-in-progress limit defaults to the concurrency and can be set explicitly", () => {
-  withEnv({ FACTORY_MAX_OPEN_PRS: undefined, FACTORY_WAIT_FOR_PR_DEPLOY: undefined }, () => assert.equal(resolveWipLimit(2), 2));
+test("the work-in-progress limit defaults to 3 (or the concurrency if higher) and can be set explicitly", () => {
+  withEnv({ FACTORY_MAX_OPEN_PRS: undefined, FACTORY_WAIT_FOR_PR_DEPLOY: undefined }, () => assert.equal(resolveWipLimit(2), 3, "default 3"));
+  withEnv({ FACTORY_MAX_OPEN_PRS: undefined, FACTORY_WAIT_FOR_PR_DEPLOY: undefined }, () => assert.equal(resolveWipLimit(5), 5, "or the concurrency, if higher"));
   withEnv({ FACTORY_MAX_OPEN_PRS: undefined, FACTORY_WAIT_FOR_PR_DEPLOY: "true" }, () => assert.equal(resolveWipLimit(3), 1));
   withEnv({ FACTORY_MAX_OPEN_PRS: "4" }, () => assert.equal(resolveWipLimit(2), 4));
   withEnv({ FACTORY_MAX_OPEN_PRS: "0" }, () => assert.equal(resolveWipLimit(2), 0, "0 = no limit"));
@@ -60,8 +61,8 @@ test("no new issue is picked up while open or undeployed PRs fill the work-in-pr
       })
     );
     assert.deepEqual(res.results, [], "nothing new was claimed");
-    assert.equal(res.wipLimit, 2);
-    assert.ok(res.waitingOnOpenPrs.length >= 2, `waiting on open PRs: ${JSON.stringify(res.waitingOnOpenPrs)}`);
+    assert.equal(res.wipLimit, 3, "default limit 3; 4 open or undeployed PRs fill it");
+    assert.ok(res.waitingOnOpenPrs.length >= 3, `waiting on open PRs: ${JSON.stringify(res.waitingOnOpenPrs)}`);
   } finally {
     state.close();
     fake.restore();
@@ -86,9 +87,10 @@ test("Run Next's one-issue pass uses the factory's limit, and an explicit 'start
     );
   try {
     state.upsertItem("o/r", 1, { repo: "o/r", stage: "blocked", prNumber: 101 });
-    assert.equal((await pass({})).waitingOnOpenPrs, undefined, "1 open PR, limit 2: room for one more even in a one-issue pass");
+    assert.equal((await pass({})).waitingOnOpenPrs, undefined, "1 open PR, limit 3: room for more even in a one-issue pass");
     state.upsertItem("o/r", 2, { repo: "o/r", stage: "pr_open", prNumber: 102 });
-    assert.equal((await pass({})).waitingOnOpenPrs?.length, 2, "2 open PRs fill the limit");
+    state.upsertItem("o/r", 3, { repo: "o/r", stage: "pr_open", prNumber: 103 });
+    assert.equal((await pass({})).waitingOnOpenPrs?.length, 3, "3 open PRs fill the limit");
     assert.equal((await pass({ ignoreWipLimit: true })).waitingOnOpenPrs, undefined, "start anyway");
   } finally {
     state.close();

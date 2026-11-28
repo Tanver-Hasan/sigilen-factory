@@ -1,6 +1,7 @@
 import { projectRules, semgrepRuleCount } from "./project-rules.mjs";
 import { recordRuleActivity, retiredSemgrepIds, semgrepRuleIdsFromOutput, suppressedRuleIds } from "./rule-store.mjs";
 import fs from "node:fs";
+import { runCmd } from "./exec.mjs";
 import path from "node:path";
 import { FACTORY_ROOT, renderPrompt } from "./config.mjs";
 import { LessonsAndEvalsStore } from "./lessons.mjs";
@@ -269,6 +270,7 @@ export async function runGateA({
   extraEnv = null,
   onlyChecks = null,
   skipChecks = null,
+  enforceSize = false,
   _lowConcurrencyRetry = false,
 }) {
   const results = [];
@@ -279,6 +281,27 @@ export async function runGateA({
     issueLabels: issue.labels,
     changedFiles,
   });
+  // Forbidden CI/config edits are reverted to main instead of costing fix attempts (an issue that really is CI
+  // work needs the ci/tooling label). FACTORY_REVERT_FORBIDDEN=false keeps the old fail-and-fix behaviour.
+  if (!gateIntegrity.ok && process.env.FACTORY_REVERT_FORBIDDEN !== "false" && worktreePath) {
+    const base = `origin/${repoConfig.defaultBranch || "main"}`;
+    const reverted = [];
+    for (const f of gateIntegrity.violations) {
+      const onMain = await runCmd("git", ["-C", worktreePath, "cat-file", "-e", `${base}:${f}`]);
+      const res = onMain.code === 0
+        ? await runCmd("git", ["-C", worktreePath, "checkout", base, "--", f])
+        : await runCmd("git", ["-C", worktreePath, "rm", "-q", "-f", "--cached", "--ignore-unmatch", "--", f]).then(() => {
+            fs.rmSync(path.join(worktreePath, f), { force: true });
+            return { code: 0 };
+          });
+      if (res.code === 0) reverted.push(f);
+    }
+    if (reverted.length === gateIntegrity.violations.length) {
+      logger?.warn?.("gate_integrity_reverted", { issue: issue.number, files: reverted });
+      changedFiles = changedFiles.filter((f) => !reverted.includes(f));
+      gateIntegrity.ok = true;
+    }
+  }
   if (!gateIntegrity.ok) {
     return {
       passed: false,
@@ -291,6 +314,25 @@ export async function runGateA({
         },
       ],
     };
+  }
+
+  // Size budget on the first build: one PR stays reviewable; the rest becomes follow-up issues (split_off).
+  if (enforceSize && worktreePath) {
+    const sizeLimit = Number(process.env.FACTORY_PR_MAX_LINES ?? 1200);
+    const lines = sizeLimit > 0 && !(issue.labels || []).includes("large-change-ok") ? await countChangedLines(worktreePath, repoConfig) : 0;
+    if (sizeLimit > 0 && lines > sizeLimit) {
+      return {
+        passed: false,
+        results: [
+          {
+            name: "change-size",
+            passed: false,
+            durationMs: 0,
+            output: `This change is ${lines} lines (limit ${sizeLimit}, not counting tests, docs, generated and lock files). Keep the first shippable part in this PR and list the rest in "split_off" so it becomes follow-up issues.`,
+          },
+        ],
+      };
+    }
   }
 
   // Research-owned paths (architecture design documents): coding agents must not edit them.
@@ -680,8 +722,14 @@ export async function runGateB({
   const repoFull = `${repoConfig?.owner || ""}/${repoConfig?.name || ""}`;
   // Security-sensitive diffs always get the top tier; otherwise the verifier matches the issue's
   // risk tier (fast for docs). FACTORY_VERIFIER_TIER=high restores top-tier verification for all.
+  // Small, docs-only or test-only changes get the fast verifier (security-sensitive diffs never do).
+  const changed = diffSummary?.changedFiles || [];
+  const changedLines = Number(diffSummary?.linesChanged ?? (Number(diffSummary?.additions) + Number(diffSummary?.deletions)));
+  const simpleChange =
+    changed.length > 0 &&
+    (changed.every((f) => /\.(md|mdx|txt)$|(^|\/)docs?\/|\.test\.[a-z]+$|(^|\/)__tests__\//i.test(f)) || (Number.isFinite(changedLines) && changedLines < 60));
   const verifierTier =
-    secReview.elevated || process.env.FACTORY_VERIFIER_TIER === "high" ? "high" : selectModelTier(issue.labels);
+    secReview.elevated || process.env.FACTORY_VERIFIER_TIER === "high" ? "high" : simpleChange ? "fast" : selectModelTier(issue.labels);
   const invokeVerifier = (cfg) =>
     invokeAgent({
       config: cfg,
@@ -993,4 +1041,31 @@ export function researchOwnedViolations(repoConfig, changedFiles = []) {
   const inOwned = owned.paths.map(globToRegExp);
   const allowed = (owned.allow || []).map(globToRegExp);
   return changedFiles.filter((f) => inOwned.some((re) => re.test(f)) && !allowed.some((re) => re.test(f)));
+}
+
+const SIZE_EXEMPT = /(^|\/)(pnpm-lock\.yaml|package-lock\.json|yarn\.lock)$|\.(md|mdx|snap|txt)$|\.test\.[a-z]+$|(^|\/)__tests__\//;
+
+/** Lines changed against the merge base (tracked edits plus new files), excluding tests, docs, generated and lock files. */
+export async function countChangedLines(worktreePath, repoConfig) {
+  const generated = new Set((repoConfig?.generatedFiles || []).map((x) => x.path));
+  const counted = (f) => f && !generated.has(f) && !SIZE_EXEMPT.test(f);
+  const base = (await runCmd("git", ["-C", worktreePath, "merge-base", `origin/${repoConfig?.defaultBranch || "main"}`, "HEAD"])).stdout?.trim();
+  let lines = 0;
+  if (base) {
+    const numstat = await runCmd("git", ["-C", worktreePath, "diff", "--numstat", base]);
+    for (const row of String(numstat.stdout || "").split("\n")) {
+      const [a, d, f] = row.split("\t");
+      if (counted(f)) lines += (Number(a) || 0) + (Number(d) || 0);
+    }
+  }
+  const untracked = await runCmd("git", ["-C", worktreePath, "ls-files", "--others", "--exclude-standard"]);
+  for (const f of String(untracked.stdout || "").split("\n").filter(counted)) {
+    try {
+      const p = path.join(worktreePath, f);
+      if (fs.statSync(p).size < 1_000_000) lines += fs.readFileSync(p, "utf8").split("\n").length;
+    } catch {
+      // unreadable file: not counted
+    }
+  }
+  return lines;
 }
