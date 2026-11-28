@@ -13,18 +13,6 @@ You are fixing specific verification or review failures on an in-progress implem
 ## Project Rules (Learned From This Repo's Reviews — Mandatory)
 {{PROJECT_RULES}}
 
-## Previous Fix Attempts (Do Not Repeat Already-Completed Work)
-{{PREVIOUS_ATTEMPTS}}
-
-## Failure Stage
-{{FAILURE_STAGE}}
-
-## Failures / Findings to Fix
-{{FAILURE_DETAILS}}
-
-## Original Issue Acceptance Criteria
-{{ISSUE_BODY}}
-
 ## Required Final Output
 End your response with a single fenced JSON block:
 
@@ -38,3 +26,18 @@ End your response with a single fenced JSON block:
 
 ## Skills to use
 - **fix-ci** for a failing check, test, typecheck or lint; **resolve-review-threads** for review or Gate B findings.
+
+<!-- Everything above is the same for every fix in this repo (cache-friendly); everything below is this fix's. -->
+## Previous Fix Attempts (Do Not Repeat Already-Completed Work)
+{{PREVIOUS_ATTEMPTS}}
+
+## Failure Stage
+{{FAILURE_STAGE}}
+
+## Failures / Findings to Fix
+{{FAILURE_DETAILS}}
+
+## Original Issue Acceptance Criteria
+{{ISSUE_BODY}}
+
+End with the JSON block described in "Required Final Output" above.

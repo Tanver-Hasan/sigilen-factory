@@ -116,3 +116,16 @@ test("tests first: criteria plus code changes with no test file go back before G
   assert.equal(testsFirstGap({ issueBody: body, changedFiles: ["packages/server/wrangler.toml", ".github/workflows/ci.yml"] }), false, "config and CI-only changes are exempt");
   assert.equal(testsFirstGap({ issueBody: "No criteria here", changedFiles: ["packages/server/src/a.ts"] }), false);
 });
+
+test("effort by stage and cache-friendly prompts: mechanical fixes on the fast tier; variable parts at the end of prompts", async () => {
+  const { fixerTierFor } = await import("../src/orchestrator.mjs");
+  assert.equal(fixerTierFor({ name: "lint" }, "high"), "fast");
+  assert.equal(fixerTierFor({ name: "affected-typecheck" }, "standard"), "fast");
+  assert.equal(fixerTierFor({ name: "affected-test" }, "fast"), "standard", "test failures need judgment");
+  assert.equal(fixerTierFor({ name: "threat-model-check" }, "high"), "high");
+  for (const name of ["implementer", "fixer"]) {
+    const text = fs.readFileSync(new URL(`../prompts/${name}.md`, import.meta.url), "utf8");
+    assert.ok(text.indexOf("{{ISSUE_BODY}}") > text.indexOf("## Required Final Output"), `${name}: the issue comes after the stable instructions`);
+    assert.ok(text.indexOf("{{PROJECT_RULES}}") < text.indexOf("{{ISSUE_BODY}}"), `${name}: project rules stay in the stable prefix`);
+  }
+});

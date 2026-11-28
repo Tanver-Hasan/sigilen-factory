@@ -166,6 +166,17 @@ export function issueSize(body) {
   return { criteria, packages, large: criteria > maxCriteria || packages > maxPackages };
 }
 
+/**
+ * Effort by stage: mechanical Gate A failures (lint, format, typecheck, migration numbering) go to the fast tier; test,
+ * threat-model and audit failures need judgment and get the issue's tier (at least standard). #1129's fast-tier fixer
+ * rewrote a guard test into an assertion that could never pass.
+ */
+export function fixerTierFor(failedStep, issueTier = "standard") {
+  const name = String(failedStep?.name || "");
+  if (/lint|format|fmt|typecheck|migration-numbers/i.test(name)) return "fast";
+  return issueTier === "high" ? "high" : "standard";
+}
+
 /** True when every CLI in the verifier chain is in a cooldown right now. */
 export function noVerifierAvailable(config, state) {
   const chain = [config.runtime.verifierDriver, ...String(config.runtime.verifierFailover || "").split(",")].map((d) => String(d || "").trim()).filter(Boolean);
@@ -1060,7 +1071,7 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
           state,
           logger: log,
           role: "fixer",
-          tier: "fast",
+          tier: fixerTierFor(failedStep, tier),
           prompt: fixPrompt,
           resumeSessionId: state.getItem(repoFull, issue.number)?.claudeSessionId || null,
           worktreePath: wt.worktreePath,
