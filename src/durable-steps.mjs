@@ -81,7 +81,8 @@ export async function reportAfterMergeStuck(input, stage) {
 // ---- issue pipeline step ----
 
 /** The whole existing pipeline for one issue, with the scheduler's CLI choice; returns its (serializable) result. */
-export async function runIssuePipelineStep(input) {
+/** @param {{ repo: string, issue: number, epic: number | null, runtime?: Record<string, string> }} input @param {{ stopAfter?: string | null }} [opts] */
+export async function runIssuePipelineStep(input, { stopAfter = null } = {}) {
   const { config, repoConfig } = contextFor(input.repo);
   Object.assign(config.runtime, input.runtime || {});
   const { fetchSingleIssue } = await import("./github.mjs");
@@ -98,7 +99,26 @@ export async function runIssuePipelineStep(input) {
       issue: { ...issue, labels: names(issue.labels) },
       state,
       logger: createLogger({ service: "durable-issue", repo: input.repo, issue: input.issue }),
+      stopAfter,
     });
     return JSON.parse(JSON.stringify(res ?? {}));
   });
+}
+
+// ---- PR Pilot steps ----
+
+/** Open factory PRs not yet owned by a durable PR Pilot run. */
+export function openPrsAwaitingPilot(items, repoFull) {
+  return items.filter((it) => it.repo === repoFull && (it.stage === "pr_open" || it.stage === "ready_for_review") && it.prNumber && !it.durablePrPilot);
+}
+
+/** One PR Pilot pass for this PR only (CI fixes, reviews, rebuilds, merge); returns "open", "merged" or "closed". */
+export async function pilotPrOnce(input) {
+  const { config, repoConfig } = contextFor(input.repo);
+  const { shepherdOpenPrs } = await import("./shepherd.mjs");
+  const { fetchPrDetails } = await import("./github.mjs");
+  const { createLogger } = await import("./logger.mjs");
+  await withStore((state) => shepherdOpenPrs({ config, repoConfig, state, logger: createLogger({ service: "durable-pr-pilot", repo: input.repo, issue: input.issue }), onlyPrs: new Set([input.pr]) }));
+  const pr = await fetchPrDetails(repoConfig.owner, repoConfig.name, input.pr).catch(() => null);
+  return pr?.state === "MERGED" ? "merged" : pr?.state === "CLOSED" ? "closed" : "open";
 }

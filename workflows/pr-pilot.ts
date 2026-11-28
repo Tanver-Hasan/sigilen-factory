@@ -1,0 +1,31 @@
+import { sleep } from "workflow";
+
+export interface PrPilotInput {
+  repo: string;
+  issue: number;
+  pr: number;
+}
+
+/** Start token that admits one PR Pilot run per PR. */
+export const prPilotRunToken = (repo: string, pr: number) => `pr-run:${repo}#${pr}`;
+
+/**
+ * Durable PR Pilot for one PR: a pass every 5 minutes (PR Pilot's existing logic for this PR only: CI fixes, review
+ * threads, rebuilds, auto-merge) until the PR is merged or closed. Survives restarts; once merged, the after-merge
+ * workflow takes over. Gives up after ~7 days of no change (the regular pass then picks the PR up again).
+ */
+export async function prPilotWorkflow(input: PrPilotInput) {
+  "use workflow";
+  for (let i = 0; i < 2016; i++) {
+    const state = await pilotOnce(input);
+    if (state !== "open") return { state };
+    await sleep("5m");
+  }
+  return { state: "open", gaveUp: true };
+}
+
+async function pilotOnce(input: PrPilotInput): Promise<string> {
+  "use step";
+  const { pilotPrOnce } = await import("../src/durable-steps.mjs");
+  return pilotPrOnce(input);
+}

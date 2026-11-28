@@ -10,19 +10,30 @@ export interface IssueRunInput {
 export const issueRunToken = (repo: string, issue: number) => `issue-run:${repo}#${issue}`;
 
 /**
- * Durable issue pipeline (phase 1): the whole existing pipeline (claim → implement → Gate A → fixes → Gate B → PR)
- * runs as one step. If the process dies mid-run, the engine runs the step again once, and the pipeline resumes from
- * its recorded stage and saved checkpoint. Later phases split it into one step per stage.
+ * Durable issue pipeline (phase 2): two steps.
+ *  1. implement: claim, worktree, implementer run; ends once the implementation is recorded (worktree kept,
+ *     checkpoint saved). A crash mid-run re-runs it once, resuming from the latest checkpoint.
+ *  2. verify and publish: resumes at Gate A from the kept worktree, then fixes, Gate B and the PR. A crash re-runs
+ *     only this step; the finished implementation is never repeated.
  */
 export async function issuePipelineWorkflow(input: IssueRunInput) {
   "use workflow";
-  return await runPipeline(input);
+  const implemented = await implementStep(input);
+  if (implemented.status !== "implemented") return implemented;
+  return await verifyAndPublishStep(input);
 }
 
-async function runPipeline(input: IssueRunInput): Promise<Record<string, unknown>> {
+async function implementStep(input: IssueRunInput): Promise<Record<string, unknown>> {
+  "use step";
+  const { runIssuePipelineStep } = await import("../src/durable-steps.mjs");
+  return runIssuePipelineStep(input, { stopAfter: "implemented" });
+}
+
+async function verifyAndPublishStep(input: IssueRunInput): Promise<Record<string, unknown>> {
   "use step";
   const { runIssuePipelineStep } = await import("../src/durable-steps.mjs");
   return runIssuePipelineStep(input);
 }
-// One automatic re-run after a crash; the pipeline's own retries and escalation handle everything else.
-(runPipeline as unknown as { maxRetries: number }).maxRetries = 1;
+// One automatic re-run after a crash per step; the pipeline's own retries and escalation handle everything else.
+(implementStep as unknown as { maxRetries: number }).maxRetries = 1;
+(verifyAndPublishStep as unknown as { maxRetries: number }).maxRetries = 1;

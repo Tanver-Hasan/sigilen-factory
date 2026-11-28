@@ -97,3 +97,17 @@ test("claimed issues run as durable workflow runs when durable workflows are on,
   assert.match(src, /"use workflow"/);
   assert.match(src, /maxRetries = 1/);
 });
+
+test("durable PR Pilot: one run per open factory PR; the workflow loops until merged or closed", async () => {
+  const { openPrsAwaitingPilot } = await import("../src/durable-steps.mjs");
+  const items = [
+    { repo: "o/r", issueNumber: 1, stage: "pr_open", prNumber: 11 },
+    { repo: "o/r", issueNumber: 2, stage: "ready_for_review", prNumber: 12 },
+    { repo: "o/r", issueNumber: 3, stage: "pr_open", prNumber: 13, durablePrPilot: true },
+    { repo: "o/r", issueNumber: 4, stage: "merged", prNumber: 14 },
+  ];
+  assert.deepEqual(openPrsAwaitingPilot(items, "o/r").map((i) => i.prNumber), [11, 12]);
+  const src = fs.readFileSync(new URL("../workflows/pr-pilot.ts", import.meta.url), "utf8");
+  assert.match(src, /if \(state !== "open"\) return \{ state \}/);
+  assert.match(src, /sleep\("5m"\)/);
+});

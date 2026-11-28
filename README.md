@@ -274,10 +274,14 @@ Set a **read-only** Cloudflare token (`CLOUDFLARE_READONLY_API_TOKEN` + `CLOUDFL
   reruns, remediation issue, canary probes, rollback, verification comment), then sleeps until the after-deploy
   checks are due and runs them; PR Pilot and the after-deploy cron skip issues a durable run owns. It ends on
   deployed, failed, skipped (no deploy ran) or unverified, and alerts after about 12 hours without a result.
-  Third: the **issue pipeline** (phase 1): every claimed issue runs as one durable run (one
-  per issue), carrying the scheduler's CLI choice; the existing pipeline runs as a single step, so a crash re-runs it
-  once and it resumes from its recorded stage and checkpoint. Next phase: one step per stage (implement, Gate A, each
-  fix, Gate B, PR) so a restart continues at the exact step.
+  Third: the **issue pipeline** (phase 2): every claimed issue runs as one durable run (one per issue) in two steps:
+  *implement* (claim, worktree, implementer; ends once the implementation is recorded, worktree kept and
+  checkpointed) and *verify and publish* (resumes at Gate A from the kept worktree, then fixes, Gate B, PR). A crash
+  re-runs only the current step, once; a finished implementation is never repeated. Fourth: **PR Pilot** — each open
+  factory PR gets a durable run that does a PR Pilot pass for that PR every 5 minutes (CI fixes, review threads,
+  rebuilds, auto-merge) until it is merged (the after-merge run takes over) or closed; the regular pass skips PRs a
+  durable run owns. CLI agent runs cannot be re-attached after a crash (they are processes, not stored
+  conversations), so their equivalent of Flue's dispatch/read split is the checkpoint the next attempt resumes from.
 - **Fewer repeated blocks and faster decisions**:
   - *Wiring check* (before Gate B, 0 tokens): a new export in production source that nothing outside tests uses is
     sent back to the fixer (`FACTORY_WIRING_CHECK=false` turns it off).

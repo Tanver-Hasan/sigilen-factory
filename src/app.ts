@@ -56,10 +56,10 @@ import { mergeAnyway } from "./merge-override.mjs";
 import { registerOps } from "./ops-routes.ts";
 import { isOn } from "./switches.mjs";
 import { startAppIdentity } from "./github-app.mjs";
-import { bootDurable, durableEnabled, ensureAfterMergeWorkflow, ensureDecisionWorkflow, mountDurableAdminRoutes, mountDurableRoutes, resolveDecision, runIssueDurably } from "./durable.ts";
+import { bootDurable, durableEnabled, ensureAfterMergeWorkflow, ensureDecisionWorkflow, ensurePrPilotWorkflow, mountDurableAdminRoutes, mountDurableRoutes, resolveDecision, runIssueDurably } from "./durable.ts";
 import { durableWanted } from "./durable-flag.mjs";
 import { setDurableIssueRunner } from "./orchestrator.mjs";
-import { mergedAwaitingFollowUp, waitingForOwner } from "./durable-steps.mjs";
+import { mergedAwaitingFollowUp, openPrsAwaitingPilot, waitingForOwner } from "./durable-steps.mjs";
 import { setActionSink } from "./github.mjs";
 import { setIssueLogSink } from "./logger.mjs";
 import { sendFactoryAlert } from "./alerts.mjs";
@@ -246,7 +246,15 @@ async function syncDecisionRuns() {
       afterMerge++;
     }
   }
-  return { started, afterMerge };
+  // Open factory PRs: a durable PR Pilot run takes over each (the regular pass then skips it).
+  let prPilot = 0;
+  for (const it of openPrsAwaitingPilot(state.listItems?.() || [], repoFull)) {
+    if (await ensurePrPilotWorkflow(repoFull, it.issueNumber, Number(it.prNumber)).catch(() => false)) {
+      state.upsertItem(repoFull, it.issueNumber, { durablePrPilot: true });
+      prPilot++;
+    }
+  }
+  return { started, afterMerge, prPilot };
 }
 new Cron(process.env.FACTORY_DURABLE_SYNC_SCHEDULE || "*/10 * * * *", { protect: true }, () => void syncDecisionRuns().catch(() => {}));
 app.post("/api/durable/decisions/sync", async (c) => c.json({ enabled: durableEnabled(), ...(await syncDecisionRuns()) }));

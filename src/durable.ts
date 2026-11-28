@@ -15,6 +15,7 @@ import * as wfWebhook from "../.well-known/workflow/v1/webhook.mjs";
 import { decisionRunToken, decisionToken, ownerDecisionWorkflow } from "../workflows/owner-decision.ts";
 import { afterMergeRunToken, afterMergeWorkflow } from "../workflows/after-merge.ts";
 import { issuePipelineWorkflow, issueRunToken } from "../workflows/issue-pipeline.ts";
+import { prPilotRunToken, prPilotWorkflow } from "../workflows/pr-pilot.ts";
 
 type Log = { info: (e: string, f?: Record<string, unknown>) => void; warn: (e: string, f?: Record<string, unknown>) => void };
 
@@ -222,4 +223,16 @@ export function mountDurableAdminRoutes(app: Hono) {
     const res = await workflowCli(["cancel", id]);
     return res.code === 0 ? c.json({ ok: true }) : c.json({ error: String(res.stderr || res.stdout).slice(0, 300) }, 502);
   });
+}
+
+/** One durable PR Pilot run per open factory PR. */
+export async function ensurePrPilotWorkflow(repo: string, issue: number, pr: number) {
+  if (!durableEnabled()) return false;
+  try {
+    await start(prPilotWorkflow, [{ repo, issue, pr }], { experimental_hook: { token: prPilotRunToken(repo, pr) } } as never);
+    return true;
+  } catch (err) {
+    if (/HookConflict|conflict|already/i.test(`${(err as Error)?.name} ${(err as Error)?.message}`)) return true;
+    throw err;
+  }
 }

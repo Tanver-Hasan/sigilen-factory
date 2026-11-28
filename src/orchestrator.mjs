@@ -291,7 +291,7 @@ export async function processSingleIssue(args) {
   }
 }
 
-async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, state, logger }) {
+async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, state, logger, stopAfter = null }) {
   // Strip text GitHub hides from humans but agents read in full (prompt-injection carrier).
   issue = { ...issue, body: sanitizeUntrustedText(issue.body) };
   if (epic) epic = { ...epic, body: sanitizeUntrustedText(epic.body) };
@@ -780,6 +780,16 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
         implSummary: implJson?.summary || "",
       });
       state.markStage(repoFull, issue.number, "implementedAt");
+      // Durable pipeline (phase 2): the "implement" step ends here, keeping the worktree; the next step resumes at
+      // Gate A from it (resolveResumeStage sees implCompleted), so a restart never re-runs a finished implementation.
+      if (stopAfter === "implemented") {
+        keepWorktree = true;
+        await saveCheckpoint({ worktreePath: wt.worktreePath, issueNumber: issue.number })
+          .then((r) => r.saved && state.upsertItem(repoFull, issue.number, { checkpointSha: r.sha, checkpointAt: new Date().toISOString() }))
+          .catch(() => {});
+        log.info("durable_step_implemented", {});
+        return { status: "implemented", issue: issue.number };
+      }
     }
 
     // Closed-loop Gate A -> Gate B verification cycles

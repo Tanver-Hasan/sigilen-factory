@@ -348,12 +348,18 @@ export function collectActionablePrFeedback(pr, addressedFeedbackIds = [], { all
  */
 const inFlightPrPilotKeys = new Set();
 
-export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
+export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyPrs = null }) {
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const lessonsStore = config?.runtime?.stateFile
     ? new LessonsAndEvalsStore(path.join(path.dirname(config.runtime.stateFile), "lessons.json"))
     : null;
   let openPrs = await listOpenFactoryPrs(repoConfig.owner, repoConfig.name);
+  // A durable PR Pilot run owns its PR: it calls this for that PR only (onlyPrs), and the regular pass skips it.
+  if (onlyPrs) openPrs = openPrs.filter((p) => onlyPrs.has(p.number));
+  else if (durableReady()) {
+    const owned = new Set((state.listItems?.() || []).filter((it) => it.durablePrPilot && it.prNumber).map((it) => it.prNumber));
+    openPrs = openPrs.filter((p) => !owned.has(p.number));
+  }
   const outcomes = [];
   // Remember why fix attempts were rejected, so the "blocked" comment can say so.
   const REJECTED = { shepherd_gate_a_failed: "Gate A failed on the fix", shepherd_gate_b_failed: "Gate B rejected the fix", ci_fix_still_failing: "the failing CI test still failed after the fix", ci_unreproducible: "the CI failure could not be reproduced" };
@@ -1424,6 +1430,9 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
     }
   }
 
+  // A single-PR pass (durable PR Pilot) ends here: after-merge follow-up and the other per-pass work belong to the
+  // regular pass and the after-merge workflow.
+  if (onlyPrs) return outcomes;
   // 3. Follow up merged PRs (deploy, canary, after-deploy checks); issues owned by a durable after-merge run are skipped.
   await followUpAfterMerge({ config, repoConfig, state, logger, openPrs, outcomes, skipDurable: durableReady() });
 
