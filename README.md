@@ -129,6 +129,9 @@ refused. A CLI agent run is a process, not a stored conversation, so it cannot b
 checkpoint the next attempt resumes from plays that role.
 
 ### Crash recovery and checks
+- **Lock renewal (Workflow SDK 5.8):** a running step renews its queue lock every few seconds; if the factory dies
+  mid-step, the step is delivered again within about 45 seconds (`WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS`, 30), and
+  a long step that is still running is never delivered twice.
 - **After a restart** the previous process's queue locks are released, so each interrupted step is delivered again and
   its run continues (durable runs are kept, never cancelled; `FACTORY_DURABLE_CANCEL_ORPHANS=true` is an escape hatch).
   Start-up resume leaves issues a durable run owns to the engine.

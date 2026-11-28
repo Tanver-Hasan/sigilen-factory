@@ -34,8 +34,8 @@
     "@flue/runtime": "^2.3.1",
     "@flue/vite": "^2.3.1",
     "@formkit/auto-animate": "0.10.2",
-    "@workflow/rollup": "5.0.13",
-    "@workflow/world-postgres": "5.4.1",
+    "@workflow/rollup": "5.0.15",
+    "@workflow/world-postgres": "5.5.0",
     "croner": "^11.0.1",
     "hono": "^4.13.22",
     "lucide-react": "^1.80.0",
@@ -43,7 +43,7 @@
     "react-dom": "^19.3.1",
     "valibot": "^1.5.0",
     "vite": "^8.3.8",
-    "workflow": "5.7.1"
+    "workflow": "5.8.0"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.5",

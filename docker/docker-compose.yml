@@ -75,6 +75,8 @@ services:
       FACTORY_STATE_FILE: /state/state.json
       WORKFLOW_TARGET_WORLD: ${WORKFLOW_TARGET_WORLD:-@workflow/world-postgres}
       WORKFLOW_POSTGRES_URL: ${WORKFLOW_POSTGRES_URL:-postgres://world:${WORKFLOW_DB_PASSWORD:-world}@workflow-postgres:5432/world}
+      # A running step renews its queue lock; if the factory dies mid-step, the step is delivered again within ~45 s.
+      WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS: ${WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS:-30}
       FLUE_DB_PATH: /state/flue.db
       FACTORY_REPOS_VOLUME: verifyx-factory-repos
       FACTORY_PNPM_VOLUME: verifyx-factory-pnpm-store
