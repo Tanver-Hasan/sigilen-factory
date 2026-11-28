@@ -96,8 +96,35 @@ export function updateAttemptById(state, id, patch) {
 }
 
 export function setOutcome(state, repo, issueNumber, outcome, patch = {}) {
-  return updateAttempt(state, repo, issueNumber, (a) => Object.assign(a, patch, { outcome }));
+  // Every block records why: a factory failure (loop, paused CLIs, infrastructure) or a code failure (gates, review,
+  // deploy). Model scores count code failures only, so a paused CLI does not make another model look bad.
+  const extra = outcome === "blocked" ? classifyBlock(patch.blockedReason || "") : {};
+  return updateAttempt(state, repo, issueNumber, (a) => Object.assign(a, patch, extra, { outcome }));
 }
+
+/** Why a run blocked: { blockClass: factory | code | owner | unknown, blockKind }. */
+export function classifyBlock(reason) {
+  const r = String(reason || "");
+  const rules = [
+    ["factory", "loop", /same tool call kept repeating|\bloop(ed|ing)?\b/i],
+    ["factory", "cli_paused", /rate.?limit|cooling down|paused|every (implementer )?cli|usage limit|credits/i],
+    ["factory", "infra", /infrastructure problem|docker|expired login|login (expired|failed)|missing cli|no space left/i],
+    ["factory", "verifier_malformed", /returned malformed output/i],
+    ["factory", "worktree", /worktree (is )?missing|checkpoint restore failed/i],
+    ["owner", "owner_decision", /looks like a secret|decision needed|needs your decision|owner decision/i],
+    ["code", "wiring", /wiring-check|not wired into production/i],
+    ["code", "ui_coverage", /ui-coverage|touches no ui package/i],
+    ["code", "gate_a", /gate a failed/i],
+    ["code", "security", /security gate|security finding/i],
+    ["code", "gate_b", /independent verifier rejected|gate b/i],
+    ["code", "deploy", /deploy/i],
+  ];
+  for (const [blockClass, blockKind, re] of rules) if (re.test(r)) return { blockClass, blockKind };
+  return { blockClass: "unknown", blockKind: "unknown" };
+}
+
+/** A block the code did not cause (the factory's own failure): left out of model scores. */
+export const isFactoryBlock = (a) => a.outcome === "blocked" && a.blockClass === "factory";
 
 /** Record one agent CLI run against the issue's attempt (called for every invokeAgent run). */
 export function recordAgentRun(state, repo, issueNumber, { role, driver, model, ok, usage = null }) {
@@ -156,7 +183,7 @@ function group(attempts, keyOf, minRuns) {
   }
   return [...map.entries()]
     .map(([key, list]) => {
-      const decided = list.filter((a) => DECIDED.has(a.outcome));
+      const decided = list.filter((a) => DECIDED.has(a.outcome) && !isFactoryBlock(a));
       const quality = wilson(decided.filter(isGoodOutcome).length, decided.length);
       return {
         key,
@@ -164,6 +191,7 @@ function group(attempts, keyOf, minRuns) {
         decided: decided.length,
         shipped: list.filter((a) => SHIPPED.has(a.outcome)).length,
         blocked: list.filter((a) => a.outcome === "blocked").length,
+        factoryBlocked: list.filter(isFactoryBlock).length,
         goodRate: quality,
         firstPass: wilson(decided.filter(firstPass).length, decided.length),
         enoughData: decided.length >= minRuns,
@@ -176,7 +204,7 @@ function group(attempts, keyOf, minRuns) {
 
 /** Everything the Evals view needs. Old field names are kept for the existing UI. */
 export function summarizeAttempts(attempts, { minRuns = 5 } = {}) {
-  const decided = attempts.filter((a) => DECIDED.has(a.outcome));
+  const decided = attempts.filter((a) => DECIDED.has(a.outcome) && !isFactoryBlock(a));
   const merged = attempts.filter((a) => SHIPPED.has(a.outcome));
   const prDecided = attempts.filter((a) => SHIPPED.has(a.outcome) || a.outcome === "closed_unmerged");
   const mergedOld = merged.filter((a) => a.mergedAt && Date.now() - Date.parse(a.mergedAt) >= 14 * 86_400_000);
@@ -194,6 +222,9 @@ export function summarizeAttempts(attempts, { minRuns = 5 } = {}) {
     totalRuns: attempts.length,
     shipped: merged.length,
     blocked: attempts.filter((a) => a.outcome === "blocked").length,
+    // Why runs blocked, so factory failures and code failures can be told apart.
+    blockedByKind: attempts.filter((a) => a.outcome === "blocked").reduce((m, a) => ((m[a.blockKind || "unrecorded"] = (m[a.blockKind || "unrecorded"] || 0) + 1), m), {}),
+    blockedByClass: attempts.filter((a) => a.outcome === "blocked").reduce((m, a) => ((m[a.blockClass || "unrecorded"] = (m[a.blockClass || "unrecorded"] || 0) + 1), m), {}),
     shipRatePct: wilson(good, decided.length).rate ?? 0,
     firstPassRatePct: wilson(decided.filter(firstPass).length, decided.length).rate ?? 0,
     avgDurationSec: avg(attempts.filter((a) => a.durationMs).map((a) => a.durationMs / 1000)) ?? 0,
@@ -201,7 +232,7 @@ export function summarizeAttempts(attempts, { minRuns = 5 } = {}) {
     byModel: byImplementer.map((g) => {
       const [driver, model] = g.key.split("/");
       return {
-        key: g.key, driver, model, runs: g.decided, shipped: g.shipped, blocked: g.blocked,
+        key: g.key, driver, model, runs: g.decided, shipped: g.shipped, blocked: g.blocked, factoryBlocked: g.factoryBlocked,
         shipRatePct: g.goodRate.rate ?? 0, shipCi: g.goodRate, firstPassRatePct: g.firstPass.rate ?? 0,
         enoughData: g.enoughData, avgDurationSec: g.avgDurationSec ?? 0, avgCostUsd: g.avgCostUsd,
         defectsCaught: attempts.filter((a) => a.roles?.implementer && `${a.roles.implementer.driver}/${a.roles.implementer.model || "default"}` === g.key).reduce((s, a) => s + (a.gateBDefects || 0), 0),
@@ -247,8 +278,26 @@ export function summarizeAttempts(attempts, { minRuns = 5 } = {}) {
  * after the evidenced ones; with no evidence at all the configured order is unchanged.
  */
 export function rankDriversByEvidence(attempts, { candidates, tier = null, minRuns = 5 }) {
+  const ranked = rankByScore(attempts, { candidates, tier, minRuns });
+  // Quality floor: a CLI that rarely ships (under FACTORY_MIN_SHIP_RATE, 20%, over FACTORY_MIN_SHIP_RUNS, 15, decided
+  // runs that were not factory failures) is not the first choice for anything but simple (fast-tier) issues, even when
+  // no other CLI has enough history to compare with. It stays in the chain as a fallback.
+  if (tier === "fast") return ranked;
+  const floorRate = Number(process.env.FACTORY_MIN_SHIP_RATE ?? 0.2);
+  const floorRuns = Number(process.env.FACTORY_MIN_SHIP_RUNS) || 15;
+  const weak = new Set(
+    ranked.filter((driver) => {
+      const list = attempts.filter((a) => a.roles?.implementer?.driver === driver && DECIDED.has(a.outcome) && !isFactoryBlock(a));
+      return list.length >= floorRuns && list.filter(isGoodOutcome).length / list.length < floorRate;
+    })
+  );
+  if (weak.size === 0 || weak.size === ranked.length) return ranked;
+  return [...ranked.filter((d) => !weak.has(d)), ...ranked.filter((d) => weak.has(d))];
+}
+
+function rankByScore(attempts, { candidates, tier = null, minRuns = 5 }) {
   const score = (driver) => {
-    const pick = (list) => list.filter((a) => a.roles?.implementer?.driver === driver && DECIDED.has(a.outcome));
+    const pick = (list) => list.filter((a) => a.roles?.implementer?.driver === driver && DECIDED.has(a.outcome) && !isFactoryBlock(a));
     let list = tier ? pick(attempts.filter((a) => a.tier === tier)) : [];
     if (list.length < minRuns) list = pick(attempts);
     return list.length >= minRuns ? wilson(list.filter(isGoodOutcome).length, list.length).lo : null;
