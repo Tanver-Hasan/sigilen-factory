@@ -182,6 +182,13 @@ Layers, in the order a change meets them:
 - **CI diagnosis before fixing:** runner or network failures in the CI log are re-run once; a failure that does not
   reproduce locally is re-run as flaky; one that also fails on `main` opens a single P0 issue; only real code failures
   go to the fixer. A Gate B reply without a valid verdict goes to the next verifier.
+- **Gate B rework is planned, not patched:** after a Gate B rejection, a read-only high-tier reviewer first writes a
+  fix plan (root cause, every instance of the same pattern, the design change, the tests that must fail before and
+  pass after, what the threat model must say); the fixer follows it on the high tier. A threat-model entry the verifier
+  says is not mitigated, but which is marked "mitigated" with no gaps, becomes a finding automatically. When the last
+  rework made clear progress (fewer or less serious findings), Gate B gets one extra cycle. If it still fails and the
+  plan needs no decision from you, the factory posts the plan on the issue and retries once with it; only findings
+  that need your decision (scope, product behaviour, a security trade-off) reach Needs you, with the question stated.
 - **Loops stop:** the same failure twice, or 8 failures, stops an issue with one summary for you
   (`FACTORY_SAME_FAILURE_LIMIT`, `FACTORY_ISSUE_ATTEMPT_BUDGET`).
 - **Retries start clean:** a branch that differs from `main` by more than `FACTORY_POLLUTED_DIFF_FILES` (150) files is

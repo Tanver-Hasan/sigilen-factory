@@ -150,6 +150,45 @@ export function hashDiffSummary(diffSummary) {
   return computeDiffHash(`${(diffSummary.changedFiles || []).join("\n")}\0${diffSummary.diff || ""}`);
 }
 
+/** Weighted size of a Gate B rejection: blockers 3, majors 2, others 1, plus each failed criterion. */
+export function verdictDefectScore(verdict) {
+  const weight = { blocker: 3, major: 2 };
+  const defects = (verdict?.defects || []).reduce((n, d) => n + (weight[String(d?.severity || "").toLowerCase()] || 1), 0);
+  const failed = (verdict?.criteria || []).filter((c) => /^fail$/i.test(String(c?.status || c?.result || ""))).length;
+  return defects + failed;
+}
+
+/** The rework plan as instructions for an agent (and for the issue comment). */
+export function formatReworkPlan(plan) {
+  const list = (xs) => (Array.isArray(xs) && xs.length ? xs.map((x) => `- ${x}`).join("\n") : "- (none listed)");
+  return [`**Root cause:** ${plan.rootCause || "(not stated)"}`, "", "**Every instance:**", list(plan.instances), "", `**Approach:** ${plan.approach || "(not stated)"}`, "", "**Tests (fail before, pass after):**", list(plan.tests), ...(plan.threatModel ? ["", `**Threat model:** ${plan.threatModel}`] : [])].join("\n");
+}
+
+/**
+ * Threat-model entries the verifier says are not mitigated, but which threats.json marks "mitigated" with no gaps:
+ * each becomes a finding for the fixer (deterministic, no tokens).
+ */
+export function threatModelConsistencyDefects(worktreePath, verdict) {
+  let doc;
+  try {
+    doc = JSON.parse(fs.readFileSync(path.join(worktreePath, "architecture", "threat-model", "threats.json"), "utf8"));
+  } catch {
+    return [];
+  }
+  const entries = Array.isArray(doc) ? doc : Array.isArray(doc?.threats) ? doc.threats : [];
+  const failing = [...(verdict?.criteria || []).filter((c) => /^fail$/i.test(String(c?.status || c?.result || ""))), ...(verdict?.defects || [])]
+    .map((x) => `${x?.criterion || ""} ${x?.evidence || ""} ${x?.issue || ""}`)
+    .join("\n");
+  const cited = new Set(failing.match(/\b[A-Z]{2,3}-\d{1,3}\b/g) || []);
+  return entries
+    .filter((e) => cited.has(String(e?.id || "")) && /^mitigated$/i.test(String(e?.status || "")) && !(Array.isArray(e?.gaps) ? e.gaps.length : String(e?.gaps || "").trim()))
+    .map((e) => ({
+      severity: "major",
+      file: "architecture/threat-model/threats.json",
+      issue: `${e.id} is marked mitigated with no gaps, but the verifier says it is not mitigated: list the remaining gap, or fix the code and prove it with a test`,
+    }));
+}
+
 export function resolveResumeStage({ resumed, existingItem, currentDiffHash, changedFilesCount }) {
   if (!resumed || !existingItem || !changedFilesCount) return "implementing";
   if (existingItem.stage === "approved" || existingItem.stage === "needs_owner_approval") {
@@ -298,6 +337,8 @@ export async function processSingleIssue(args) {
 async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, state, logger, stopAfter = null }) {
   // Strip text GitHub hides from humans but agents read in full (prompt-injection carrier).
   issue = { ...issue, body: sanitizeUntrustedText(issue.body) };
+  const autoRetryPlan = state.getItem(`${repoConfig.owner}/${repoConfig.name}`, issue.number)?.retryPlan;
+  if (autoRetryPlan) issue = { ...issue, body: `${issue.body || ""}\n\n## Instructions for this retry (the factory's plan after the last review)\n\n${autoRetryPlan}` };
   // Input guardrail: a secret pasted into the issue must not reach agent prompts, logs or transcripts.
   const leaked = scanDiffSecurity({ diff: `${issue.title || ""}\n${issue.body || ""}`.split("\n").map((l) => `+${l}`).join("\n"), changedFiles: [] }).secretFindings;
   if (leaked.length > 0) {
@@ -813,7 +854,13 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
     let gateB = null;
     let diffSummary = resumeDiffSummary;
 
-    for (let verifyCycle = 1; verifyCycle <= config.budgets.maxVerifyCycles; verifyCycle++) {
+    // Gate B budget: maxVerifyCycles, plus one extra cycle when the last rework made clear progress (fewer or less
+    // serious findings). Each rework is planned first by a read-only high-tier reviewer (root cause, every instance).
+    let maxCycles = config.budgets.maxVerifyCycles;
+    let extraCycleUsed = false;
+    let prevDefectScore = null;
+    let lastReworkPlan = null;
+    for (let verifyCycle = 1; verifyCycle <= maxCycles; verifyCycle++) {
       // Skip Gate A on cycle 1 if resuming from a verified identical diff hash
       const reuseCachedGateA =
         verifyCycle === 1 && (resumeStage === "gate_b" || resumeStage === "gate_b_rework");
@@ -1043,13 +1090,31 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
         return { status: "blocked", issue: issue.number };
       }
 
-      if (verifyCycle === config.budgets.maxVerifyCycles) {
+      const defectScore = verdictDefectScore(gateB.verdict);
+      if (verifyCycle === maxCycles && !extraCycleUsed && prevDefectScore !== null && defectScore < prevDefectScore) {
+        maxCycles += 1;
+        extraCycleUsed = true;
+        log.info("gate_b_extra_cycle_for_progress", { cycle: verifyCycle, before: prevDefectScore, now: defectScore });
+      }
+      prevDefectScore = defectScore;
+      if (verifyCycle === maxCycles) {
+        // One automatic retry when the findings need no decision from the owner: the factory's own plan becomes the
+        // retry instructions (posted on the issue), so only genuine decisions reach "Needs you".
+        const priorItem = state.getItem(repoFull, issue.number) || {};
+        if (lastReworkPlan && lastReworkPlan.needsOwnerDecision === false && !priorItem.autoRetried) {
+          const planText = formatReworkPlan(lastReworkPlan);
+          state.upsertItem(repoFull, issue.number, { autoRetried: true, retryPlan: planText, stage: "approved", failures: [], fixRejections: [], reason: "" });
+          await commentOnIssue(repoConfig.owner, repoConfig.name, issue.number, `### Automatic retry\n\nThe independent verifier rejected the change after ${verifyCycle} cycles, and its findings need no decision from you, so the factory retries once with this plan:\n\n${planText}`).catch(() => {});
+          await editIssueLabels(repoConfig.owner, repoConfig.name, issue.number, { add: [config.labels.queued], remove: [config.labels.inProgress, config.labels.blocked] }).catch(() => {});
+          log.info("gate_b_auto_retry_with_plan", { cycle: verifyCycle });
+          return { status: "requeued", issue: issue.number, reason: "auto_retry_with_plan" };
+        }
         await markBlocked(
           config,
           repoConfig,
           issue.number,
           state,
-          `Independent Verifier rejected after ${config.budgets.maxVerifyCycles} cycles:\n\n${formatVerifierMarkdown(gateB.verdict, gateB.driver, gateB.model)}`
+          `Independent Verifier rejected after ${verifyCycle} cycles:\n\n${formatVerifierMarkdown(gateB.verdict, gateB.driver, gateB.model)}${lastReworkPlan?.needsOwnerDecision && lastReworkPlan.ownerQuestion ? `\n\n**Decision needed:** ${lastReworkPlan.ownerQuestion}` : ""}`
         );
         return { status: "blocked", issue: issue.number };
       }
@@ -1095,12 +1160,27 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
       const priorReworkAttempts = Array.isArray(state.getItem(repoFull, issue.number)?.priorFixAttempts)
         ? [...state.getItem(repoFull, issue.number).priorFixAttempts]
         : [];
+      const reworkVerdict = { ...gateB.verdict, defects: [...(gateB.verdict?.defects || []), ...threatModelConsistencyDefects(wt.worktreePath, gateB.verdict)] };
+      const reworkRules = projectRules({ repoConfig, stateFile: config.runtime.stateFile, worktreePath: wt.worktreePath });
+      const planRes = await invokeAgent({
+        config,
+        state,
+        logger: log,
+        role: "verifier",
+        tier: "high",
+        prompt: renderPrompt("rework-planner", { ISSUE_NUMBER: issue.number, ISSUE_TITLE: issue.title, FAILURE_DETAILS: JSON.stringify(reworkVerdict, null, 2), PROJECT_RULES: reworkRules, ISSUE_BODY: issue.body || "" }),
+        worktreePath: wt.worktreePath,
+        baseRepoPath: wt.basePath,
+        readOnly: true,
+      }).catch(() => null);
+      lastReworkPlan = planRes?.ok ? extractFinalJson(planRes.stdout) : null;
+      if (lastReworkPlan) log.info("gate_b_rework_planned", { instances: (lastReworkPlan.instances || []).length, needsOwnerDecision: Boolean(lastReworkPlan.needsOwnerDecision) });
       const reworkPrompt = renderPrompt("fixer", {
-        PROJECT_RULES: projectRules({ repoConfig, stateFile: config.runtime.stateFile, worktreePath: wt.worktreePath }),
+        PROJECT_RULES: reworkRules,
         ISSUE_NUMBER: issue.number,
         ISSUE_TITLE: issue.title,
         FAILURE_STAGE: "Gate B (Independent Verifier)",
-        FAILURE_DETAILS: JSON.stringify(gateB.verdict, null, 2),
+        FAILURE_DETAILS: `${JSON.stringify(reworkVerdict, null, 2)}${lastReworkPlan ? `\n\n## Fix plan (from a read-only review of the code: follow it and fix every instance, not only the cited line)\n\n${formatReworkPlan(lastReworkPlan)}` : ""}`,
         PREVIOUS_ATTEMPTS:
           priorReworkAttempts.length > 0 ? priorReworkAttempts.join("\n") : "(none — first attempt)",
         ISSUE_BODY: issue.body || "",
@@ -1111,7 +1191,8 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
         state,
         logger: log,
         role: "fixer",
-        tier,
+        // The rework is judged by a high-tier verifier: fix it with the high tier too.
+        tier: "high",
         prompt: reworkPrompt,
         resumeSessionId: state.getItem(repoFull, issue.number)?.claudeSessionId || null,
         worktreePath: wt.worktreePath,
