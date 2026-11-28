@@ -97,6 +97,7 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace, rules = null, onOpen
       whatHappens: [
         "Research & Plan chat: the planner reads the repository read-only (AGENTS.md files, packages, threat model, migrations) and compares approaches with real file paths, risks and trade-offs.",
         "It drafts the epic (intent and spec) and atomic sub-issues with exact files, dependencies and testable acceptance criteria.",
+        "Task brief: before the first implementation a research agent (Claude Fable 5.2) writes the definition of done from the code: testable criteria, tests to write first, files and symbols, one example to follow. It starts from a cached project map, and plain code checks every path it names.",
         "Auto-Clarify: a queued issue that fails the readiness check (missing criteria, open questions) gets a clarified spec posted as a comment before any code is written.",
         "Unclear or drifting work comes back here from Learn (stage 7).",
       ],
@@ -122,6 +123,7 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace, rules = null, onOpen
         "Needs you lists decisions, blocked work, rule approvals and login warnings, oldest first. Each opens into a decision card with the reason, rejected fix attempts, review findings and comments.",
         "Suggested decisions are computed ahead of time and grouped by recommendation (approve, defer, park, close); apply a whole group in one click. A digest goes out daily at 09:00.",
         "Each waiting issue has an owner-decision workflow run: it records reminders after 1 and 3 days, alerts after 7, and ends when you approve, defer, park, close or retry.",
+        "Research first: an issue that blocks, or an agent's question for you, goes to a research agent before it reaches this list. It retries with a plan, re-runs CI, waits for other issues, or answers the question from the repository; only what the code cannot settle arrives here, with a recommendation.",
         "The coordinator also reads your comments on the issue as decisions. Issues that must change protected CI files wait here for your `tooling` label.",
       ],
       toolsAndModels: ["Owner decision workflow (Workflow SDK, Postgres)", "Summarize & suggest (read-only CLI run, cached 24 h)", "Optional auto-approve for labels you choose"],
@@ -147,6 +149,7 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace, rules = null, onOpen
         "Claim and worktree: the scheduler claims an issue (up to the work-in-progress limit) and starts it in a pre-warmed checkout of main. A branch that has drifted far from main is rebuilt from main first.",
         "Implementer [rw]: the CLI with the best record on the issue's packages implements it (Claude Code, Cursor, Antigravity or Devin, with failover and circuit breakers). The implement step ends once the implementation is recorded; the worktree is kept and checkpointed.",
         "Gate A [0 tokens]: the repository's own checks (typecheck, lint, format with auto-fix, migrations, threat model), the affected tests, and a flake check: new or changed tests must pass 3 runs.",
+        "Not the change's fault: a Gate A failure whose every error is in a package the change cannot affect does not block it. One Main is broken issue is opened and the issue waits for it. Missing groundwork the implementer finds is queued or opened under the same epic, and the issue resumes when it lands.",
         "Factory Bugbot and wiring check [0 tokens]: Semgrep on the lines the change adds, and a check that new code is used by production code, not only by tests.",
         "Fixer [rw]: repairs each Gate A failure and Gate B defect; the failed check re-runs first. The same failure twice, or 8 failures in total, stops the issue with one summary for you.",
         "Gate B [ro]: an independent verifier on another CLI checks every acceptance criterion and the project rules; any blocker sends the change back to the fixer.",

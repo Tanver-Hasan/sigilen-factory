@@ -35,6 +35,7 @@ import {
   X,
 } from "lucide-react";
 import { SdlcLiveDiagram } from "./components/SdlcLiveDiagram";
+import { SdlcSystemMap } from "./components/SdlcSystemMap";
 import { PlannerSlackChat, type PlannerLiveStream } from "./components/PlannerSlackChat";
 import { ReadableDetails } from "./components/ReadableDetails";
 import { SecurityCenterView } from "./components/SecurityCenterView";
@@ -1599,6 +1600,21 @@ export function App() {
           </div>
 
           {/* VIEW 0: SDLC DESIGN (stages, durable workflows, security layers) */}
+          {view === "overview" && (
+            <SdlcSystemMap
+              counts={{
+                queued: plan?.eligible?.length ?? 0,
+                implementing: livePipelines.filter((p) => p.phase === "implementing").length,
+                gateA: livePipelines.filter((p) => p.phase === "gate_a").length,
+                gateB: livePipelines.filter((p) => p.phase === "gate_b").length,
+                openPrs: (status?.items || []).filter((it) => it.stage === "pr_open" || it.stage === "ready_for_review").length,
+                deploying: (status?.items || []).filter((it) => it.stage === "merged" || it.stage === "monitoring_deploy").length,
+                needsYou: (status?.items || []).filter((it) => it.stage === "needs_owner_approval").length,
+                waiting: (status?.items || []).filter((it) => it.stage === "waiting_dependency").length,
+                blocked: (status?.items || []).filter((it) => it.stage === "blocked").length,
+              }}
+            />
+          )}
           {view === "overview" && (
             <SdlcLiveDiagram
               rules={status?.rules ?? null}
