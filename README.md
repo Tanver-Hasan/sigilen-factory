@@ -658,6 +658,53 @@ connections and skills; `observe()` logs any agent work that fails or is aborted
 - **Regression suite from your own merged PRs:** `node src/cli.mjs evals:mine`, `evals:validate`,
   `evals:run --driver claude [--trials 3] [--no-lessons]`, `evals:report` (pass@1 and pass^k per CLI).
 
+## Task brief (research before each issue)
+
+Before an issue is implemented for the first time, a read-only research run on the latest `main` writes a **task
+brief** (`prompts/task-brief.md`, `src/task-brief.mjs`): testable acceptance criteria (the definition of done), the
+tests to write first, the files and symbols to change, one existing file to follow, the check commands, constraints,
+and what to split off. Paths are checked against the checkout with plain code (a file that does not exist is marked
+as new; an example that does not exist is dropped). The brief is stored with the issue, posted on it as a comment, and
+added to the issue text in every later stage, so the implementer, the fixers and the Gate B reviewer work from the same
+criteria. It replaces Auto-Clarify when it succeeds, unless it finds a question only you can answer. One extra
+high-tier run per issue (two tries at most); `FACTORY_TASK_BRIEF=false` turns it off. Attempts record
+`taskBrief: true`, so ship rates with and without a brief can be compared.
+
+## Unblock research (a blocked issue gets a diagnosis, not just a label)
+
+A blocked issue is researched before it waits for you (`src/unblock-research.mjs`, `prompts/unblock-research.md`).
+On each factory pass, beside the pass and one issue at a time, a read-only research agent gets the factory's evidence
+(the block reason, earlier failures, rejected fixes, the last rework plan, the task brief, the tails of the last agent
+runs) and the latest `main`, finds the root cause and chooses one next step. Plain code then carries it out:
+
+| The research agent finds | The factory does |
+|---|---|
+| The work can succeed with better instructions | Retries with the plan (as the retry instructions; PR fixers get it too) |
+| CI failed or was cancelled for reasons outside the change | Returns the PR to PR Pilot and re-runs CI |
+| Other open issues must land first | Waits for them and resumes automatically |
+| Only you can decide | Posts one question with a recommendation and options; adds `needs-owner-approval` |
+| The factory's own setup is at fault | Records it as a papercut; the issue stays blocked |
+
+Code has the last word: a low-confidence diagnosis, a retry with no plan, a CI re-run with no PR, and any block about
+gate integrity, secrets or security findings become a question for you instead. Each block is researched once, and an
+issue is moved on automatically at most `FACTORY_UNBLOCK_RESEARCH_MAX` (2) times, so research cannot become a retry
+loop. Every diagnosis is posted on the issue and its lesson is kept. `FACTORY_UNBLOCK_RESEARCH=false` turns it off.
+
+## Research runs: strongest model, cached project knowledge, a daily budget
+
+- **Model:** task briefs and unblock research run on the most capable model: Claude Fable 5.2 by default
+  (`FACTORY_RESEARCH_MODEL`, else `FACTORY_PLANNER_MODEL`), failing over only to the CLIs in
+  `FACTORY_RESEARCH_FAILOVER` (default `cursor` on its strongest model). There is no fallback to a weaker default
+  model: with no listed CLI available there is no research run, and the factory carries on without it.
+- **Project knowledge, cached:** `src/project-knowledge.mjs` builds a project map with plain code (no model, no
+  tokens; about 20 ms on VerifyX): the repository's rules, every package with its purpose and check commands, scripts,
+  design documents, migrations, and any facts the repository keeps in `.factory/project-knowledge.md`. It is rebuilt
+  only when the default branch moves and kept in `<state>/project-knowledge/`. It is the first section of every
+  research prompt and is the same text until the repository's structure changes, so prompt caches can reuse it and
+  research starts from the map instead of exploring the layout again. `FACTORY_PROJECT_KNOWLEDGE=false` turns it off.
+- **Budget:** research runs are counted per day (`<state>/research-budget.json`); past
+  `FACTORY_RESEARCH_MAX_PER_DAY` (40; 0 = no limit) briefs and unblock research are skipped until the next day.
+
 ## Research & Plan
 
 - The planner is read-only on GitHub (optional `FACTORY_PLANNER_GH_TOKEN`), issue text is treated as untrusted,
