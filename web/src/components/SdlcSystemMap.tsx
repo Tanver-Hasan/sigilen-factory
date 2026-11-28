@@ -364,9 +364,9 @@ export function SdlcSystemMap({ counts = {} }: { counts?: SystemMapCounts }) {
         </div>
       </div>
 
-      <div className="mt-4 grid gap-4 xl:grid-cols-[1.55fr_1fr]">
-        <div className="overflow-x-auto rounded-xl border border-white/[0.06] bg-[#0b101b] p-2">
-          <svg viewBox={`0 0 1000 ${height}`} className="h-auto w-full min-w-[720px]" role="img" aria-label={view === "journey" ? "Flow of one issue through the factory" : "Parts of the factory"}>
+      <div className="mt-4 grid gap-4 min-[1900px]:grid-cols-[1.55fr_1fr]">
+        <div className="rounded-xl border border-white/[0.06] bg-[#0b101b] p-2">
+          <svg viewBox={`0 0 1000 ${height}`} className="h-auto w-full" role="img" aria-label={view === "journey" ? "Flow of one issue through the factory" : "Parts of the factory"}>
             <defs>
               <marker id="sysmap-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
                 <path d="M2 1L8 5L2 9" fill="none" stroke="context-stroke" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
