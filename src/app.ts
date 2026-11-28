@@ -56,10 +56,10 @@ import { mergeAnyway } from "./merge-override.mjs";
 import { registerOps } from "./ops-routes.ts";
 import { isOn } from "./switches.mjs";
 import { startAppIdentity } from "./github-app.mjs";
-import { bootDurable, durableEnabled, ensureAfterMergeWorkflow, ensureDecisionWorkflow, ensurePrPilotWorkflow, mountDurableAdminRoutes, mountDurableRoutes, resolveDecision, runIssueDurably, wakeDurableFromWebhook } from "./durable.ts";
+import { bootDurable, durableEnabled, ensureAfterMergeWorkflow, ensureDecisionWorkflow, ensurePrPilotWorkflow, mountDurableAdminRoutes, mountDurableRoutes, resolveDecision, runIssueDurably, startDurableSelfTest, wakeDurableFromWebhook } from "./durable.ts";
 import { durableWanted } from "./durable-flag.mjs";
 import { setDurableIssueRunner } from "./orchestrator.mjs";
-import { mergedAwaitingFollowUp, openPrsAwaitingPilot, waitingForOwner } from "./durable-steps.mjs";
+import { mergedAwaitingFollowUp, openPrsAwaitingPilot, selfTestStatus, waitingForOwner } from "./durable-steps.mjs";
 import { findStuckItems } from "./stuck.mjs";
 import { setActionSink } from "./github.mjs";
 import { setIssueLogSink } from "./logger.mjs";
@@ -240,8 +240,19 @@ new Cron("*/5 * * * *", { protect: true }, () => {
 
 // Claimed issues run as durable workflow runs once the engine is up (the step calls the pipeline directly, so this
 // never recurses); if it cannot start, pipelines keep running directly.
-void bootDurable(logger, () => setDurableIssueRunner((args: Parameters<typeof runIssueDurably>[0]) => runIssueDurably(args)))
-  .catch((err) => logger.warn("durable_boot_failed", { error: err instanceof Error ? err.message : String(err) }));
+const durableBoot: Promise<boolean> = bootDurable(logger, () => setDurableIssueRunner((args: Parameters<typeof runIssueDurably>[0]) => runIssueDurably(args))).catch((err) => {
+  logger.warn("durable_boot_failed", { error: err instanceof Error ? err.message : String(err) });
+  return false;
+});
+app.post("/api/durable/selftest", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { seconds?: number };
+  try {
+    return c.json({ id: await startDurableSelfTest(Number(body.seconds) || 30) });
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 503);
+  }
+});
+app.get("/api/durable/selftest/:id", (c) => c.json(selfTestStatus(c.req.param("id")) || { error: "unknown self-test" }, selfTestStatus(c.req.param("id")) ? 200 : 404));
 async function syncDecisionRuns() {
   if (!durableEnabled()) return { started: 0, afterMerge: 0 };
   const rc = getRepoConfig(loadConfig(), getFocusTarget().repo);
@@ -3227,7 +3238,16 @@ if (process.env.FACTORY_AUTO_PROBE !== "false") {
           if (clearedLeases > 0) logger.info("orphan_issue_leases_cleared", { count: clearedLeases });
           const maxSlots = config.runtime.concurrency || 2;
           const freeSlots = Math.max(0, maxSlots - activeRuns.length);
-          const interrupted = selectBootResumeItems(state.listItems(), freeSlots);
+          // Issues owned by a durable run are resumed by the engine (it re-delivers the interrupted step); only when the
+          // engine could not start are they resumed directly here.
+          const durableOk = await Promise.race([durableBoot, new Promise<boolean>((r) => setTimeout(() => r(false), 150_000))]);
+          const resumable = state.listItems().filter((it: Record<string, any>) => {
+            if (!it.durableIssueRun) return true;
+            if (durableOk) return false;
+            state.upsertItem(it.repo, it.issueNumber, { durableIssueRun: false });
+            return true;
+          });
+          const interrupted = selectBootResumeItems(resumable, freeSlots);
 
           if (interrupted.length > 0) {
             const { assignments } = selectDistributedDrivers({

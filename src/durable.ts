@@ -16,6 +16,7 @@ import { decisionRunToken, decisionToken, ownerDecisionWorkflow } from "../workf
 import { afterMergeRunToken, afterMergeWorkflow } from "../workflows/after-merge.ts";
 import { issuePipelineWorkflow, issueRunToken } from "../workflows/issue-pipeline.ts";
 import { prPilotRunToken, prPilotWorkflow, prWakeToken } from "../workflows/pr-pilot.ts";
+import { durableSelfTestWorkflow } from "../workflows/selftest.ts";
 import { deployWakeToken } from "../workflows/after-merge.ts";
 
 type Log = { info: (e: string, f?: Record<string, unknown>) => void; warn: (e: string, f?: Record<string, unknown>) => void };
@@ -49,11 +50,12 @@ export async function bootDurable(logger: Log, onReady: () => void = () => {}): 
 }
 
 /**
- * After a factory rebuild/restart, in-flight issue-pipeline runs stay "running" in Postgres and keep their
- * start-hook tokens. New resumes then hit HookConflict → already_running and the UI card vanishes. Cancel those
- * orphans so boot auto-resume can start real work again.
+ * After a restart, the previous process's queue jobs are still locked (with this SDK version a dead worker's lock is
+ * only reset after 4 hours). Release them before the worker starts, so the engine re-delivers each interrupted step and
+ * the run continues: durable runs are kept, not cancelled. Single factory process per database (the compose setup).
+ * FACTORY_DURABLE_CANCEL_ORPHANS=true restores the old behaviour (cancel running issue-pipeline runs) as an escape hatch.
  */
-async function cancelOrphanIssuePipelineRuns(logger: Log): Promise<number> {
+async function recoverAfterRestart(logger: Log): Promise<number> {
   const url = process.env.WORKFLOW_POSTGRES_URL;
   if (!url || process.env.WORKFLOW_TARGET_WORLD !== "@workflow/world-postgres") return 0;
   try {
@@ -66,7 +68,8 @@ async function cancelOrphanIssuePipelineRuns(logger: Log): Promise<number> {
     const client = new pg.Client({ connectionString: url });
     await client.connect();
     try {
-      const cancelled = await client.query(`
+      const cancelOrphans = process.env.FACTORY_DURABLE_CANCEL_ORPHANS === "true";
+      const cancelled = !cancelOrphans ? { rowCount: 0 } : await client.query(`
         WITH dead AS (
           UPDATE workflow.workflow_runs
              SET status = 'cancelled',
@@ -79,13 +82,14 @@ async function cancelOrphanIssuePipelineRuns(logger: Log): Promise<number> {
         )
         DELETE FROM workflow.workflow_hooks WHERE run_id IN (SELECT id FROM dead);
       `);
-      await client.query(`
+      const unlocked = await client.query(`
         UPDATE graphile_worker._private_jobs
            SET locked_at = NULL, locked_by = NULL
          WHERE locked_at IS NOT NULL;
       `);
       const n = Number(cancelled.rowCount || 0);
       if (n > 0) logger.info("durable_orphan_issue_runs_cancelled", { count: n });
+      if (Number(unlocked.rowCount || 0) > 0) logger.info("durable_interrupted_steps_released", { jobs: Number(unlocked.rowCount || 0) });
       return n;
     } finally {
       await client.end();
@@ -109,7 +113,7 @@ async function bootDurableOnce(logger: Log, reportFailure: boolean): Promise<boo
     });
     if (res.status !== 0) throw new Error(`table setup failed: ${String(res.stderr || res.stdout).slice(0, 300)}`);
     logger.info("durable_tables_ready", {});
-    await cancelOrphanIssuePipelineRuns(logger);
+    await recoverAfterRestart(logger);
   }
   const { getWorld } = await import("workflow/runtime");
   const world = await getWorld();
@@ -181,12 +185,21 @@ const RUNTIME_KEYS = ["implementerDriver", "implementerFailover", "verifierDrive
 export async function runIssueDurably(args: { config: { runtime: Record<string, unknown> }; repoConfig: { owner: string; name: string }; issue: { number: number }; epic?: { number: number } | null }) {
   const repo = `${args.repoConfig.owner}/${args.repoConfig.name}`;
   const runtime = Object.fromEntries(RUNTIME_KEYS.filter((k) => args.config.runtime[k] !== undefined).map((k) => [k, String(args.config.runtime[k])]));
+  // While a durable run owns the issue, start-up resume leaves it to the engine (cleared when the run returns).
+  const shared = (globalThis as { __vfSharedState?: { upsertItem: (r: string, n: number, p: Record<string, unknown>) => void } }).__vfSharedState;
+  shared?.upsertItem(repo, args.issue.number, { durableIssueRun: true });
+  let owned = true;
   try {
     const run = await start(issuePipelineWorkflow, [{ repo, issue: args.issue.number, epic: args.epic?.number ?? null, runtime }], { experimental_hook: { token: issueRunToken(repo, args.issue.number) } } as never);
     return (await (run as unknown as { returnValue: Promise<Record<string, unknown>> }).returnValue) ?? { status: "unknown", issue: args.issue.number };
   } catch (err) {
-    if (/HookConflict|conflict|already/i.test(`${(err as Error)?.name} ${(err as Error)?.message}`)) return { status: "already_running", issue: args.issue.number };
+    if (/HookConflict|conflict|already/i.test(`${(err as Error)?.name} ${(err as Error)?.message}`)) {
+      owned = false; // another (resumed) run owns the issue: keep its flag
+      return { status: "already_running", issue: args.issue.number };
+    }
     throw err;
+  } finally {
+    if (owned) shared?.upsertItem(repo, args.issue.number, { durableIssueRun: false });
   }
 }
 
@@ -252,4 +265,12 @@ export async function wakeDurableFromWebhook(event: string, payload: Record<stri
   if (event === "workflow_run" && payload.action === "completed" && !(payload.workflow_run?.pull_requests || []).length) {
     for (const issue of waitingIssues()) await resumeHook(deployWakeToken(repoFull, issue), { event }).catch(() => {});
   }
+}
+
+/** Crash-recovery self-test: a run whose first step takes `seconds` (kill the factory meanwhile; it must finish). */
+export async function startDurableSelfTest(seconds: number) {
+  if (!durableEnabled()) throw new Error("durable workflows are not running");
+  const id = `st-${Date.now().toString(36)}`;
+  await start(durableSelfTestWorkflow, [{ id, seconds: Math.max(1, Math.min(600, seconds)) }]);
+  return id;
 }

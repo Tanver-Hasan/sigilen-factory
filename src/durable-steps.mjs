@@ -1,3 +1,5 @@
+import path from "node:path";
+import fs from "node:fs";
 import { sendFactoryAlert } from "./alerts.mjs";
 import { getRepoConfig, loadConfig } from "./config.mjs";
 import { StateStore } from "./state.mjs";
@@ -126,4 +128,29 @@ export async function pilotPrOnce(input) {
 /** The durable PR Pilot run ended: the PR is no longer owned by it. */
 export async function releasePrPilot(input) {
   await withStore((s) => s.upsertItem(input.repo, input.issue, { durablePrPilot: false }));
+}
+
+// ---- crash-recovery self-test ----
+const selfTestFile = () => path.join(path.dirname(loadConfig().runtime.stateFile), "durable-selftest.json");
+function readSelfTests() {
+  try {
+    return JSON.parse(fs.readFileSync(selfTestFile(), "utf8"));
+  } catch {
+    return {};
+  }
+}
+function updateSelfTest(id, fn) {
+  const all = readSelfTests();
+  all[id] = fn(all[id] || { slowAttempts: 0, finishes: 0, done: false });
+  fs.writeFileSync(selfTestFile(), JSON.stringify(all, null, 2));
+}
+export async function selfTestSlowStep(input) {
+  updateSelfTest(input.id, (t) => ({ ...t, slowAttempts: t.slowAttempts + 1, startedAt: t.startedAt || new Date().toISOString() }));
+  await new Promise((r) => setTimeout(r, input.seconds * 1000));
+}
+export async function selfTestFinish(input) {
+  updateSelfTest(input.id, (t) => ({ ...t, finishes: t.finishes + 1, done: true, doneAt: new Date().toISOString() }));
+}
+export function selfTestStatus(id) {
+  return readSelfTests()[id] || null;
 }

@@ -125,3 +125,12 @@ test("durable runs wake on webhooks: PR Pilot on CI/review events for its PR, af
   assert.match(am, /token: deployWakeToken\(input\.repo, input\.issue\)/);
   assert.match(am, /Promise\.race\(\[nextWake\.then\(\(\) => true\), sleep\("2m"\)/);
 });
+
+test("crash recovery: interrupted durable runs are resumed by the engine, not cancelled; start-up resume leaves them alone", () => {
+  const du = fs.readFileSync(new URL("../src/durable.ts", import.meta.url), "utf8");
+  assert.match(du, /const cancelOrphans = process\.env\.FACTORY_DURABLE_CANCEL_ORPHANS === "true";/, "cancelling is only an opt-in escape hatch");
+  assert.match(du, /UPDATE graphile_worker\._private_jobs\s+SET locked_at = NULL/, "the previous process's job locks are released");
+  assert.match(du, /durableIssueRun: true/);
+  const app = fs.readFileSync(new URL("../src/app.ts", import.meta.url), "utf8");
+  assert.match(app, /if \(!it\.durableIssueRun\) return true;\s+if \(durableOk\) return false;/, "start-up resume skips issues a durable run owns");
+});
