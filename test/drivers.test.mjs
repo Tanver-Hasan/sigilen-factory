@@ -324,6 +324,10 @@ test("isDriverMissingError matches a worker entrypoint exec failure", () => {
     true
   );
   assert.equal(isDriverMissingError({ code: 0, stdout: "OK", stderr: "" }), false);
+  assert.equal(isDriverMissingError({ code: 1, stdout: "", stderr: "sh: 1: claude: command not found" }), true);
+  // A run that streamed events ran: what its tools printed says nothing about the CLI.
+  const stream = `{"type":"user","message":{"content":[{"type":"tool_result","content":"/bin/bash: line 1: ss: command not found"}]}}\n{"type":"result","subtype":"error_max_turns","is_error":true}`;
+  assert.equal(isDriverMissingError({ code: 1, stdout: stream, stderr: "" }), false);
 });
 
 test("extractOAuthUrl parses Cursor and Claude headless OAuth URLs cleanly", () => {

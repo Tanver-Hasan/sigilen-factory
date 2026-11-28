@@ -37,3 +37,10 @@ test("a stored message replaces a shorter cooldown", () => {
   );
   assert.equal(until, "2026-11-28T16:00:00.000Z");
 });
+
+test("a compact duration is read, so a long quota is not probed every twenty minutes", () => {
+  const text = "error: Individual quota reached. Resets in 107h55m50s.";
+  assert.equal(parseQuotaReset(text, now), now + (107 * 3600 + 55 * 60 + 50) * 1000);
+  assert.equal(parseQuotaReset("retry in 45m", now), now + 45 * 60_000);
+  assert.equal(parseQuotaReset("try again in 2 hours", now), now + 2 * 3_600_000);
+});

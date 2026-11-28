@@ -110,6 +110,15 @@ export function parseQuotaReset(text, now = Date.now()) {
     add(now + amount * mult);
   }
 
+  // Compact durations: "Resets in 107h55m50s", "retry in 45m", "resets in 2d 3h".
+  for (const match of raw.matchAll(/(?:try again|retry|resets?|renews?)\s+in\s+((?:\d+\s*[dhms]\s*)+)(?![a-z])/gi)) {
+    let ms = 0;
+    for (const part of match[1].matchAll(/(\d+)\s*([dhms])/gi)) {
+      ms += Number(part[1]) * { d: 86_400_000, h: 3_600_000, m: 60_000, s: 1000 }[part[2].toLowerCase()];
+    }
+    if (ms > 0) add(now + ms);
+  }
+
   for (const match of raw.matchAll(/retryDelay["']?\s*[:=]\s*"?(\d+)\s*s/gi)) {
     add(now + Number(match[1]) * 1000);
   }

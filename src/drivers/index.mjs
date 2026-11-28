@@ -125,8 +125,9 @@ export function isAuthOrCreditError(result) {
 export function isDriverMissingError(result) {
   if (!result || result.code === 0) return false;
   if (result.code === 127) return true;
-  const combined = `${result.stderr || ""}\n${result.stdout || ""}`;
-  return /exec:\s*\S+:\s*not found|command not found|\bENOENT\b/i.test(combined);
+  // Only the CLI's own error text counts. A run that got as far as streaming events ran, whatever
+  // its tools printed: "ss: command not found" in a tool result once paused Claude for six hours.
+  return /exec:\s*\S+:\s*not found|command not found|\bENOENT\b/i.test(`${cliErrorText(result)}\n${result.error || ""}`);
 }
 
 function normalizeDriverName(name) {
