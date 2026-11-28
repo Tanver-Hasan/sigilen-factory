@@ -42,6 +42,19 @@ test("wiring check skips `export default` entry points (the platform calls them;
   assert.deepEqual(addedExports("+++ b/packages/server/src/worker.ts\n+export default function handler() {}\n+export default class Entry {}\n"), []);
 });
 
+test("wiring check (#1040): packages/e2e helpers are not production wiring targets", () => {
+  const diff = [
+    "+++ b/packages/e2e/src/fixtures/flows.ts",
+    "+export function gotoClientError() {}",
+    "+export function clickAllowingClientError() {}",
+    "+++ b/packages/e2e/src/lib/oauth.ts",
+    "+export function requestDeviceCode() {}",
+    "+++ b/packages/server/src/lib/real.ts",
+    "+export function mustWire() {}",
+  ].join("\n");
+  assert.deepEqual(addedExports(diff).map((a) => a.name), ["mustWire"]);
+});
+
 test("wiring check (#1157): helpers used by their own (imported) module are not flagged; an unused export still is", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vf-wire2-"));
   const git = (...a) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...a], { cwd: dir, stdio: "pipe" }).toString();

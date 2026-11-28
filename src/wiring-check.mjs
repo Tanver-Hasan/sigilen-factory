@@ -5,6 +5,9 @@ import { runCmd } from "./exec.mjs";
 // "Built but not wired" (e.g. #1161: a meter only called from tests, a helper with no route caller) is the most
 // common reason Gate B rejects otherwise-finished work. This deterministic, 0-token check catches it first.
 const TEST_FILE = /(^|\/)(test|tests|__tests__)\/|\.(test|spec)\.[cm]?[jt]sx?$/;
+// Browser / package E2E helpers live under packages/e2e — they are the product of an e2e issue, not
+// server production wiring (#1040 flagged gotoClientError / requestDeviceCode as "unwired").
+const TEST_ONLY_PACKAGE = /^packages\/e2e(\/|$)/;
 const PROD_SOURCE = /^packages\/[^/]+\/src\/.+\.[cm]?[jt]sx?$/;
 const PUBLIC_ENTRY = /\/src\/index\.[cm]?[jt]sx?$/;
 
@@ -18,7 +21,7 @@ export function addedExports(diff = "") {
       file = header[1];
       continue;
     }
-    if (!file || !PROD_SOURCE.test(file) || TEST_FILE.test(file) || PUBLIC_ENTRY.test(file)) continue;
+    if (!file || !PROD_SOURCE.test(file) || TEST_FILE.test(file) || TEST_ONLY_PACKAGE.test(file) || PUBLIC_ENTRY.test(file)) continue;
     // `export default` is an entry point (a Worker's handler, a page) that the platform calls; nothing imports it.
     const m = line.match(/^\+export\s+(?:async\s+)?(?:function\*?|class|const|let)\s+([A-Za-z_$][\w$]*)/);
     if (m && !added.some((a) => a.name === m[1])) added.push({ name: m[1], file });
