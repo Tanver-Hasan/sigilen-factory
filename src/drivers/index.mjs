@@ -1,3 +1,4 @@
+import { saveAgentOutput } from "../logger.mjs";
 import { runCmd as runGitCmd } from "../exec.mjs";
 import { extractFinalJson } from "../gates.mjs";
 
@@ -303,7 +304,22 @@ export function earliestImplementerReadyAt(config, state, nowMs = Date.now()) {
  * subscription rate-limit detection and transparent failover across Claude, Cursor,
  * and Google Antigravity Pro.
  */
+/** Runs an agent and keeps the tail of its output on the state volume (for debugging loops, failures, bad answers). */
 export async function invokeAgent(params) {
+  const res = await invokeAgentInner(params);
+  try {
+    const issue = params?.logger?.fields?.issue;
+    if (issue !== undefined && issue !== null && res) {
+      const file = saveAgentOutput({ issue, role: params.role, driver: res.driver, stdout: res.stdout, stderr: res.stderr, code: res.code, stopDetail: res.stopDetail || "" });
+      if (file) params.logger?.debug?.("agent_output_saved", { role: params.role, driver: res.driver, file });
+    }
+  } catch {
+    // never fatal
+  }
+  return res;
+}
+
+async function invokeAgentInner(params) {
   const {
     config,
     state,

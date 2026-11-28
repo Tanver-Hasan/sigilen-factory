@@ -64,7 +64,7 @@ import { setDurableIssueRunner } from "./orchestrator.mjs";
 import { mergedAwaitingFollowUp, openPrsAwaitingPilot, selfTestStatus, waitingForOwner } from "./durable-steps.mjs";
 import { findStuckItems } from "./stuck.mjs";
 import { setActionSink, setCommentDedupe } from "./github.mjs";
-import { setIssueLogSink } from "./logger.mjs";
+import { readAgentOutputs, readLogs, setIssueLogSink, setLogDirectory } from "./logger.mjs";
 import { sendFactoryAlert } from "./alerts.mjs";
 import { fetchIssueComments, fetchOpenIssuesByLabel, fetchPrDetails, fetchSingleIssue } from "./github.mjs";
 import { backupState, buildInbox, checkCredentials, createWatchdog, digestText, runSelfTest, weeklyReport } from "./ops.mjs";
@@ -184,6 +184,35 @@ const app = new Hono();
 startAppIdentity({ logger });
 // Durable per-issue event log: every factory action on GitHub and every warning/error of an issue's pipeline.
 setActionSink((e: { repo: string; issue: number; type: string; data: Record<string, unknown> }) => getSharedStateStore().recordEvent(e.repo, e.issue, e.type, e.data));
+// Persistent logs on the state volume (survive restarts and rebuilds): <state>/logs/factory-YYYY-MM-DD.jsonl and the
+// tail of every agent run under <state>/logs/agents/<issue>/. Read them with /api/logs and /api/debug/issue/:n.
+try {
+  setLogDirectory(process.env.FACTORY_LOG_DIR || path.join(path.dirname(loadConfig().runtime.stateFile), "logs"));
+} catch {
+  // logging to files is best effort
+}
+app.get("/api/logs", (c) => {
+  const q = c.req.query();
+  const records = readLogs({ issue: q.issue ?? null, level: q.level || null, event: q.event || null, since: q.since || null, days: Number(q.days) || 2, limit: Number(q.limit) || 300 });
+  return c.json({ count: records.length, records });
+});
+app.get("/api/debug/issue/:n", async (c) => {
+  // Everything needed to debug one issue in one response: its state, timeline events, logs and agent output tails.
+  const n = Number(c.req.param("n"));
+  const config = loadConfig();
+  const rc = getRepoConfig(config, getFocusTarget().repo);
+  const repoFull = `${rc.owner}/${rc.name}`;
+  const state = getSharedStateStore();
+  return c.json({
+    issue: n,
+    repo: repoFull,
+    item: state.getItem(repoFull, n) || null,
+    events: state.listEvents(repoFull, n, 200),
+    logs: readLogs({ issue: n, days: 3, limit: 400 }),
+    agentOutputs: readAgentOutputs(n),
+    running: activeRuns.some((r) => (r as unknown as { issueNumber?: number }).issueNumber === n),
+  });
+});
 setCommentDedupe((repo: string, issue: number, hash: string) =>
   getSharedStateStore().listEvents(repo, issue, 100).some((e: { type: string; at: string; data: Record<string, unknown> }) => e.type === "comment" && e.data?.hash === hash && Date.now() - Date.parse(e.at) < 10 * 60_000)
 );
