@@ -123,6 +123,14 @@ interface TrackedItem {
   lastModel?: string | null;
   updatedAt?: string;
   deferred?: boolean;
+  /** Set by /api/status: an agent or pipeline is actually working on this item right now. */
+  running?: boolean;
+}
+
+/** Active stages shown as "waiting to resume" when nothing is running for them (no agent, no pipeline). */
+const ACTIVE_STAGES = ["implementing", "gate_a", "gate_a_passed", "gate_b", "gate_b_rework"];
+function displayStage(it: { stage: string; running?: boolean }): string {
+  return ACTIVE_STAGES.includes(it.stage) && it.running === false ? "waiting to resume" : it.stage.replaceAll("_", " ");
 }
 
 interface SubagentEntry {
@@ -2331,8 +2339,8 @@ export function App() {
                             >
                               #{it.issueNumber} {it.title}
                             </a>
-                            <span className={`shrink-0 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${stageBadgeClass(it.stage)}`}>
-                              {it.stage}
+                            <span className={`shrink-0 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${stageBadgeClass(displayStage(it) === "waiting to resume" ? "paused_rate_limit" : it.stage)}`}>
+                              {displayStage(it)}
                             </span>
                           </div>
 

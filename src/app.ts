@@ -58,7 +58,7 @@ import { mergeAnyway } from "./merge-override.mjs";
 import { registerOps } from "./ops-routes.ts";
 import { isOn, setSwitch } from "./switches.mjs";
 import { startAppIdentity } from "./github-app.mjs";
-import { bootDurable, durableEnabled, ensureAfterMergeWorkflow, ensureDecisionWorkflow, ensurePrPilotWorkflow, mountDurableAdminRoutes, mountDurableRoutes, resolveDecision, runIssueDurably, startDurableSelfTest, wakeDurableFromWebhook } from "./durable.ts";
+import { bootDurable, durableEnabled, durableIssueRunStatus, ensureAfterMergeWorkflow, ensureDecisionWorkflow, ensurePrPilotWorkflow, mountDurableAdminRoutes, mountDurableRoutes, resolveDecision, runIssueDurably, startDurableSelfTest, wakeDurableFromWebhook } from "./durable.ts";
 import { durableWanted } from "./durable-flag.mjs";
 import { setDurableIssueRunner } from "./orchestrator.mjs";
 import { mergedAwaitingFollowUp, openPrsAwaitingPilot, selfTestStatus, waitingForOwner } from "./durable-steps.mjs";
@@ -920,7 +920,8 @@ app.get("/api/status", async (c) => {
     liveAgents: buildLiveAgentsWithStartingRuns(state),
     driverHealth: (state.data as Record<string, unknown>).driverHealth || {},
     cooldowns: state.data.driverCooldowns,
-    items: state.listItems(),
+    // `running`: an agent or pipeline is actually working on it (an "implementing" item without one is waiting to resume).
+    items: state.listItems().map((it: Record<string, any>) => ({ ...it, running: isIssueAlreadyRunning(it.repo, it.issueNumber) })),
   });
 });
 
@@ -3347,9 +3348,15 @@ if (process.env.FACTORY_AUTO_PROBE !== "false") {
           // engine could not start are they resumed directly here. After orphan leases are cleared the prior durable
           // run is gone — drop the flag so boot resume can fill coding slots again.
           const durableOk = await Promise.race([durableBoot, new Promise<boolean>((r) => setTimeout(() => r(false), 150_000))]);
+          // A durable run that is still running owns its issue: the engine re-delivers its interrupted step. Release the
+          // issue to direct resume only when that run has ended (or its status is unknown and its lease was orphaned).
+          const owned = state.listItems().filter((it: Record<string, any>) => it.durableIssueRun);
+          const runStatus = new Map<string, string | null>();
+          if (durableOk) await Promise.all(owned.map(async (it: Record<string, any>) => runStatus.set(`${it.repo}#${it.issueNumber}`, await durableIssueRunStatus(it.repo, it.issueNumber))));
           const resumable = state.listItems().filter((it: Record<string, any>) => {
             if (!it.durableIssueRun) return true;
-            if (durableOk && clearedLeases === 0) return false;
+            const status = runStatus.get(`${it.repo}#${it.issueNumber}`);
+            if (durableOk && (status === "running" || status === "pending" || (status == null && clearedLeases === 0))) return false;
             state.upsertItem(it.repo, it.issueNumber, { durableIssueRun: false });
             return true;
           });

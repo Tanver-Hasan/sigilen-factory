@@ -132,7 +132,7 @@ test("crash recovery: interrupted durable runs are resumed by the engine, not ca
   assert.match(du, /UPDATE graphile_worker\._private_jobs\s+SET locked_at = NULL/, "the previous process's job locks are released");
   assert.match(du, /durableIssueRun: true/);
   const app = fs.readFileSync(new URL("../src/app.ts", import.meta.url), "utf8");
-  assert.match(app, /if \(!it\.durableIssueRun\) return true;\s+if \(durableOk && clearedLeases === 0\) return false;/, "start-up resume skips issues a durable run owns (unless their leases were orphaned)");
+  assert.match(app, /if \(durableOk && \(status === "running" \|\| status === "pending" \|\| \(status == null && clearedLeases === 0\)\)\) return false;/, "start-up resume leaves an issue to its durable run while that run is still running");
 });
 
 test("redeploy mid-fix: an interrupted Gate B rework resumes on its defect list, even though the fixer's partial edits changed the diff", async () => {

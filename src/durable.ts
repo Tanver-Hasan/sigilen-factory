@@ -277,3 +277,29 @@ export async function startDurableSelfTest(seconds: number) {
   await start(durableSelfTestWorkflow, [{ id, seconds: Math.max(1, Math.min(600, seconds)) }]);
   return id;
 }
+
+/**
+ * Status of the durable issue run that owns an issue ("running", "completed", "failed", "cancelled"), looked up by its
+ * start token in the Postgres World; null when unknown (local world, no run, or the lookup failed).
+ */
+export async function durableIssueRunStatus(repo: string, issue: number): Promise<string | null> {
+  const url = process.env.WORKFLOW_POSTGRES_URL;
+  if (!url || process.env.WORKFLOW_TARGET_WORLD !== "@workflow/world-postgres") return null;
+  try {
+    const require = createRequire(import.meta.url);
+    const pg = require("pg") as { Client: new (c: { connectionString: string }) => { connect: () => Promise<void>; query: (sql: string, params: unknown[]) => Promise<{ rows: Array<{ status?: string }> }>; end: () => Promise<void> } };
+    const client = new pg.Client({ connectionString: url });
+    await client.connect();
+    try {
+      const res = await client.query(
+        "SELECT r.status FROM workflow.workflow_hooks h JOIN workflow.workflow_runs r ON r.id = h.run_id WHERE h.token = $1 ORDER BY r.created_at DESC LIMIT 1",
+        [issueRunToken(repo, issue)]
+      );
+      return res.rows[0]?.status ?? null;
+    } finally {
+      await client.end();
+    }
+  } catch {
+    return null;
+  }
+}
