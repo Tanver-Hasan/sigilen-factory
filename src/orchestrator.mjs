@@ -161,6 +161,13 @@ export function issueSize(body) {
   return { criteria, packages, large: criteria > maxCriteria || packages > maxPackages };
 }
 
+/** True when every CLI in the implementer chain is in a cooldown right now. */
+export function noImplementerAvailable(config, state) {
+  const chain = [config.runtime.implementerDriver, ...String(config.runtime.implementerFailover || "").split(",")].map((d) => String(d || "").trim()).filter(Boolean);
+  if (chain.length === 0 || typeof state?.isDriverCoolingDown !== "function") return false;
+  return chain.every((d) => state.isDriverCoolingDown(d));
+}
+
 /** The implementer chain without the CLIs to avoid (unchanged when that would leave none). */
 export function implementerChainWithout(runtime, avoid = []) {
   const chain = [runtime.implementerDriver, ...String(runtime.implementerFailover || "").split(",")].map((d) => String(d || "").trim()).filter(Boolean);
@@ -360,6 +367,12 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
   // Strip text GitHub hides from humans but agents read in full (prompt-injection carrier).
   issue = { ...issue, body: sanitizeUntrustedText(issue.body) };
   const runItem = state.getItem(`${repoConfig.owner}/${repoConfig.name}`, issue.number) || {};
+  // No capacity, no claim: when every implementer CLI is paused (rate limit, credits), leave the issue in the queue
+  // untouched instead of claiming it, failing over through paused CLIs and pausing it again.
+  if (!runItem.implCompleted && noImplementerAvailable(config, state)) {
+    logger?.info?.("issue_not_claimed_no_capacity", { issue: issue.number });
+    return { status: "no_capacity", issue: issue.number };
+  }
   // Idempotent publish: a step delivered again after its PR was opened (crash before the step completed) must not
   // start the issue over. PR Pilot owns the issue from here.
   if (runItem.prNumber && ["pr_open", "ready_for_review", "merge_queued", "merged", "monitoring_deploy", "deployed"].includes(runItem.stage)) {
@@ -410,7 +423,10 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
     updateAttempt(state, repoFull, issue.number, (a) => {
       a.rateLimitPauses += 1;
     });
+    // Back in the queue (worktree and checkpoint kept), so it is picked up again once a CLI is free; without the queue
+    // label nothing would claim it again (#1129 sat as "implementing" with no label and nothing running).
     await editIssueLabels(repoConfig.owner, repoConfig.name, issue.number, {
+      add: [config.labels.queued],
       remove: [config.labels.inProgress],
     });
     state.upsertItem(repoFull, issue.number, { stage: "paused_rate_limit" });

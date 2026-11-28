@@ -69,3 +69,16 @@ test("large issues: more than 8 acceptance criteria or 3 packages get a core-sli
   assert.equal(issueSize("Touches packages/server, packages/management, packages/dashboard and packages/ui.\n## Acceptance criteria\n- one").large, true);
   assert.equal(issueSize("## Acceptance criteria\n- one\n- two\nIn packages/server only").large, false);
 });
+
+test("#1129: no claim when every implementer CLI is paused; a paused issue goes back to the queue", async () => {
+  const { noImplementerAvailable } = await import("../src/orchestrator.mjs");
+  const cooling = new Set(["claude", "antigravity", "cursor"]);
+  const state = { isDriverCoolingDown: (d) => cooling.has(d) };
+  const config = { runtime: { implementerDriver: "claude", implementerFailover: "antigravity,cursor" } };
+  assert.equal(noImplementerAvailable(config, state), true);
+  cooling.delete("cursor");
+  assert.equal(noImplementerAvailable(config, state), false, "one free CLI is enough");
+  const src = fs.readFileSync(new URL("../src/orchestrator.mjs", import.meta.url), "utf8");
+  assert.match(src, /if \(!runItem\.implCompleted && noImplementerAvailable\(config, state\)\) \{/);
+  assert.match(src, /add: \[config\.labels\.queued\],\s+remove: \[config\.labels\.inProgress\],\s+\}\);\s+state\.upsertItem\(repoFull, issue\.number, \{ stage: "paused_rate_limit" \}\);/);
+});
