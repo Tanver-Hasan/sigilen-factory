@@ -273,20 +273,12 @@ export class StateStore {
     if (!this.data.driverCooldowns) return [];
     const expired = [];
     for (const [name, entry] of Object.entries(this.data.driverCooldowns)) {
-      if (entry?.reason === "subscription_rate_limit") continue;
-      if (!entry?.until || Date.parse(entry.until) <= nowMs) {
-        delete this.data.driverCooldowns[name];
-        const health = this.data.driverHealth?.[name];
-        if (health && (health.status === "rate_limited" || health.status === "auth_error")) {
-          this.data.driverHealth[name] = {
-            ...health,
-            status: "ready",
-            detail: "Cooldown expired — ready",
-            checkedAt: new Date(nowMs).toISOString(),
-          };
-        }
-        expired.push(name);
-      }
+      // Keep the entry while `until` is still in the future (including subscription caps).
+      // Once `until` passes, drop it so a later probe can re-admit the CLI.
+      if (entry?.until && Date.parse(entry.until) > nowMs) continue;
+      delete this.data.driverCooldowns[name];
+      // Do not flip rate_limited/auth_error to ready here — a probe or successful run must confirm.
+      expired.push(name);
     }
     if (expired.length > 0) this.save();
     return expired;

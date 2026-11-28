@@ -114,8 +114,10 @@ export function selectDistributedDrivers({
   const healthy = ordered.filter((name) => {
     if (state?.isDriverCoolingDown?.(name)) return false;
     const healthStatus = state?.data?.driverHealth?.[name]?.status;
-    // A rate limit ends with its cooldown (checked above); a recovered CLI rejoins the pool.
-    if (healthStatus && healthStatus !== "rate_limited" && unhealthyStatuses.has(healthStatus)) return false;
+    // Rate-limited / auth_error stay out until a probe or successful run marks them healthy.
+    // (Previously rate_limited was allowed back after a short cooldown, which re-claimed work
+    // every few seconds, paused again, and interrupted the live pipeline.)
+    if (healthStatus && unhealthyStatuses.has(healthStatus)) return false;
     // Devin joins the pool only after a CLI login probe marks it healthy.
     if (name === "devin" && healthStatus !== "healthy") return false;
     return true;
@@ -178,7 +180,11 @@ export function selectDistributedDrivers({
   const clearlyWorse = new Set(
     process.env.FACTORY_EVAL_ROUTING === "false" || bestJudged === null ? [] : judged.filter(([, sc]) => sc <= bestJudged - 25).map(([d]) => d)
   );
-  const basePool = healthy.length > 0 ? healthy : ordered;
+  // Empty healthy pool: do not fall back to cooled-down / rate-limited CLIs (that caused claim→pause thrash).
+  if (healthy.length === 0) {
+    return { healthyPool: [], assignments: [] };
+  }
+  const basePool = healthy;
   const pool = basePool.filter((d) => !clearlyWorse.has(d)).length > 0 ? basePool.filter((d) => !clearlyWorse.has(d)) : basePool;
   const assignments = [];
   for (let i = 0; i < Math.max(1, count); i++) {
@@ -210,6 +216,25 @@ export function selectDistributedDrivers({
     assignments.push({ primary: chosen, failover: fallbackChain });
   }
   return { healthyPool: healthy, assignments };
+}
+
+/** Earliest `driverCooldowns.*.until` across the implementer chain (ms), or null if none. */
+export function earliestImplementerReadyAt(config, state, nowMs = Date.now()) {
+  state?.pruneExpiredCooldowns?.(nowMs);
+  const names = [
+    ...String(config?.runtime?.implementerDriver || "").split(","),
+    ...String(config?.runtime?.implementerFailover || "").split(","),
+  ]
+    .map(normalizeDriverName)
+    .filter((name, idx, arr) => Boolean(name) && arr.indexOf(name) === idx);
+  let soonest = null;
+  for (const name of names) {
+    const until = state?.data?.driverCooldowns?.[name]?.until;
+    const ms = until ? Date.parse(until) : NaN;
+    if (!Number.isFinite(ms) || ms <= nowMs) continue;
+    if (soonest === null || ms < soonest) soonest = ms;
+  }
+  return soonest;
 }
 
 /**

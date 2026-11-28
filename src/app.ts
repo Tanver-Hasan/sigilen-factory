@@ -36,7 +36,7 @@ import { listAttempts, listTranscripts, planQuality, readTranscript, summarizeAt
 import { computeLeadTimeStats } from "./lead-time.mjs";
 import { regressionReport } from "./regression-suite.mjs";
 import { validateDeployedService } from "./deploy-check.mjs";
-import { invokeAgent, probeDrivers, selectDistributedDrivers } from "./drivers/index.mjs";
+import { earliestImplementerReadyAt, invokeAgent, probeDrivers, selectDistributedDrivers } from "./drivers/index.mjs";
 import { cleanupOrphanWorkerContainers } from "./drivers/sandbox.mjs";
 import { createQuotaReopenScheduler } from "./drivers/quota-reopen.mjs";
 import { laterQuotaReset } from "./drivers/quota-reset.mjs";
@@ -319,6 +319,29 @@ function buildLiveAgentsWithStartingRuns(state: StateStore) {
 }
 
 let slotRefillTimer: ReturnType<typeof setTimeout> | null = null;
+let rateLimitRefillTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** After every implementer is rate-limited, wait for the next cooldown (capped) instead of thrashing. */
+function scheduleRateLimitSlotRefill(state: StateStore, config: ReturnType<typeof loadConfig>) {
+  if (shuttingDown || process.env.FACTORY_CRON_ENABLED !== "true") return;
+  if (rateLimitRefillTimer) return;
+  const now = Date.now();
+  const readyAt = earliestImplementerReadyAt(config, state, now);
+  const delayMs = Math.min(
+    Math.max(30_000, (readyAt ?? now + 15 * 60_000) - now + 2_000),
+    30 * 60_000
+  );
+  logger.info("rate_limit_slot_refill_scheduled", {
+    delaySec: Math.round(delayMs / 1000),
+    readyAt: readyAt ? new Date(readyAt).toISOString() : null,
+  });
+  rateLimitRefillTimer = setTimeout(() => {
+    rateLimitRefillTimer = null;
+    scheduleImmediateSlotRefill("rate_limit_cooldown_elapsed");
+  }, delayMs);
+  rateLimitRefillTimer.unref?.();
+}
+
 function scheduleImmediateSlotRefill(reason: string, { force = false }: { force?: boolean } = {}) {
   // `force`: an explicit owner signal (an issue labeled factory:queued) starts work even when the cron is off.
   if (shuttingDown || (!force && process.env.FACTORY_CRON_ENABLED !== "true")) return;
@@ -336,6 +359,14 @@ function scheduleImmediateSlotRefill(reason: string, { force = false }: { force?
           ? (getLiveAgentsSnapshot().pipelines || []).filter((p) => p.phase === "awaiting_deploy").length
           : 0;
       if (activeRuns.length + reservedForDeploy >= maxSlots) return;
+
+      // No healthy implementer: do not start a pass that would only claim→pause→refill.
+      const { healthyPool } = selectDistributedDrivers({ config, state, count: 1, role: "implementer" });
+      if (healthyPool.length === 0) {
+        logger.info("immediate_slot_refill_deferred_no_healthy_driver", { reason });
+        scheduleRateLimitSlotRefill(state, config);
+        return;
+      }
 
       const focus = getFocusTarget();
       const repoConfig = getRepoConfig(config, focus.repo || "VerifyX");
@@ -359,6 +390,7 @@ function scheduleImmediateSlotRefill(reason: string, { force = false }: { force?
 
       void (async () => {
         let processedAny = false;
+        let hitRateLimit = false;
         try {
           const out = await runFactoryPassWatched({
             config,
@@ -370,7 +402,10 @@ function scheduleImmediateSlotRefill(reason: string, { force = false }: { force?
             state: getSharedStateStore(),
             logger,
           });
-          processedAny = Boolean(out?.results && out.results.length > 0);
+          hitRateLimit = Boolean((out as { hitRateLimit?: boolean } | undefined)?.hitRateLimit);
+          const results = (out as { results?: Array<{ status?: string }> } | undefined)?.results || [];
+          // Rate-limit pauses are not "progress" — chaining refill on them caused the interrupt loop.
+          processedAny = results.some((r) => r && r.status && r.status !== "rate_limited" && r.status !== "already_running");
         } catch (err) {
           logger.error("immediate_slot_refill_failed", {
             reason,
@@ -379,7 +414,9 @@ function scheduleImmediateSlotRefill(reason: string, { force = false }: { force?
         } finally {
           const idx = activeRuns.findIndex((r) => r.id === runEntry.id);
           if (idx >= 0) activeRuns.splice(idx, 1);
-          if (processedAny) {
+          if (hitRateLimit) {
+            scheduleRateLimitSlotRefill(getSharedStateStore(), config);
+          } else if (processedAny) {
             scheduleImmediateSlotRefill("refill_completed");
           }
         }

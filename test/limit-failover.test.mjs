@@ -130,7 +130,7 @@ test("a successful answer that merely mentions rate limiting is not mistaken for
   }
 });
 
-test("a CLI marked rate-limited rejoins the parallel pool once its cooldown is over", async () => {
+test("a CLI marked rate-limited stays out of the parallel pool until a probe marks it healthy", async () => {
   const { selectDistributedDrivers } = await import("../src/drivers/index.mjs");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vf-pool-"));
   const state = new StateStore(path.join(dir, "state.json"));
@@ -140,7 +140,17 @@ test("a CLI marked rate-limited rejoins the parallel pool once its cooldown is o
     state.setDriverCooldown("claude", new Date(Date.now() + 3_600_000).toISOString(), "subscription_rate_limit");
     assert.deepEqual(selectDistributedDrivers({ config, state }).healthyPool, ["cursor"], "cooling down: out of the pool");
     state.setDriverCooldown("claude", new Date(Date.now() - 1000).toISOString(), "subscription_rate_limit");
-    assert.ok(selectDistributedDrivers({ config, state }).healthyPool.includes("claude"), "cooldown over: back in the pool");
+    assert.deepEqual(
+      selectDistributedDrivers({ config, state }).healthyPool,
+      ["cursor"],
+      "cooldown elapsed but status is still rate_limited: stay out (avoids claim→pause thrash)"
+    );
+    state.data.driverHealth.claude = { status: "healthy", checkedAt: new Date().toISOString() };
+    assert.ok(selectDistributedDrivers({ config, state }).healthyPool.includes("claude"), "probe marked healthy: back in the pool");
+    state.data.driverHealth.claude = { status: "rate_limited" };
+    state.data.driverHealth.cursor = { status: "rate_limited" };
+    assert.deepEqual(selectDistributedDrivers({ config, state }).healthyPool, []);
+    assert.deepEqual(selectDistributedDrivers({ config, state, count: 2 }).assignments, [], "no assignments when every CLI is rate-limited");
   } finally {
     state.close();
     fs.rmSync(dir, { recursive: true, force: true });

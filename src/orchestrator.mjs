@@ -1677,7 +1677,7 @@ export async function runFactoryPass({
   const backfillEnabled = process.env.FACTORY_CROSS_EPIC_BACKFILL !== "false";
 
   const assignDriver = (activeDriverCounts) => {
-    const { assignments } = selectDistributedDrivers({
+    const { assignments, healthyPool } = selectDistributedDrivers({
       config,
       state,
       count: 1,
@@ -1685,8 +1685,22 @@ export async function runFactoryPass({
       activeDriverCounts,
       evalScorecards,
     });
-    return assignments[0] || null;
+    return { assignment: assignments[0] || null, healthyPool };
   };
+
+  // No healthy CLI: shepherd may still run, but do not claim/resume coding work (avoids
+  // claim → pause → immediate refill thrash that interrupts the live pipeline).
+  const { healthyPool: implementerPool } = selectDistributedDrivers({
+    config,
+    state,
+    count: 1,
+    role: "implementer",
+    evalScorecards,
+  });
+  if (implementerPool.length === 0) {
+    logger.warn("factory_pausing_all_drivers_rate_limited", { reason: "no_healthy_implementer" });
+    return { shepherdOutcomes, results: [], hitRateLimit: true };
+  }
 
   // Issues whose PRs are still in flight count as active, so area-overlap rules keep
   // pipelined work from colliding with them.
@@ -1745,10 +1759,19 @@ export async function runFactoryPass({
     reserveDeploySlots: waitForPrDeploy,
     claimNext: async ({ activeIssues, activeDriverCounts }) => {
       // 1. Try primary active Epic first
+      const { assignment: precheck, healthyPool } = assignDriver(activeDriverCounts);
+      if (!precheck || healthyPool.length === 0) {
+        return null;
+      }
       const primary = await tryClaimFromEpic(activeEpicNumber, activeIssues);
       if (primary.issue && reserveGlobalIssueClaim(repoFull, primary.issue.number)) {
         claimedIssueNumbers.add(primary.issue.number);
-        const assigned = assignDriver(activeDriverCounts);
+        const { assignment: assigned } = assignDriver(activeDriverCounts);
+        if (!assigned) {
+          releaseGlobalIssueClaim(repoFull, primary.issue.number);
+          claimedIssueNumbers.delete(primary.issue.number);
+          return null;
+        }
         startIssuePipeline({
           repo: repoFull,
           issueNumber: primary.issue.number,
@@ -1765,7 +1788,7 @@ export async function runFactoryPass({
           issue: primary.issue,
           epic: primary.loaded.epic,
           assigned,
-          driver: assigned?.primary || config.runtime.implementerDriver,
+          driver: assigned.primary || config.runtime.implementerDriver,
         };
       }
 
@@ -1813,7 +1836,12 @@ export async function runFactoryPass({
           const candClaim = await tryClaimFromEpic(cand.number, activeIssues).catch(() => null);
           if (candClaim?.issue && reserveGlobalIssueClaim(repoFull, candClaim.issue.number)) {
             claimedIssueNumbers.add(candClaim.issue.number);
-            const assigned = assignDriver(activeDriverCounts);
+            const { assignment: assigned } = assignDriver(activeDriverCounts);
+            if (!assigned) {
+              releaseGlobalIssueClaim(repoFull, candClaim.issue.number);
+              claimedIssueNumbers.delete(candClaim.issue.number);
+              return null;
+            }
             startIssuePipeline({
               repo: repoFull,
               issueNumber: candClaim.issue.number,
@@ -1842,14 +1870,14 @@ export async function runFactoryPass({
                 primaryEpic: activeEpicNumber,
                 backfillEpic: cand.number,
                 issue: candClaim.issue.number,
-                driver: assigned?.primary || config.runtime.implementerDriver,
+                driver: assigned.primary || config.runtime.implementerDriver,
               });
             }
             return {
               issue: candClaim.issue,
               epic: candClaim.loaded.epic,
               assigned,
-              driver: assigned?.primary || config.runtime.implementerDriver,
+              driver: assigned.primary || config.runtime.implementerDriver,
             };
           }
         }
@@ -1907,7 +1935,7 @@ export async function runFactoryPass({
     logger.warn("factory_pausing_all_drivers_rate_limited");
   }
 
-  return { shepherdOutcomes, results };
+  return { shepherdOutcomes, results, hitRateLimit: Boolean(hitRateLimit) };
 }
 
 const warmedLockfiles = new Map();
