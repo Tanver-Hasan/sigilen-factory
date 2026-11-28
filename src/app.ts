@@ -327,7 +327,13 @@ try {
 
 // Claimed issues run as durable workflow runs once the engine is up (the step calls the pipeline directly, so this
 // never recurses); if it cannot start, pipelines keep running directly.
-const durableBoot: Promise<boolean> = bootDurable(logger, () => setDurableIssueRunner((args: Parameters<typeof runIssueDurably>[0]) => runIssueDurably(args))).catch((err) => {
+// Worker containers left by the previous process are removed before the engine starts, for the same reason: a
+// clean-up that runs after start-up would stop the containers of the steps the engine has just resumed.
+const orphanWorkersReaped: Promise<unknown> =
+  loadConfig().runtime.executionMode === "docker" && process.env.FACTORY_AUTO_PROBE !== "false"
+    ? Promise.race([cleanupOrphanWorkerContainers(logger), new Promise((r) => setTimeout(r, 30_000))]).catch(() => 0)
+    : Promise.resolve(0);
+const durableBoot: Promise<boolean> = orphanWorkersReaped.then(() => bootDurable(logger, () => setDurableIssueRunner((args: Parameters<typeof runIssueDurably>[0]) => runIssueDurably(args)))).catch((err) => {
   logger.warn("durable_boot_failed", { error: err instanceof Error ? err.message : String(err) });
   return false;
 });
@@ -3353,9 +3359,8 @@ if (process.env.FACTORY_AUTO_PROBE !== "false") {
     void (async () => {
       try {
         const config = loadConfig();
-        if (config.runtime.executionMode === "docker") {
-          await cleanupOrphanWorkerContainers(logger);
-        }
+        // Orphan worker containers were already removed at start-up, before the durable engine started.
+        await orphanWorkersReaped;
         const focus = getFocusTarget();
         const repoConfig = getRepoConfig(config, focus.repo);
         const basePath = await ensureBaseRepo(config.runtime.reposDir, repoConfig);
