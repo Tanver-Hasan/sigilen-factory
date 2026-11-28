@@ -27,6 +27,8 @@ export interface SdlcDiagramStageMetrics {
   firstPassPct: number;
   lessonsCount: number;
   maintainDrift: boolean;
+  /** Issues waiting on the owner (needs approval or blocked): each has an owner-decision workflow run. */
+  decisionsWaiting?: number;
 }
 
 export interface SdlcRulesSummary {
@@ -63,6 +65,8 @@ interface StageNode {
   badge: string;
   liveIssues?: number[];
   subSteps?: Array<{ label: string; active: boolean; count: number; color: string }>;
+  /** The durable workflow (Workflow SDK) that runs this stage, if any. */
+  durable?: string;
 }
 
 export function SdlcLiveDiagram({ metrics, onOpenWorkspace, rules = null, onOpenRules }: SdlcLiveDiagramProps) {
@@ -87,18 +91,19 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace, rules = null, onOpen
     {
       step: 1,
       title: "1. Plan",
-      subtitle: "Frontier Research",
-      artifact: "intent.md · Fable 5.2",
-      summary: "Interactive multi-turn read-only codebase research before any code is written.",
+      subtitle: "Research & sub-issues",
+      artifact: "Epic · intent · spec",
+      summary: "Read-only research on the codebase, then an epic and atomic sub-issues for you to approve. Nothing is created on GitHub before you approve.",
       whatHappens: [
-        "Mounts the full repository read-only (:ro) and inspects root AGENTS.md, CLAUDE.md, packages/*/AGENTS.md, architecture/threat-model, and migrations/.",
-        "Compares 2–3 architectural approaches with concrete file paths, pros/cons, and risks in interactive chat.",
-        "Also runs automatically (Auto-Clarify) whenever a backlog GitHub issue fails the Issue Readiness pre-check — posting resolved specs as a GitHub comment before coding starts.",
+        "Research & Plan chat: the planner reads the repository read-only (AGENTS.md files, packages, threat model, migrations) and compares approaches with real file paths, risks and trade-offs.",
+        "It drafts the epic (intent and spec) and atomic sub-issues with exact files, dependencies and testable acceptance criteria.",
+        "Auto-Clarify: a queued issue that fails the readiness check (missing criteria, open questions) gets a clarified spec posted as a comment before any code is written.",
+        "Unclear or drifting work comes back here from Learn (stage 7).",
       ],
-      toolsAndModels: ["Claude Fable 5.2 (claude-fable-5-2)", "Read-only Glob/Grep/Read tools", "Interactive Research Chat"],
-      guardrails: ["Strictly read-only checkout (cannot modify code or push)", "Zero GitHub issues created until explicit owner approval"],
-      storedAt: "In-session draft → GitHub Epic body (## Intent) upon approval",
-      workspaceLabel: "Open Research Chat",
+      toolsAndModels: ["Flue planner agent on your CLI subscriptions", "Read-only checkout (Glob / Grep / Read)", "GitHub sub-issues and dependency links"],
+      guardrails: ["Read-only: cannot edit code or push", "No issue is created until you approve the plan", "Readiness check before an issue can be queued"],
+      storedAt: "Draft in Research & Plan → GitHub epic and sub-issues on approval",
+      workspaceLabel: "Open Research & Plan",
       x: posX(0),
       y: nodeY,
       w: widths[0],
@@ -109,56 +114,58 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace, rules = null, onOpen
     },
     {
       step: 2,
-      title: "2. Design",
-      subtitle: "Owner Approval",
-      artifact: "spec.md · GitHub Epic",
-      summary: "Human-in-the-loop approval gate converting research into atomic, parallel-safe GitHub Sub-Issues.",
+      title: "2. Decide",
+      subtitle: "Needs you",
+      artifact: "Owner decision runs",
+      summary: "Everything that needs you waits in one place, each issue with its own durable decision run that ends the moment you act.",
       whatHappens: [
-        "Synthesizes intent.md, technical spec.md, Epic description, and atomic Subtasks with exact files, migration numbers, and testable acceptance criteria.",
-        "Displays every subtask, dependency link, intent.md, and spec.md in the Draft Plan & Owner Approval tab for your review.",
-        "Only when you click Approve & Publish to GitHub does the factory create the Epic and dependency-linked Sub-Issues.",
+        "Needs you lists decisions, blocked work, rule approvals and login warnings, oldest first. Each opens into a decision card with the reason, rejected fix attempts, review findings and comments.",
+        "Suggested decisions are computed ahead of time and grouped by recommendation (approve, defer, park, close); apply a whole group in one click. A digest goes out daily at 09:00.",
+        "Each waiting issue has an owner-decision workflow run: it records reminders after 1 and 3 days, alerts after 7, and ends when you approve, defer, park, close or retry.",
+        "The coordinator also reads your comments on the issue as decisions. Issues that must change protected CI files wait here for your `tooling` label.",
       ],
-      toolsAndModels: ["Draft Plan & Approval Studio", "GitHub GraphQL Sub-Issues API", "Deterministic Issue Readiness Gate"],
-      guardrails: ["Explicit owner approval required before publishing", "Checks for missing acceptance criteria or unresolved TBD questions"],
-      storedAt: "GitHub Epic (intent.md + spec.md) & linked GitHub Sub-Issues",
-      workspaceLabel: "Open Draft Plan & Approval",
+      toolsAndModels: ["Owner decision workflow (Workflow SDK, Postgres)", "Summarize & suggest (read-only CLI run, cached 24 h)", "Optional auto-approve for labels you choose"],
+      guardrails: ["The factory acts only on your decision", "Auto-approve is off unless FACTORY_AUTO_APPROVE_LABELS is set", "Closing a group of issues asks you to confirm"],
+      storedAt: "Decision events on the issue timeline · GitHub labels and comments",
+      workspaceLabel: "Open Research & Plan",
       x: posX(1),
       y: nodeY,
       w: widths[1],
       accent: "#818cf8",
       accentBg: "rgba(99, 102, 241, 0.16)",
-      live: metrics.draftSubtasks > 0 || metrics.queuedCount > 0,
-      badge: metrics.draftSubtasks > 0 ? `${metrics.draftSubtasks} draft` : `${metrics.queuedCount} ready`,
+      live: (metrics.decisionsWaiting ?? 0) > 0 || metrics.draftSubtasks > 0,
+      badge: (metrics.decisionsWaiting ?? 0) > 0 ? `${metrics.decisionsWaiting} waiting` : metrics.draftSubtasks > 0 ? `${metrics.draftSubtasks} draft` : `${metrics.queuedCount} ready`,
+      durable: "Owner decision",
     },
     {
       step: 3,
       title: "3. Build",
       subtitle: "Impl → Gate A → Bugbot → Fix → Gate B",
-      artifact: "Generator / :ro Verifier",
-      summary: "Anthropic Evaluator-Optimizer build loop: isolated :rw Implementer, batched deterministic Gate A CI, a :rw Fixer that repairs every Gate A failure and Gate B defect, and an independent :ro Gate B Verifier.",
+      artifact: "Issue pipeline run",
+      summary: "One durable run per claimed issue, in two steps: implement, then verify and publish. A crash re-runs only the current step, and a finished implementation is never repeated.",
       whatHappens: [
-        "Generator (Implementer): Runs up to 4 parallel non-overlapping issues inside hardened :rw Docker worktrees across Claude Opus, Cursor (Grok 4.7 High), Antigravity (Gemini 4 Neon High), and Devin with auto-distilled Repo Lessons injected.",
-        "Gate A (Deterministic CI): Runs in a single batched container (smart install skip, migration-numbers, threat-model-check, affected typecheck, changed-files-only vp lint & vp fmt, affected tests) with up to 3 targeted fixer retries.",
-        "Fixer (:rw): When a Gate A check fails, the Fixer repairs the root cause (up to 3 retries; the failed check re-runs first). When Gate B rejects, the Fixer reworks every defect and the change goes back through Gate A. Claude fixers resume the implementer's session, so they start with full context.",
-        "Gate B (Independent :ro Verifier): Launches a separate read-only (:ro) container on an independent high-tier LLM family (antigravity → claude/cursor/devin) to verify every acceptance criterion and diff; fail-closed JSON defects loop back to Implementer + Gate A (up to 2 rework cycles).",
-        "Rules — Implement & Fix: the implementer and every fixer get the Project Rules (curated rules learned from past reviews, the repo's .factory/review-rules.md, approved learned rules, and findings that keep recurring).",
-        "Factory Bugbot (after Gate A's checks): runs the Semgrep rules (factory baseline, this repo's rules, .factory/semgrep/) on the lines the change adds or modifies; any finding goes to the fixer like a failing test. When the PR opens or a fix is pushed, it reports a \"Factory Bugbot\" status on GitHub, next to Cursor Bugbot and Devin Review.",
-        "Rules — Gate B: the verifier checks the diff against the Project Rules and recent reviewer findings, and names the rule a defect breaks, so it is fixed before the PR opens.",
+        "Claim and worktree: the scheduler claims an issue (up to the work-in-progress limit) and starts it in a pre-warmed checkout of main. A branch that has drifted far from main is rebuilt from main first.",
+        "Implementer [rw]: the CLI with the best record on the issue's packages implements it (Claude Code, Cursor, Antigravity or Devin, with failover and circuit breakers). The implement step ends once the implementation is recorded; the worktree is kept and checkpointed.",
+        "Gate A [0 tokens]: the repository's own checks (typecheck, lint, format with auto-fix, migrations, threat model), the affected tests, and a flake check: new or changed tests must pass 3 runs.",
+        "Factory Bugbot and wiring check [0 tokens]: Semgrep on the lines the change adds, and a check that new code is used by production code, not only by tests.",
+        "Fixer [rw]: repairs each Gate A failure and Gate B defect; the failed check re-runs first. The same failure twice, or 8 failures in total, stops the issue with one summary for you.",
+        "Gate B [ro]: an independent verifier on another CLI checks every acceptance criterion and the project rules; any blocker sends the change back to the fixer.",
+        "Draft PR: after Gate A the branch is pushed as a draft PR, so GitHub CI runs while Gate B reviews.",
       ],
       toolsAndModels: [
-        "Implementer (:rw): Claude Opus / Grok 4.7 High / Gemini 4 Neon High",
-        "Gate A (CI): Single-Container Batched Vite+ (vp) & pnpm 12",
-        "Fixer (:rw): Fast-tier CLI driver, failover across Claude / Cursor / Antigravity / Devin",
-        "Gate B (:ro Verifier): Cross-LLM High-Tier Read-Only Verifier",
+        "Issue pipeline workflow: implement → verify & publish",
+        "Implementer / fixer [rw]: CLI chosen by results on these packages",
+        "Gate A, Semgrep, wiring check: deterministic, 0 tokens",
+        "Gate B [ro]: independent verifier on another CLI",
       ],
       guardrails: [
-        "Strict Anthropic Generator/Evaluator separation: :ro Verifier cannot edit files or grade its own code",
-        "Docker --cap-drop=ALL, no-new-privileges, pids-limit=256, non-root user + managed-settings.json denylist",
-        "Fail-closed Gate B JSON verdict: any blocker/major defect or failed criterion forces rework + Gate A re-verification",
-        "Project rules and Semgrep rules are enforced here, before any PR exists (only findings the change introduces block)",
+        "Generator and evaluator are separate: the read-only verifier cannot edit or grade its own work",
+        "Containers: --cap-drop=ALL, no-new-privileges, limits, non-root",
+        "Fail closed: any blocker or failed criterion means rework and Gate A again",
+        "Loops stop: same failure twice or 8 failures → one summary in Needs you",
       ],
-      storedAt: "Isolated git branch (factory/issue-<N>-*) + /state/state.db (gate_a_passed / gate_b_passed)",
-      workspaceLabel: "Open Build & Live Pipelines",
+      storedAt: "Branch factory/issue-<N>-* · checkpoints · per-issue event log · Postgres run state",
+      workspaceLabel: "Open Build & live pipelines",
       x: posX(2),
       y: nodeY,
       w: widths[2],
@@ -174,26 +181,28 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace, rules = null, onOpen
         { label: "Fix", active: (metrics.buildFixingIssues?.length ?? 0) > 0, count: metrics.buildFixingIssues?.length ?? 0, color: "#f59e0b" },
         { label: "Gate B", active: metrics.gateBIssues.length > 0, count: metrics.gateBIssues.length, color: "#14b8a6" },
       ],
+      durable: "Issue pipeline",
     },
     {
       step: 4,
       title: "4. Security",
-      subtitle: "Gate B-Sec & Audit",
-      artifact: "0-Token · Multi-LLM",
-      summary: "Dedicated security layer: Pre-Gate B 0-token secret/supply-chain scanner plus elevated Multi-LLM Gate B-Sec ensemble on sensitive diffs.",
+      subtitle: "Scans · Gate B-Sec",
+      artifact: "0-token · multi-model",
+      summary: "Security runs inside Build and PR review: deterministic scans first, then a multi-model review on sensitive changes. Everything fails closed and is audited.",
       whatHappens: [
-        "Pre-Gate B 0-Token Security Scanner inspects added lines for leaked secrets/PATs/PEMs, postinstall scripts, and unauthorized edits to pnpm-workspace.yaml / .npmrc / CLAUDE.md before invoking any verifier LLM.",
-        "On security-sensitive paths (auth/OAuth/OIDC, crypto, migrations, Workers/wrangler, permissions, or security label), elevates Gate B to a parallel Multi-LLM ensemble.",
-        "Attaches cloudflare-security-review, VerifyX/security-audit, and threat-model-review skills, merging reviewer verdicts fail-closed and logging every event to /state/audit.jsonl.",
+        "Identity and sandbox: the factory acts as its GitHub App bot (least privilege, tokens renewed every 45 minutes); each agent run is a fresh, locked-down container, optionally behind an egress allowlist.",
+        "0-token scan: every diff, and every checkpoint before it leaves the sandbox, is checked for secrets, keys and supply-chain changes (lifecycle scripts, registry or lockfile settings). Forbidden CI and agent-config edits are reverted to main.",
+        "Gate B-Sec: on auth, crypto, migrations, Workers config or permissions, Gate B becomes a multi-model ensemble with security skills; any blocker blocks.",
+        "Visibility: a block lists each finding with its file and reason; every security event goes to the append-only audit log.",
       ],
-      toolsAndModels: ["Deterministic 0-Token Security Scanner", "Multi-LLM Gate B-Sec Ensemble (:ro)", "Cloudflare & VerifyX Security Skills"],
+      toolsAndModels: ["Deterministic secret and supply-chain scanner", "Gate B-Sec ensemble [ro]", "Security review and threat-model skills"],
       guardrails: [
-        "Fail-closed ensemble: if ANY reviewer flags a blocker/major defect or FAIL, the PR is blocked",
-        "Protects VoidZero/pnpm 12 allowBuilds & minimumReleaseAge supply-chain rules",
-        "Append-only security audit trail persisted at /state/audit.jsonl",
+        "Fail closed: any reviewer's blocker blocks the change",
+        "Hidden text in issues (prompt-injection carrier) is stripped before agents read it",
+        "Workflow and webhook routes refuse unsigned or tunnelled internal traffic",
       ],
-      storedAt: "PR Security Evidence Table + append-only /state/audit.jsonl",
-      workspaceLabel: "Open Security Pipeline & Audit",
+      storedAt: "PR evidence checklist · append-only /state/audit.jsonl",
+      workspaceLabel: "Open Security",
       x: posX(3),
       y: nodeY,
       w: widths[3],
@@ -210,22 +219,22 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace, rules = null, onOpen
       step: 5,
       title: "5. PR Review",
       subtitle: "Open → Review → Fix → Merge",
-      artifact: "Cursor · Devin · CI",
-      summary: "Opens PR, runs CI + Cursor Bugbot / Devin Review, automatically resolves comments & merge conflicts, and auto-merges when clean.",
+      artifact: "PR Pilot run per PR",
+      summary: "Each open PR has its own durable PR Pilot run: it fixes CI and review findings, rebuilds conflicts and merges when the PR is clean.",
       whatHappens: [
-        "Opens the Pull Request with full Gate A + Gate B-Sec evidence tables.",
-        "GitHub Actions self-hosted runners execute Verify / Checks while Cursor Bugbot and Devin Review inspect the PR.",
-        "If Cursor Bugbot, Devin Review, Copilot, human reviewers, or CI report issues — or if main advances with merge conflicts — PR Pilot checks out the PR branch, fixes every finding + conflict + CI failure, re-runs Gate A + Gate B (Independent Verifier), pushes, resolves all threads, and auto-merges into Stage 6 PR Merge once 0 comments remain.",
+        "The PR opens with its evidence: each Gate A check, the flake check, Gate B criteria met and the security scan. CI has already started on the draft.",
+        "GitHub runs Verify / Checks while Cursor Bugbot, Devin Review and people review the PR.",
+        "PR Pilot run: a pass every 5 minutes, or at once when GitHub reports CI finished, a review or a push. Each pass fixes CI failures and review findings, answers and resolves threads, and rebuilds the branch when it conflicts with main.",
+        "Every code fix passes Gate A and Gate B again before it is pushed. When the PR is clean and the merge policy allows, it merges; the after-merge run takes over.",
       ],
-      toolsAndModels: ["GitHub Actions Self-Hosted Runners", "Devin Review, Cursor Bugbot & Any PR Reviewer", "PR Pilot Auto-Fixer + Gate B Re-Verifier"],
+      toolsAndModels: ["PR Pilot workflow (wakes on GitHub webhooks)", "Cursor Bugbot · Devin Review · CI", "Fixer + Gate A + Gate B re-verification"],
       guardrails: [
-        "Every PR Pilot code fix must pass Gate A + Gate B (Independent :ro Verifier) before pushing",
-        "Never auto-merges PRs labeled needs-owner-approval or with unresolved review threads / comments",
-        "Recognizes passing Devin Review GitHub status checks with 0 comments and fails closed on any unresolved thread",
-        "PR Pilot fixers get the same Project Rules; every review finding, CI failure, revert and blocked PR is recorded and feeds the nightly rule learning",
+        "Never merges with unresolved threads or the needs-owner-approval label",
+        "Every pushed fix is re-verified by Gate A and Gate B",
+        "Findings, CI failures and reverts are recorded and feed rule learning",
       ],
-      storedAt: "GitHub Pull Request, CI Check Runs & Review Threads",
-      workspaceLabel: "Open Build & Open PRs",
+      storedAt: "GitHub PR, checks and review threads · Postgres run state",
+      workspaceLabel: "Open Build & open PRs",
       x: posX(4),
       y: nodeY,
       w: widths[4],
@@ -240,30 +249,28 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace, rules = null, onOpen
         { label: "Fix", active: (metrics.prFixingCount ?? 0) > 0, count: metrics.prFixingCount ?? 0, color: "#f59e0b" },
         { label: "Merge", active: metrics.deployingCount > 0, count: 0, color: "#34d399" },
       ],
+      durable: "PR Pilot",
     },
     {
       step: 6,
-      title: "6. PR Merge",
-      subtitle: "PR Merge → Monitor → Live",
-      artifact: "deploy* · Canary Probes",
-      summary: "Post-merge deployment runner, live canary monitoring, and final Deployed verification before advancing the queue.",
+      title: "6. Merge & Deploy",
+      subtitle: "Merge → Deploy → Verify",
+      artifact: "After-merge run",
+      summary: "Each merged issue has a durable after-merge run that follows the deploy, verifies it live and runs the after-deploy checks when they are due.",
       whatHappens: [
-        "Deploy: Detects merged PRs and tracks GitHub Actions deploy* workflows on main.",
-        "Failure Recovery: Fetches runner logs and classifies 3 ways — Transient (5xx/timeout) auto-reruns once; Code/Config/Migration auto-files a P0 remediation issue with logs; Auth/Quota pauses cleanly with 0 tokens burned.",
-        "Monitor Deploy → Deployed: Once deploy* succeeds, runs live HTTP/OIDC/JWKS canary probes from config/bands.yaml, posts the PASS/FAIL latency table to GitHub, and marks the issue Deployed.",
+        "Follows the deploy workflows for the merge: checks every 2 minutes, or at once when a deploy workflow run finishes.",
+        "Transient failure (5xx, timeout, runner drop): re-runs once. Code, config or migration failure: files a P0 remediation issue with the runner logs. Auth or quota failure: pauses with an alert.",
+        "Success: live canary probes, the Deployment Verified comment, and the issue is marked deployed. With a rollback workflow configured, a failed canary rolls back.",
+        "A merge that triggers no deploy at all frees its slot after 15 minutes. Later, the run sleeps until the after-deploy checks are due and runs them.",
       ],
-      toolsAndModels: [
-        "PR Pilot Deploy Watcher & 3-Way Classifier",
-        "gh run view --log-failed & gh run rerun --failed",
-        "Live HTTP/OIDC/JWKS Canary Probes + Read-Only cf CLI",
-      ],
+      toolsAndModels: ["After merge workflow (wakes on deploy workflow runs)", "Deploy log classifier · gh run rerun", "Live canary probes · after-deploy checks"],
       guardrails: [
-        "Transient (5xx/timeout/runner drop) → auto-reruns failed deploy jobs once",
-        "Code / wrangler / migration error → auto-files P0 remediation issue with runner logs so Build opens a verified fix PR",
-        "Subscription / billing quota / Cloudflare auth error → pauses cleanly with 0 agent tokens burned",
+        "Transient → one rerun; code error → P0 fix issue; auth/quota → pause",
+        "No deploy for a merge → slot freed in 15 minutes, not 3 hours",
+        "Stuck stages (e.g. deploying over 60 minutes) alert",
       ],
-      storedAt: "GitHub Issue Deploy Comment + /state/state.db (monitoring_deploy → deployed)",
-      workspaceLabel: "Open Deployment Watcher",
+      storedAt: "Deploy comments on the issue · event log (merged → deployed) · Postgres run state",
+      workspaceLabel: "Open Deploys & Maintain",
       x: posX(5),
       y: nodeY,
       w: widths[5],
@@ -277,29 +284,28 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace, rules = null, onOpen
             ? `${metrics.deployingCount} deploying`
             : `${metrics.deployedCount} deployed`,
       subSteps: [
-        { label: "PR Merge", active: metrics.deployingCount > 0, count: metrics.deployingCount, color: "#34d399" },
+        { label: "Merged", active: metrics.deployingCount > 0, count: metrics.deployingCount, color: "#34d399" },
         { label: "Monitor", active: (metrics.monitoringCount ?? 0) > 0, count: metrics.monitoringCount ?? 0, color: "#22d3ee" },
         { label: "Live", active: metrics.deployedCount > 0, count: metrics.deployedCount, color: "#10b981" },
       ],
+      durable: "After merge",
     },
     {
       step: 7,
-      title: "7. Evals & SLO",
-      subtitle: "Lessons & Maintain",
-      artifact: "bands.yaml · Evals ↺",
-      summary: "Measures factory quality over time, distills cross-issue lessons, and monitors production control bands.",
+      title: "7. Learn",
+      subtitle: "Evals · lessons · rules",
+      artifact: "Evals ↺ rules",
+      summary: "Measures every run, turns repeated failures into lessons and proposed rules, and checks the factory itself every night.",
       whatHappens: [
-        "Records Eval telemetry per completed run: 1st-pass success %, Gate B defects caught, and average end-to-end duration.",
-        "Automatically distills recurring Gate A & Gate B failures into deduplicated Repo Lessons injected into all future Stage 3 Build runs.",
-        "Probes live production services against config/bands.yaml latency/health budgets and opens deduplicated maintain:drift GitHub issues on breach.",
+        "Evals per run: first-pass rate, Gate B defects, fix retries and lead time per stage.",
+        "Lessons from failures, reviews, reverts and blocks; nightly they become proposed rules that apply only after you approve them.",
+        "Routing by results: the CLI with the best record on an issue's packages implements it next time.",
+        "Factory checks: a nightly end-to-end run in a sandbox repo, regression replay before prompt or model changes, control-band probes that open maintain issues on drift, and a weekly report.",
       ],
-      toolsAndModels: ["LessonsAndEvalsStore", "Control Bands Monitor (config/bands.yaml)", "Auto-Advance Epic Scheduler"],
-      guardrails: [
-        "Deduplicates maintain:drift issues so repeated probes never spam GitHub",
-        "Auto-closes completed Epics (100%) and advances to the next open Epic",
-      ],
-      storedAt: "/state/lessons.json, /state/evals.json & config/bands.yaml",
-      workspaceLabel: "Open Evals & Control Bands",
+      toolsAndModels: ["Evals and lessons store", "Rule learning (you approve)", "Nightly end-to-end check · regression replay"],
+      guardrails: ["Rules apply only after you approve them", "Drift issues are deduplicated", "Routing changes need evidence (4+ runs per CLI)"],
+      storedAt: "/state (evals, lessons, rules) · config/bands.yaml",
+      workspaceLabel: "Open Evals & control bands",
       x: posX(6),
       y: nodeY,
       w: widths[6],
@@ -327,11 +333,11 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace, rules = null, onOpen
                 <span className="relative inline-flex h-2 w-2 rounded-full bg-cyan-400" />
               </span>
               <h2 className="text-xs font-bold uppercase tracking-wider text-slate-100">
-                Live AI-Native SDLC, PR/Devin Review &amp; 5-Layer Security Flow
+                SDLC Design: stages, durable workflows &amp; security layers
               </h2>
             </div>
             <p className="mt-1 text-xs text-slate-400">
-              Click any stage below to inspect the exact workflow, models, security guardrails, and persisted artifacts at that step.
+              Live issues in each stage. Click a stage for exactly what happens there, the durable workflow that runs it, its safeguards and what it stores.
             </p>
           </div>
           <span className="rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-1 font-mono text-[11px] text-slate-300">
@@ -344,7 +350,7 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace, rules = null, onOpen
             viewBox={`0 0 ${totalWidth} 296`}
             className="h-auto min-w-[880px] w-full select-none"
             role="img"
-            aria-label="Interactive 7-stage Anthropic AI-Native SDLC diagram from Plan, Design, Build with embedded Gate A and Gate B Verifier, Security, PR and Devin Review, Deploy, and Evals and Maintain"
+            aria-label="Interactive 7-stage SDLC design: Plan, Decide, Build with Gate A and Gate B, Security, PR review, Merge and deploy, Learn"
           >
             <defs>
               <marker id="sdlc-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
@@ -379,7 +385,7 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace, rules = null, onOpen
             />
             <rect x={posX(2) + 124} y="3" width="440" height="22" rx="11" fill="#0b101b" stroke="#fb923c" strokeOpacity="0.7" strokeWidth="1.2" />
             <text x={posX(2) + 344} y="17.5" textAnchor="middle" fill="#fed7aa" fontSize="9.8" fontWeight="600" fontFamily="var(--font-mono)">
-              ↺ Deploy Fail: Code→Auto P0 Fix PR · 5xx→Rerun · Sub/Auth→Pause
+              ↺ Deploy fails: code → P0 fix issue · transient → rerun · auth/quota → pause
             </text>
 
             {/* LOOP 1 (Top Inner Pink Arc): Stage 5 PR & Devin -> Stage 3 Build (Devin / CI auto-fix & re-verify) */}
@@ -392,9 +398,9 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace, rules = null, onOpen
               className="sdlc-flow-line"
               markerEnd="url(#sdlc-arrow-pr)"
             />
-            <rect x={posX(2) + 146} y="33" width="308" height="22" rx="11" fill="#0b101b" stroke="#f472b6" strokeOpacity="0.65" strokeWidth="1.2" />
-            <text x={posX(2) + 300} y="47.5" textAnchor="middle" fill="#fbcfe8" fontSize="9.8" fontWeight="600" fontFamily="var(--font-mono)">
-              ↺ Devin / CI Issues → Auto-Trigger Build &amp; Re-Verify
+            <rect x={posX(2) + 146} y="33" width="356" height="22" rx="11" fill="#0b101b" stroke="#f472b6" strokeOpacity="0.65" strokeWidth="1.2" />
+            <text x={posX(2) + 324} y="47.5" textAnchor="middle" fill="#fbcfe8" fontSize="9.8" fontWeight="600" fontFamily="var(--font-mono)">
+              ↺ PR Pilot: CI / review findings → fix → Gate A + B again
             </text>
 
             {/* Forward connectors between stages 1 -> 7 */}
@@ -434,7 +440,7 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace, rules = null, onOpen
             />
             <rect x="574" y="212" width="356" height="23" rx="11.5" fill="#0b101b" stroke="#38bdf8" strokeOpacity="0.65" strokeWidth="1.2" />
             <text x="752" y="227" textAnchor="middle" fill="#bae6fd" fontSize="10.2" fontWeight="600" fontFamily="var(--font-mono)">
-              ↺ Autonomous Loop: Next GitHub Issue + Learned Lessons
+              ↺ Next issue · lessons · rules · routing by results
             </text>
 
             {/* LOOP 3 (Outer Violet Arc): Stage 7 Evals & Unclear Issues -> Stage 1 Plan */}
@@ -449,7 +455,7 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace, rules = null, onOpen
             />
             <rect x="372" y="258" width="456" height="23" rx="11.5" fill="#0b101b" stroke="#a78bfa" strokeOpacity="0.65" strokeWidth="1.2" />
             <text x="600" y="273" textAnchor="middle" fill="#ddd6fe" fontSize="10.2" fontWeight="600" fontFamily="var(--font-mono)">
-              ↺ Plan &amp; Research Escalation: Unclear Issue Auto-Clarify · Maintain Drift
+              ↺ Back to Plan: unclear issue → Auto-Clarify · drift → maintain issue
             </text>
 
             {/* Stage Nodes */}
@@ -593,6 +599,11 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace, rules = null, onOpen
               </span>
             </div>
             <p className="mt-1.5 text-sm font-medium text-slate-100">{activeStage.summary}</p>
+            {activeStage.durable && (
+              <p className="mt-1 text-[11px] text-cyan-200">
+                Durable workflow: <span className="font-semibold">{activeStage.durable}</span> (one run per item, survives restarts)
+              </p>
+            )}
           </div>
           <button
             type="button"
@@ -654,6 +665,104 @@ export function SdlcLiveDiagram({ metrics, onOpenWorkspace, rules = null, onOpen
             </div>
           </div>
         </div>
+      </section>
+
+      <section aria-label="Durable workflows" className="panel-surface squircle rounded-2xl p-5">
+        <h3 className="text-[11px] font-bold uppercase tracking-wider text-slate-300">Durable workflows</h3>
+        <p className="mt-1 text-xs text-slate-400">
+          Each long-running flow is a Workflow SDK run on Postgres: every step is stored before the next one runs, so a restart or deploy continues where it was, and there is never a second run for the same issue or PR. If the engine is down, pipelines run directly and you are alerted.
+        </p>
+        <div className="mt-3 grid gap-3 md:grid-cols-2 xl:grid-cols-4">
+          {[
+            {
+              name: "Issue pipeline",
+              stage: 3,
+              live: buildLiveIssues.length,
+              liveLabel: "building",
+              starts: "When an issue is claimed (scheduler, Run Next, deploy fix)",
+              steps: "1. Implement (ends once the implementation is recorded, worktree kept) → 2. Verify & publish (Gate A, fixes, Gate B, PR)",
+              waits: "None: runs straight through",
+              ends: "PR opened, blocked with a summary, or waiting for you",
+            },
+            {
+              name: "PR Pilot",
+              stage: 5,
+              live: metrics.openPrIssues.length,
+              liveLabel: "open PRs",
+              starts: "For every open factory PR",
+              steps: "A pass: fix CI and review findings, resolve threads, rebuild on conflict, merge when clean",
+              waits: "5 minutes, or at once on CI finished / review / push",
+              ends: "Merged (after-merge run takes over) or closed",
+            },
+            {
+              name: "After merge",
+              stage: 6,
+              live: metrics.deployingCount + (metrics.monitoringCount ?? 0),
+              liveLabel: "following deploys",
+              starts: "For every merged factory PR",
+              steps: "Follow the deploy (rerun, P0 fix issue, pause), canary probes, then the after-deploy checks",
+              waits: "2 minutes, or at once when a deploy run finishes; then until the checks are due",
+              ends: "Deployed, failed, skipped (no deploy, after 15 min) or unverified",
+            },
+            {
+              name: "Owner decision",
+              stage: 2,
+              live: metrics.decisionsWaiting ?? 0,
+              liveLabel: "waiting for you",
+              starts: "For every issue that needs you",
+              steps: "Record reminders at 1 and 3 days; alert at 7",
+              waits: "For your action in Mission Control",
+              ends: "The moment you approve, defer, park, close or retry",
+            },
+          ].map((wf) => (
+            <button
+              key={wf.name}
+              type="button"
+              onClick={() => setSelectedStep(wf.stage)}
+              className="rounded-xl border border-white/[0.07] bg-surface-1 p-3.5 text-left transition hover:border-cyan-400/40"
+              aria-label={`${wf.name} workflow: show stage ${wf.stage}`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                <span className="whitespace-nowrap text-sm font-semibold text-white">{wf.name}</span>
+                <span className={`whitespace-nowrap rounded-full px-2 py-0.5 font-mono text-[10px] ${wf.live > 0 ? "bg-cyan-500/15 text-cyan-200" : "bg-white/[0.04] text-slate-400"}`}>
+                  {wf.live} {wf.liveLabel}
+                </span>
+              </div>
+              <dl className="mt-2 space-y-1.5 text-[11px] leading-relaxed">
+                <div><dt className="inline font-semibold text-slate-300">Starts: </dt><dd className="inline text-slate-400">{wf.starts}</dd></div>
+                <div><dt className="inline font-semibold text-slate-300">Steps: </dt><dd className="inline text-slate-400">{wf.steps}</dd></div>
+                <div><dt className="inline font-semibold text-slate-300">Waits: </dt><dd className="inline text-slate-400">{wf.waits}</dd></div>
+                <div><dt className="inline font-semibold text-slate-300">Ends: </dt><dd className="inline text-slate-400">{wf.ends}</dd></div>
+              </dl>
+            </button>
+          ))}
+        </div>
+      </section>
+
+      <section aria-label="Security layers" className="panel-surface squircle rounded-2xl p-5">
+        <h3 className="text-[11px] font-bold uppercase tracking-wider text-emerald-300">Security layers, in the order a change meets them</h3>
+        <ol className="mt-3 grid gap-2 text-[12px] sm:grid-cols-2 xl:grid-cols-4">
+          {[
+            { layer: "Identity", where: "All stages", text: "Acts as its GitHub App bot with short-lived tokens; factory comments are marked, so yours are never confused with them." },
+            { layer: "Sandbox", where: "Build · PR review", text: "A fresh container per agent run: no capabilities, no new privileges, limits, non-root; optional egress allowlist." },
+            { layer: "Untrusted text", where: "Plan · Build", text: "Hidden text in issues, a prompt-injection carrier, is stripped before agents read it." },
+            { layer: "0-token scans", where: "Build", text: "Secrets, keys and supply-chain changes in every diff and checkpoint; forbidden CI and config edits reverted." },
+            { layer: "Rules", where: "Build", text: "Semgrep on added lines, the wiring check, and Gate B against the project rules." },
+            { layer: "Gate B-Sec", where: "Build · PR review", text: "Sensitive paths get a multi-model security review; any blocker blocks." },
+            { layer: "PR reviews", where: "PR review", text: "Cursor Bugbot, Devin Review and people; the PR lists its evidence." },
+            { layer: "Audit", where: "All stages", text: "Append-only audit log; blocks list each finding; webhooks need a valid signature." },
+          ].map((item, idx) => (
+            <li key={item.layer} className="rounded-lg border border-emerald-500/15 bg-emerald-500/[0.03] px-2.5 py-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold text-emerald-200">
+                  {idx + 1}. {item.layer}
+                </span>
+                <span className="font-mono text-[10px] text-slate-500">{item.where}</span>
+              </div>
+              <div className="mt-0.5 text-slate-300">{item.text}</div>
+            </li>
+          ))}
+        </ol>
       </section>
 
       {rules && (

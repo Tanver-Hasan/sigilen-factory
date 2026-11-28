@@ -1,29 +1,39 @@
 # verifyx-factory
 
-Autonomous, containerized software factory for the VerifyX repositories (`VerifyX`, `verifyx-agentd`, `verifyx-playground`, `verifyx-www`), powered by **Flue 2.3** (by the Astro team) running locally on Node + SQLite WAL + Docker/Kubernetes — while keeping **heavy coding & verification on your flat-rate Claude Code + Cursor CLI subscriptions**.
+Autonomous software factory for the VerifyX repositories (`VerifyX`, `verifyx-agentd`, `verifyx-playground`,
+`verifyx-www`). It takes GitHub issues from plan to deployed code: research, your decisions, implementation,
+verification, security review, pull request, merge, deploy and learning. Coding and review run on your flat-rate CLI
+subscriptions (Claude Code, Cursor, Antigravity, Devin) in Docker workers; every long-running flow is a **durable
+workflow** (Vercel Workflow SDK on Postgres) that survives restarts; the server and Mission Control run on
+**Flue 2.3** (Node, SQLite WAL).
+
+Jump to: [SDLC Design](#sdlc-design-how-the-factory-works) · [Durable workflows](#durable-workflows) ·
+[Security](#security) · [Reliability](#reliability) · [Quick start](#quick-start--option-a-docker-desktop-on-windows-powershell)
 
 ---
 
-## Hybrid Architecture (Flue Harness Benefits + Flat-Rate Subscriptions)
+## Architecture
 
 ```text
-Browser (http://127.0.0.1:3000)   GitHub Webhooks (HMAC-SHA256)   Built-in Cron (*/10)
-              │                               │                           │
-              └───────────────────────────────┴───────────────────────────┘
-                                              ▼
-                 Flue 2.3 Local Server (src/app.ts + SQLite WAL src/db.ts)
-                  • Durable append-only conversations & step.do() recovery
-                  • FactoryDirector agent (lightweight Haiku / cheap model)
-                  • Live local Web Control UI + /agents/factory/:id SSE API
-                                              │
-                 Durable Flue Tools (src/tools/factory-tools.ts)
-                  ├── plan_epic        (0 tokens: gh GraphQL sub-issues + deps)
-                  ├── shepherd_prs     (VMware CI + Devin Review / Cursor threads)
-                  └── run_factory_pass (ephemeral Docker containers):
-                        ├── [Container 1: rw]  Claude Code CLI (failover → Cursor CLI)
-                        │                      + Gate A (VerifyX verify.yml checks, 0 tokens)
-                        └── [Container 2: :ro] Independent Verifier (Cursor CLI / fresh Claude)
-                                               kernel-enforced read-only diff audit → PASS/FAIL
+ Mission Control (http://127.0.0.1:3000)   GitHub webhooks (HMAC-SHA256)   Timers (croner)
+                │                                   │                          │
+                └───────────────────┬───────────────┴──────────────────────────┘
+                                    ▼
+   Factory server: Hono + Flue 2.3 (src/app.ts)   SQLite: state, per-issue event log, leases, evals
+                                    │
+   Durable workflows: Vercel Workflow SDK, Postgres World (workflows/*.ts, src/durable.ts)
+     ├── issue pipeline   implement → verify & publish            one run per claimed issue
+     ├── PR Pilot         a pass every 5 min, or at once on a      one run per open factory PR
+     │                    webhook (CI, review, push)
+     ├── after merge      deploy follow-up → after-deploy checks   one run per merged issue
+     └── owner decision   waits for you; reminders at 1/3/7 days   one run per waiting issue
+                                    │
+   Docker workers, one per agent run (--cap-drop=ALL, no-new-privileges, optional egress allowlist)
+     ├── [rw] implementer / fixer   Claude Code · Cursor · Antigravity · Devin (failover, circuit breakers)
+     ├── [rw] Gate A                the repo's own checks, scoped tests + flake check, Semgrep (0 tokens)
+     └── [ro] Gate B                independent verifier on another CLI; Gate B-Sec ensemble on sensitive diffs
+                                    │
+   GitHub: draft PR (CI starts) → Verify / Checks → Cursor Bugbot · Devin Review → merge → deploy workflows
 ```
 
 ### Why This Hybrid Wins
@@ -31,6 +41,140 @@ Browser (http://127.0.0.1:3000)   GitHub Webhooks (HMAC-SHA256)   Built-in Cron 
 - **No API keys, near-\$0 marginal token spend:** Every model call, including the thin `FactoryDirector` coordinator (`factory-cli/auto`), runs through your flat-rate CLI subscriptions (**Claude Code**, **Cursor**, **Antigravity**, **Devin**) with their OAuth logins, inside Docker or Docker Sandboxes, with automatic rate-limit failover.
 - **\$0 compute & CI:** Local Docker / Kubernetes + your existing **VMware Workstation Pro self-hosted runner** (`Verify / Checks`) + **Devin Review / Cursor** PR reviews.
 - **Dual execution modes:** Run the full **Flue 2.3 Server + Web UI** (`npm run build && npm start` / Docker Compose / K8s Deployment), OR run the **zero-API-key CLI** (`node src/cli.mjs run --repo VerifyX --epic 541`) anytime.
+
+---
+
+## SDLC Design: how the factory works
+
+Every issue moves through seven stages. Mission Control's **SDLC Design** view shows the same stages live, with the
+issues in each one; click a stage for exactly what happens there.
+
+| Stage | What happens | Run by | Safeguards at this stage |
+|---|---|---|---|
+| **1. Plan** | Read-only research on the codebase (Research & Plan chat), drafts an epic and atomic sub-issues; unclear issues get Auto-Clarify | Flue agent, read-only checkout | Nothing is created on GitHub until you approve the plan |
+| **2. Decide** | Issues that need you wait in **Needs you**: decision cards, precomputed suggestions grouped by recommendation, bulk apply, daily digest | **Owner decision** workflow | The factory only acts on your decision; protected CI files need the `tooling` label first |
+| **3. Build** | Claim → worktree → implementer → Gate A (checks, scoped tests, flake check, Semgrep) → wiring check → fixer loop → Gate B (independent verifier) → draft PR | **Issue pipeline** workflow | Fixed fix budget, same failure twice stops, messy branches rebuilt from `main`, CLI chosen by its record on these packages |
+| **4. Security** | 0-token secret and supply-chain scan, forbidden-file reverts, Gate B-Sec ensemble on sensitive diffs, findings listed on the issue | Inside Build and PR review | Fail closed: any blocker blocks; append-only audit log |
+| **5. PR review** | CI runs on the draft while Gate B reviews; then reviews (Cursor Bugbot, Devin Review, people), CI fixes, conflict rebuilds, auto-merge when clean | **PR Pilot** workflow, one per PR | Every fix passes Gate A and Gate B again; never merges with open threads or `needs-owner-approval` |
+| **6. Merge & deploy** | Follows the deploy workflows: transient reruns, P0 remediation issue, canary probes, optional rollback, after-deploy checks | **After merge** workflow | A merge with no deploy frees its slot in 15 minutes; stuck stages alert |
+| **7. Learn** | Evals per run, lessons from failures, rule proposals you approve, CLI routing by results, nightly end-to-end check, weekly report | Timers and evals | Rules apply only after you approve them |
+
+## Durable workflows
+
+Each long-running flow is a durable workflow (`workflows/*.ts`, `"use workflow"` / `"use step"`). Each step's
+result is stored in Postgres before the next step runs, so after a crash, restart or deploy a run continues where it
+was; finished steps never run again. Every run has a start token, so there is never a second run for the same
+issue or PR. Runs are listed in **Build → Durable runs** (status, cancel) and in `npm run workflow:web`.
+
+**On by default.** `docker compose up -d` also starts `workflow-postgres`; the factory waits until it accepts
+connections, creates its tables and starts the worker. If the engine cannot start, pipelines run directly (as
+before), it retries every 5 minutes and switches over by itself, and you get an alert after 15 minutes.
+`FACTORY_DURABLE_WORKFLOWS=false` turns durable workflows off.
+
+### Issue pipeline (`workflows/issue-pipeline.ts`)
+- **Starts:** when the scheduler (or Run Next, or a deploy fix) claims an issue; carries the scheduler's CLI choice.
+- **Step 1, implement:** claim, worktree (a pre-warmed checkout of `main` when one is ready), implementer run. It ends
+  once the implementation is recorded: the worktree is kept and a checkpoint saved.
+- **Step 2, verify and publish:** resumes at Gate A from that worktree, then the fixer loop, Gate B and the PR.
+- **If something fails:** a crash re-runs only the current step, once, resuming from the latest checkpoint; a finished
+  implementation is never repeated. The same failure twice, or 8 failures in total, stops the issue with one summary in
+  **Needs you**.
+
+### PR Pilot (`workflows/pr-pilot.ts`)
+- **Starts:** for every open factory PR (within 10 minutes; `POST /api/durable/decisions/sync` starts them now).
+- **Each pass:** PR Pilot's logic for this PR only: CI failures fixed, review threads answered and resolved, conflicts
+  rebuilt on the latest `main`, auto-merge when the merge policy allows it. Every code fix passes Gate A and Gate B again.
+- **Waits:** 5 minutes between passes, or wakes at once when GitHub reports CI finished, a review or a push for the PR.
+- **Ends:** when the PR is merged (the after-merge run takes over) or closed. After 7 days without change it hands
+  the PR back to the regular pass.
+
+### After merge (`workflows/after-merge.ts`)
+- **Starts:** for every merged factory PR.
+- **Each check:** follows the deploy workflows for the merge: a transient failure is re-run once; a code, config or
+  migration failure files a P0 remediation issue with the runner logs; an auth or quota failure pauses with an
+  alert; on success it runs the live canary probes and posts the "Deployment Verified" comment.
+- **Waits:** 2 minutes between checks, or wakes at once when a deploy workflow run finishes.
+- **No deploy at all** (path-filtered deploys): marked `deploy_skipped` after 15 minutes
+  (`FACTORY_NO_DEPLOY_RELEASE_MIN`), freeing its work-in-progress slot. A deploy that started but never finished waits
+  up to `FACTORY_DEPLOY_WAIT_TIMEOUT_MIN` (180) and is then marked unverified.
+- **Then:** sleeps until the after-deploy checks are due and runs them; alerts if there is no result after 12 hours.
+
+### Owner decision (`workflows/owner-decision.ts`)
+- **Starts:** for every issue waiting for you (`needs-owner-approval` or blocked).
+- **Waits:** for your action in Mission Control (approve, defer, park, close, retry), recorded as a decision on the
+  issue's timeline. Reminders are recorded after 1 and 3 days; after 7 days you also get an alert.
+- **Ends:** the moment you act.
+
+### Setup: the workflow database password
+`WORKFLOW_DB_PASSWORD` is a password you choose (not an existing account). Docker uses it for the `world` user in
+`workflow-postgres` and builds the factory's connection string from it. It defaults to `world`.
+1. Generate one (PowerShell): `[guid]::NewGuid().ToString("N")`
+2. Add it to the factory's `.env`: `WORKFLOW_DB_PASSWORD=<value>`
+3. Start compose with that file: `docker compose --env-file .env -f docker/docker-compose.yml up -d` (the
+   self-update script already does this).
+
+Postgres sets the password only when it first creates its volume. If `workflow-postgres` already ran with another
+password, recreate the volume once (it only holds durable-run records, not the factory's own data):
+```
+docker compose --env-file .env -f docker/docker-compose.yml rm -sf workflow-postgres
+docker volume rm docker_verifyx-factory-workflow-db
+docker compose --env-file .env -f docker/docker-compose.yml up -d
+```
+
+### How it is built (no Nitro)
+`npm run build` runs the SDK's standalone `workflow build` (it generates `.well-known/workflow/v1/flow.mjs` and
+`webhook.mjs`), then Vite with `@workflow/rollup`'s transform; the Hono app mounts those handlers (`src/durable.ts`).
+The workflow routes have no authentication of their own, so requests that came through the tunnel or a proxy are
+refused. A CLI agent run is a process, not a stored conversation, so it cannot be re-attached after a crash; the
+checkpoint the next attempt resumes from plays that role.
+
+## Security
+
+Layers, in the order a change meets them:
+
+1. **Identity:** with a GitHub App configured (`FACTORY_GITHUB_APP_CLIENT_ID` or `_ID`, the private key, optional
+   installation), the factory acts as `<app>[bot]` with tokens renewed every 45 minutes, so branch rules can keep it
+   off `main`. Every factory comment carries a hidden marker, so your comments and the factory's are never confused.
+   A missing installation shows in **Needs you**.
+2. **Sandbox:** each agent run is a fresh container (`--cap-drop=ALL`, `no-new-privileges`, pids and memory
+   limits, non-root). Optional egress allowlist: `docker compose --profile egress up -d`, then
+   `FACTORY_WORKER_NETWORK=factory-egress` and `FACTORY_EGRESS_PROXY=http://egress-proxy:8888`.
+3. **Untrusted text:** hidden text in issues (a prompt-injection carrier) is stripped before agents see it.
+4. **Deterministic scans (0 tokens):** every diff, and every checkpoint before it leaves the sandbox, is scanned for
+   secrets, keys and supply-chain changes (lifecycle scripts, registry or lockfile settings). Forbidden edits to CI
+   and agent config files are reverted to `main`; changes that genuinely need them wait for your `tooling` label.
+5. **Rules:** Semgrep ("Factory Bugbot") on the lines a change adds; the wiring check sends back new code that
+   nothing in production uses; Gate B checks the diff against the project rules.
+6. **Gate B-Sec:** on security-sensitive paths (auth, crypto, migrations, Workers config, permissions) Gate B becomes
+   a multi-model ensemble with security skills; any blocker blocks (fail closed).
+7. **PR reviews:** Cursor Bugbot, Devin Review and people; the PR lists its evidence (each check, the flake check,
+   Gate B criteria, the security scan).
+8. **Audit and visibility:** security events go to the append-only `/state/audit.jsonl`; blocks list each finding
+   with its file and reason; webhooks must carry a valid signature.
+
+## Reliability
+
+- **Durable runs** for every long flow (above), with fallback to direct runs and alerts when the engine is down.
+- **CLI failures by kind:** classified from the CLI's structured signals and error output, never the model's answer:
+  rate limit (pause until the reset), overload (short, growing pause), credits, login (alert), context window (fail
+  over). A text-only limit pauses only on a second strike; a success closes the breaker.
+- **Loops stop:** the same failure twice, or 8 failures, stops an issue with one summary for you
+  (`FACTORY_SAME_FAILURE_LIMIT`, `FACTORY_ISSUE_ATTEMPT_BUDGET`).
+- **Retries start clean:** a branch that differs from `main` by more than `FACTORY_POLLUTED_DIFF_FILES` (150) files is
+  rebuilt from `main` (old tip kept as `refs/factory-backup/issue-N`), and the closed draft PR is reopened.
+- **Progress is saved:** checkpoints every 5 minutes; the next attempt continues from them.
+- **Stuck stages alert:** implementing 120, Gate A 60, Gate B 45, creating the PR 20, PR open 180, merged 60,
+  deploying 60 minutes (`FACTORY_STAGE_LIMITS`); stages waiting on a person are not timed.
+- **State stays consistent:** a per-issue event log (90 days) behind every timeline, reconciliation of labels every
+  10 minutes, leases so no issue is worked twice, idempotent PR creation.
+- **Choosing CLIs by results:** the CLI with the best record on an issue's packages becomes its implementer
+  (`kind_routing`; `FACTORY_KIND_ROUTING=false` turns it off).
+- **Factory checks:** nightly end-to-end run against a sandbox repo (`E2E_SANDBOX_REPO`, `POST /api/e2e/run`),
+  regression replay before prompt or model changes (`FACTORY_DRY_RUN`, `npm run eval:replay`), start-up self-test.
+- **Host:** containers restart themselves, staged self-updates roll back when unhealthy, daily backups (including the
+  workflow database) copied off the machine (`FACTORY_BACKUP_REPO`) and verified weekly.
+- **Merge queue:** supported (`"mergeQueue": true`), but GitHub only offers it to organization-owned repositories;
+  VerifyX is a personal-account repository, so it stays off. CI already runs on factory drafts (VerifyX #1330).
 
 ---
 
@@ -135,9 +279,12 @@ kubectl -n verifyx-factory port-forward svc/verifyx-factory-flue 3000:3000
 ## GitHub Webhooks (Optional Real-Time Triggers)
 
 Expose `POST /webhooks/github` (e.g. via a Cloudflare Tunnel to `http://127.0.0.1:3000/webhooks/github`), set `GITHUB_WEBHOOK_SECRET`, and subscribe your repo webhook to:
-- `Issues` (triggers immediately when you add `factory:queued`)
-- `Pull request reviews` & `Pull request review comments` (wakes PR Shepherd on Devin Review / Cursor feedback)
-- `Check suites` (wakes PR Shepherd as soon as your VMware runner finishes `Verify / Checks`)
+- `Issues` and `Issue comments` (a `factory:queued` label starts work at once; your closes, labels and comments on
+  waiting issues count immediately)
+- `Pull requests`, `Pull request reviews` and `Pull request review comments` (wake that PR's durable PR Pilot run on
+  pushes and on Devin Review / Cursor Bugbot / reviewer feedback)
+- `Check suites` (wakes the PR's PR Pilot run as soon as `Verify / Checks` finishes)
+- `Workflow runs` (a finished deploy workflow wakes the after-merge runs waiting for it)
 
 ---
 
@@ -197,7 +344,7 @@ Set a **read-only** Cloudflare token (`CLOUDFLARE_READONLY_API_TOKEN` + `CLOUDFL
 - **Self-heal:** issues already blocked only because an open issue has not landed are converted to waiting the same
   way, once each.
 
-## Running unattended
+## Operations (running unattended)
 
 - **Needs you** (Mission Control): one list of decisions, blocked work, rule approvals, login warnings and factory
   health, with a daily digest to your alert channel (`FACTORY_DIGEST_SCHEDULE`, Slack/Discord/webhook settings).
@@ -243,131 +390,6 @@ Set a **read-only** Cloudflare token (`CLOUDFLARE_READONLY_API_TOKEN` + `CLOUDFL
   ready ones in "Needs you" to queue in bulk; nothing changes on GitHub until you queue them.
 - **Weekly report** (`FACTORY_WEEKLY_REPORT_SCHEDULE`, Mondays 08:00; `GET /api/report/weekly`): PRs merged,
   first-try success, median claim-to-merge time, and what blocks work now.
-- **Durable workflows: database password (`WORKFLOW_DB_PASSWORD`)** — a password you choose (not an existing account).
-  Docker uses it as the `world` user's password in the `workflow-postgres` container and builds the factory's
-  connection string from it (`postgres://world:<password>@workflow-postgres:5432/world`). It defaults to `world`.
-  1. Generate one (PowerShell): `[guid]::NewGuid().ToString("N")`
-  2. Add it to the factory's `.env`: `WORKFLOW_DB_PASSWORD=<value>`
-  3. Start compose with that file, so the value is used (the compose file lives in `docker/`):
-     `docker compose --env-file .env -f docker/docker-compose.yml up -d` (the self-update script already does this).
-
-  Postgres sets the password only when it first creates its volume. If `workflow-postgres` already ran with another
-  password, the factory cannot connect; recreate the volume once (it only holds durable-run records, not the factory's
-  own data):
-  ```
-  docker compose --env-file .env -f docker/docker-compose.yml rm -sf workflow-postgres
-  docker volume rm docker_verifyx-factory-workflow-db
-  docker compose --env-file .env -f docker/docker-compose.yml up -d
-  ```
-- **Durable workflows (Vercel Workflow SDK, no Nitro)**: workflows live in `workflows/*.ts` (`"use workflow"`,
-  `"use step"`). `npm run build` runs the SDK's standalone `workflow build` (it generates
-  `.well-known/workflow/v1/flow.mjs` and `webhook.mjs`), then Vite with `@workflow/rollup`'s transform; the Hono app
-  mounts those handlers (`src/durable.ts`). The routes have no authentication of their own, so requests that came
-  through the tunnel or a proxy are refused. **On by default**: `docker compose up -d` also starts the Postgres World
-  (`workflow-postgres`, set `WORKFLOW_DB_PASSWORD`); tables are created at boot and the worker starts with the server.
-  If the engine cannot start, pipelines run directly and the log says `durable_unavailable_running_directly`;
-  `FACTORY_DURABLE_WORKFLOWS=false` turns durable workflows off. Inspect runs with
-  `npm run workflow:web`. First workflow: **owner decisions** — every issue waiting for you gets one durable run (a
-  second start is refused), reminders are recorded after 1, 3 and 7 days (7 days also alerts), and the run ends when
-  you act in Mission Control; it survives restarts and deploys. Second workflow: **after merge** — each merged issue
-  gets one durable run that checks the deploy every 2 minutes (PR Pilot's existing logic for that issue only:
-  reruns, remediation issue, canary probes, rollback, verification comment), then sleeps until the after-deploy
-  checks are due and runs them; PR Pilot and the after-deploy cron skip issues a durable run owns. It ends on
-  deployed, failed, skipped (no deploy ran) or unverified, and alerts after about 12 hours without a result.
-  Third: the **issue pipeline** (phase 2): every claimed issue runs as one durable run (one per issue) in two steps:
-  *implement* (claim, worktree, implementer; ends once the implementation is recorded, worktree kept and
-  checkpointed) and *verify and publish* (resumes at Gate A from the kept worktree, then fixes, Gate B, PR). A crash
-  re-runs only the current step, once; a finished implementation is never repeated. Fourth: **PR Pilot** — each open
-  factory PR gets a durable run that does a PR Pilot pass for that PR every 5 minutes (CI fixes, review threads,
-  rebuilds, auto-merge) until it is merged (the after-merge run takes over) or closed; the regular pass skips PRs a
-  durable run owns. CLI agent runs cannot be re-attached after a crash (they are processes, not stored
-  conversations), so their equivalent of Flue's dispatch/read split is the checkpoint the next attempt resumes from.
-- **Fewer repeated blocks and faster decisions**:
-  - *Wiring check* (before Gate B, 0 tokens): a new export in production source that nothing outside tests uses is
-    sent back to the fixer (`FACTORY_WIRING_CHECK=false` turns it off).
-  - *Polluted branch reset*: a retry whose branch differs from main by more than `FACTORY_POLLUTED_DIFF_FILES` (150)
-    files is rebuilt from main; the old tip is kept as `refs/factory-backup/issue-N`.
-  - *Draft reuse*: a retry reopens the draft PR that was closed when the issue blocked.
-  - *Suggested decisions*: suggestions for waiting issues are computed every 30 minutes, grouped by recommendation in
-    Needs you with one-click apply per group (each precomputed suggestion lasts 24 hours, `FACTORY_SUGGESTION_TTL_HOURS`,
-    since each is an agent run); a daily digest at 09:00 (`FACTORY_DECISION_DIGEST_CRON`). Opt-in
-    auto-approve for labels you choose: `FACTORY_AUTO_APPROVE_LABELS=tests,docs`.
-  - *Durable runs* panel in Build (list, cancel), an alert when durable workflows stay unavailable for 15 minutes,
-    and the workflow database (`pg_dump`) in the daily backup.
-- **Routing by results**: before an issue starts, the CLI with the best record on the issue's packages (merged rate
-  and first-pass rate, at least 4 attempts each for two CLIs, 15 points better) becomes its implementer; the scheduled
-  one moves into failover (`kind_routing` in the logs; `FACTORY_KIND_ROUTING=false` turns it off).
-- **Nightly end-to-end check**: with `E2E_SANDBOX_REPO` set (and the sandbox in `config/repos.json`), the factory opens
-  a trivial issue there every night at 02:30 (`FACTORY_E2E_CRON`) and checks it is built, merged and closed by the
-  real CLIs; a failure alerts. `POST /api/e2e/run` runs it now, `GET /api/e2e/last` shows the last result.
-- **Time to deploy**:
-  - *No-deploy merges free their slot in 15 minutes*: when no deploy workflow starts for a merge (path-filtered
-    deploys), it is marked `deploy_skipped` after `FACTORY_NO_DEPLOY_RELEASE_MIN` (15) instead of holding a
-    work-in-progress slot for the full deploy wait (`FACTORY_DEPLOY_WAIT_TIMEOUT_MIN`, 180, still used for a deploy
-    that started and never finished).
-  - *Webhooks wake durable runs*: CI finishing, a review or a push wakes that PR's durable PR Pilot run at once, and a
-    finished deploy workflow wakes the after-merge runs waiting for it (they otherwise check every 5 and 2 minutes).
-    Needs the GitHub webhook with "Check suites", "Workflow runs", "Pull requests" and "Pull request reviews" events.
-  - *Stuck-stage alerts*: an issue that stays in a factory-driven stage past its limit (implementing 120, gate_a 60,
-    gate_b 45, creating_pr 20, pr_open 180, merged 60, monitoring_deploy 60 minutes; `FACTORY_STAGE_LIMITS` as JSON
-    overrides) gets one alert and a "stuck" entry on its timeline. Stages waiting on a person are not timed.
-- **Architecture**:
-  - *Factory identity*: with a GitHub App configured (`FACTORY_GITHUB_APP_*`), installation tokens are minted and
-    refreshed every 45 minutes and every gh/git call acts as the app (`<app>[bot]`), so branch rules can keep it off
-    `main` and away from merging its own work. Every factory comment also carries a hidden marker, so factory and
-    owner comments are never confused (the decision reader relies on it).
-  - *Failure kinds and circuit breakers*: CLI failures are classified from structured signals first (Claude's
-    `rate_limit_event`, the result's API error status and kind, `api_retry` events), the CLI's error output second,
-    never the model's answer: rate limit (pause until the reset), overload (short, growing pause), credits or spend
-    cap (pause until reset, shown as `credits`), login (pause, alert), context window (fail over, no pause). A
-    text-only limit seen in plain output pauses only on the second strike within 10 minutes; repeated limits grow the
-    pause; a success closes the breaker.
-  - *Durable event log*: every stage change, factory action on GitHub (labels, comments, closes, PRs) and pipeline
-    warning is stored per issue in SQLite for 90 days; the timeline is built from it and survives restarts. PR
-    creation is idempotent (an open PR for the branch is reused).
-  - *Evidence in every PR*: an "Evidence" checklist (each Gate A check, the flake check, Gate B criteria met, the
-    secret and supply-chain scan). New or changed tests must pass `FACTORY_TEST_REPEAT` (3) runs. Checkpoints are
-    scanned for secrets before they leave the sandbox.
-  - *Merge queue*: with `"mergeQueue": true` for a repo, PRs are added to GitHub's merge queue (`gh pr merge --auto`)
-    and tracked as `merge_queued` until GitHub merges them. VerifyX needs its CI to run on `merge_group` (PR #1323)
-    and the queue enabled on `main`.
-  - *Egress allowlist* (opt-in): `docker compose --profile egress up -d` starts an allowlisting proxy
-    (`docker/egress-proxy/allowlist`); set `FACTORY_WORKER_NETWORK=factory-egress` and
-    `FACTORY_EGRESS_PROXY=http://egress-proxy:8888`, and workers reach only the agent CLIs, registries, GitHub and
-    Cloudflare.
-  - *Warm checkouts*: `FACTORY_WARM_POOL` (1) checkouts of main are kept ready, dependencies installed, and a new
-    issue starts in one of them.
-  - *Regression check for the factory*: `FACTORY_DRY_RUN=true` turns every GitHub write and push into a recorded
-    no-op; `npm run eval:replay` replays `evals/replay-set.json` with real agents and gates and compares success
-    rate and fix retries with `evals/replay-baseline.json` (`--update-baseline` to save one).
-  - *Multi-machine groundwork*: each issue is leased in the state database (renewed every 30 minutes), so two
-    processes never work the same issue. Running workers on several machines additionally needs a shared database
-    (instead of the local SQLite file) and worktrees on the worker hosts; the event log and leases are the pieces
-    that move over.
-- **Reliability**:
-  - *Same failure twice, stop*: every failure is fingerprinted (stage, check, normalised error); the same failure a
-    second time, by any path, or 8 failures in total (`FACTORY_SAME_FAILURE_LIMIT`, `FACTORY_ISSUE_ATTEMPT_BUDGET`)
-    stops the loop and posts one summary for your decision.
-  - *Reconciliation* every 10 minutes fixes contradictory labels (queued + in progress with no pipeline, blocked
-    labels on merged work, queued + deferred or waiting for approval); `GET /api/reconcile`.
-  - *Agent answers*: an implementer answer without its JSON block gets one "only the JSON" re-ask on the same CLI.
-    CLI version changes are flagged after each self-test.
-  - *Your GitHub actions count at once*: webhooks for closed or relabelled issues refresh "Needs you" and Blocked,
-    and your comment on a waiting issue is read as a decision right away.
-  - *No double work*: one run per issue at a time; the same comment is never posted twice within 10 minutes.
-  - *Usage limits*: a CLI that reports it is near its usage limit lowers parallelism until its window resets.
-  - *Backups off the machine*: the daily backup is copied to a private repo (`FACTORY_BACKUP_REPO`) and checked
-    weekly by opening every database and JSON file (`GET /api/health` shows the result).
-  - *Host*: containers restart themselves; `scripts/install-windows-tasks.ps1` starts the factory at logon, runs
-    self-update every 15 minutes and disables sleep on AC power; new work pauses below `FACTORY_MIN_FREE_GB` (10).
-  - *Staged updates*: after a self-update the factory is watched for 30 minutes and rolled back automatically if it
-    turns unhealthy or keeps erroring; a rolled-back commit is skipped until a newer one arrives.
-  - *Switches* (`GET/POST /api/switches`): claims, coordinator, decisions, triage and reconcile can be turned off at
-    runtime without a rebuild.
-  - *Settings check*: `config/repos.json` is validated at every self-test (probe URLs, generated files, parking).
-  - *Timeline*: every decision and Blocked card can show the issue's full history (`GET /api/issues/:n/timeline`).
-  - *Nightly end-to-end*: `npm run e2e:sandbox` opens a trivial issue in a sandbox repo and checks it is built,
-    merged and closed (`E2E_SANDBOX_REPO`).
 - **Agent supervision, not a timer**: agents keep working while they make progress (new output or tool calls, or
   changes in the worktree). A run is stopped only when it loops, prints nothing for 10 minutes, or makes no progress
   for 20 (`FACTORY_AGENT_NO_PROGRESS_MIN`); the next CLI continues from the partial work. A safety ceiling of 4 hours

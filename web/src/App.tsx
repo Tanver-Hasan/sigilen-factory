@@ -1186,7 +1186,7 @@ export function App() {
 
   // One navigation list for the desktop sidebar and the mobile menu, so the two can't drift apart.
   const navItems = [
-    { id: "overview", label: "SDLC & Security", icon: GitBranch, count: 7 },
+    { id: "overview", label: "SDLC Design", icon: GitBranch, count: 7 },
     { id: "planner", label: "Research & Plan", icon: Sparkles, count: plannerDraft?.subtasks?.length ?? plannerMessages.length },
     { id: "backlog", label: "Build", icon: Layers, count: plan?.eligible?.length ?? 0 },
     { id: "agents", label: "Live Agents & Logs", icon: Activity, count: liveWorkers.length + totalActiveSubagents },
@@ -1563,7 +1563,7 @@ export function App() {
             )}
           </div>
 
-          {/* VIEW 0: SDLC & SECURITY ARCHITECTURE OVERVIEW */}
+          {/* VIEW 0: SDLC DESIGN (stages, durable workflows, security layers) */}
           {view === "overview" && (
             <SdlcLiveDiagram
               rules={status?.rules ?? null}
@@ -1605,6 +1605,7 @@ export function App() {
                 firstPassPct: evalsData?.evals?.firstPassRatePct ?? 0,
                 lessonsCount: evalsData?.lessons?.length ?? 0,
                 maintainDrift: Boolean(maintainReport && !maintainReport.ok),
+                decisionsWaiting: (status?.items || []).filter((it) => it.stage === "needs_owner_approval" || it.stage === "blocked").length,
               }}
               onOpenWorkspace={(step) => {
                 const map: Record<number, { target: ViewId; sectionId: string }> = {
