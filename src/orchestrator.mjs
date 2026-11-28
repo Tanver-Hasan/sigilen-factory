@@ -52,6 +52,7 @@ import {
   isInfraGateFailure,
   runGateA,
   runGateB,
+  semgrepRuleSummary,
 } from "./gates.mjs";
 import {
   createIssue,
@@ -81,7 +82,7 @@ import { remediationSection } from "./remediation.mjs";
 import { researchContextFor } from "./past-work.mjs";
 import { failureBeyondReach, mainBrokenIssue, mainBrokenMarker } from "./gate-a-reach.mjs";
 import { systemicFailures } from "./bottlenecks.mjs";
-import { researchBlockedIssues, unblockResearchEnabled } from "./unblock-research.mjs";
+import { factoryBuildId, researchBlockedIssues, retryFactoryFaults, unblockResearchEnabled } from "./unblock-research.mjs";
 import { buildResearchRuntimeConfig, getProjectKnowledge, refreshCuratedKnowledge, takeResearchBudget } from "./project-knowledge.mjs";
 import { blockCause } from "./ops.mjs";
 import { recordPapercuts } from "./papercuts.mjs";
@@ -100,6 +101,7 @@ import { isTrustedAuthor, sanitizeUntrustedText } from "./untrusted-text.mjs";
 import {
   commitAndPush,
   createIssueWorktree,
+  ensureWorkerOwnership,
   getDiffSummary,
   releaseIssueWorktree,
   removeIssueWorktree,
@@ -637,6 +639,9 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
     if (emptyTree) {
       const restored = await restoreCheckpoint({ worktreePath: wt.worktreePath, issueNumber: issue.number }).catch(() => ({ restored: false }));
       if (restored.restored) {
+        // The restore runs as this process's user (root in Docker), the implementer as the worker user: without this
+        // it cannot edit the restored files. The quick check looks at the top directory only, so force the walk.
+        await ensureWorkerOwnership(wt.worktreePath, { force: true }).catch((err) => log.warn("checkpoint_restore_chown_failed", { error: String(err?.message || err).slice(0, 200) }));
         restoredNote = `Work from a previous attempt (${restored.files} file(s)) has been restored into this worktree as uncommitted changes. Review it with \`git status\` and \`git diff\` and continue from it; do not start over.`;
         log.info("checkpoint_restored", { files: restored.files, sha: restored.sha });
         updateIssuePipeline(repoFull, issue.number, { currentStep: `Restored ${restored.files} file(s) from the previous attempt` });
@@ -862,6 +867,7 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
         RESEARCH_OWNED: (repoConfig.researchOwnedPaths?.paths || []).join(", ") || "none configured",
         PROJECT_RULES: projectRules({ repoConfig, stateFile: config.runtime.stateFile, worktreePath: wt.worktreePath }),
         REPO_LESSONS: lessonsBlock,
+        SEMGREP_RULES: semgrepRuleSummary(repoConfig, { worktreePath: wt.worktreePath, stateFile: config.runtime.stateFile }) || "(no rule checks are configured)",
         CONTEXT_PACK: contextPack.markdown,
         EPIC_CONTEXT: epicContext,
         ISSUE_NUMBER: issue.number,
@@ -1876,6 +1882,7 @@ export function startUnblockResearch({ config, repoConfig, state, logger = null,
     logger,
     basePath,
     projectKnowledge,
+    build: factoryBuildId(),
     takeBudget: () => takeResearchBudget(config.runtime.stateFile, "unblock"),
     invoke,
     extractJson: extractFinalJson,
@@ -2183,6 +2190,16 @@ export async function runFactoryPass({
   await recoverForeignBlocks({ config, repoConfig, state, logger }).catch((err) =>
     logger.warn("foreign_blocks_recover_failed", { error: err instanceof Error ? err.message : String(err) })
   );
+  // A block the research agent put down to the factory itself is tried once more after the factory has been updated.
+  await retryFactoryFaults({
+    config,
+    repoConfig,
+    state,
+    logger,
+    build: factoryBuildId(),
+    api: { editIssueLabels, commentOnIssue },
+    live: new Set((getLiveAgentsSnapshot().pipelines || []).filter((p) => p.repo === `${repoConfig.owner}/${repoConfig.name}`).map((p) => p.issueNumber)),
+  }).catch((err) => logger.warn("factory_fault_retry_failed", { error: err instanceof Error ? err.message : String(err) }));
   // Blocked issues get a research run (diagnosis, then one next step) instead of waiting for the owner by default.
   // It runs beside the pass, one at a time, so claiming work never waits for it.
   try {

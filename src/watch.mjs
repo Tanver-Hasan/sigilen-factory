@@ -10,6 +10,8 @@ import os from "node:os";
 import path from "node:path";
 
 const DONE = new Set(["deployed", "completed", "closed", "deploy_skipped", "pr_closed", "merged", "monitoring_deploy"]);
+// Work on an open pull request (review fixes, deploy watch) does not take one of the build slots.
+const PR_PHASES = new Set(["pr_review", "pr_gate_b", "awaiting_deploy", "monitoring_deploy", "deployed"]);
 const WAITING = new Set(["approved", "queued", "paused_rate_limit", "waiting_dependency", "blocked", "needs_owner_approval", "deploy_failed"]);
 const HOUR = 3_600_000;
 const round = (x, d = 1) => Math.round(x * 10 ** d) / 10 ** d;
@@ -33,7 +35,7 @@ export function buildSnapshot({ now = Date.now(), bootId = "", items = [], pipel
     stages: countBy(items, (it) => String(it.stage || "unknown")),
     issues: open.map((it) => ({ n: it.issueNumber, stage: it.stage, updatedAt: it.updatedAt || null, lines: it.linesChanged || 0, pr: it.prNumber || null })),
     running: pipelines.map((p) => ({ n: p.issueNumber, phase: p.phase || null, driver: p.activeDriver || p.driver || null, step: String(p.currentStep || "").slice(0, 120) })),
-    slots: { max: slots, used: pipelines.length },
+    slots: { max: slots, used: pipelines.filter((p) => !PR_PHASES.has(String(p.phase || ""))).length },
     drivers: Object.fromEntries(Object.entries(drivers).map(([name, h]) => [name, { status: h?.status || "unknown", until: h?.cooldownUntil || null }])),
     research: research ? { total: research.total || 0, byKind: research.byKind || {}, limit: research.limit ?? null } : null,
     attempts: countBy(attempts, (a) => String(a.outcome || "unknown")),
@@ -145,7 +147,8 @@ export function analyzeWatch(snapshots = []) {
   const waitingWholeTime = issues.filter((r) => lastOpen.has(r.n) && r.path.length === 1 && WAITING.has(r.last)).map((r) => ({ issue: r.n, stage: r.last }));
 
   // Slots and what ran.
-  const used = snapshots.map((s) => s.slots?.used || 0);
+  // Counted from what was running, so snapshots written before pull-request work was left out read correctly too.
+  const used = snapshots.map((s) => (Array.isArray(s.running) ? s.running.filter((r) => !PR_PHASES.has(String(r.phase || ""))).length : s.slots?.used || 0));
   const max = Math.max(1, ...snapshots.map((s) => s.slots?.max || 0));
   const idleSnapshots = used.filter((u) => u === 0).length;
   const byDriver = {};

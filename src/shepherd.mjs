@@ -275,6 +275,28 @@ const IGNORED_PR_COMMENT_MARKERS = [
   /Devin Review has reviewed/i,
 ];
 
+const REVIEWER_NAMES = { bugbot: "Cursor Bugbot", devin: "Devin Review", copilot: "Copilot", coderabbit: "CodeRabbit", other_bot: "A review bot", human: "A reviewer", unknown: "A reviewer" };
+/** Which reviewer raised a finding, from its login: what each one costs can only be counted when this is kept. */
+export function reviewerKind(login) {
+  const l = String(login || "").toLowerCase();
+  if (!l || l === "reviewer") return "unknown";
+  if (/cursor|bugbot/.test(l)) return "bugbot";
+  if (/devin/.test(l)) return "devin";
+  if (/copilot/.test(l)) return "copilot";
+  if (/coderabbit/.test(l)) return "coderabbit";
+  return /\[bot\]$|-bot$/.test(l) ? "other_bot" : "human";
+}
+
+/** One review finding as a lesson: who raised it, where, and its first meaningful line (headings and badges dropped). */
+export function reviewLesson({ login, path: file = "", body = "" }) {
+  const line = String(body || "")
+    .split(/\r?\n/)
+    .map((l) => l.replace(/<[^>]+>/g, "").replace(/^[#>*\s-]+/, "").replace(/\*\*/g, "").trim())
+    .find((l) => l.length > 15);
+  if (!line) return "";
+  return `${REVIEWER_NAMES[reviewerKind(login)]} finding${file ? ` in ${file}` : ""}: ${line}`;
+}
+
 /**
  * Collect all unresolved PR feedback from ANY provider (Cursor Bugbot, Devin Review,
  * Copilot, CodeRabbit, human reviewers):
@@ -565,6 +587,10 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
         if (totalUnresolvedFeedback > 0 && a.lastFeedbackHead !== pr.headRefOid) {
           a.lastFeedbackHead = pr.headRefOid;
           a.reviewFindingRounds = (a.reviewFindingRounds || 0) + 1;
+          // Per reviewer, so the cost of each late signal (Bugbot, Devin, a person) can be compared.
+          const by = (a.reviewRoundsBy ||= {});
+          const kinds = new Set([...unresolvedThreads.map((t) => reviewerKind(t.comments?.nodes?.[0]?.author?.login)), ...actionableComments.map((c) => reviewerKind(c.author))]);
+          for (const kind of kinds) by[kind] = (by[kind] || 0) + 1;
         }
       });
     }
@@ -666,25 +692,15 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
         }
 
         if (totalUnresolvedFeedback > 0) {
-          for (const t of unresolvedThreads.slice(0, 3)) {
-            const firstBody = String(t.comments?.nodes?.[0]?.body || "").split("\n").find((l) => l.trim().length > 15) || "";
-            if (firstBody) {
-              lessonsStore?.addLesson(repoFull, {
-                source: "pr_review",
-                rule: t.path ? `${t.path}: ${firstBody}` : firstBody,
-                issueNumber,
-              });
-            }
+          // Every finding a reviewer raised after the factory's own gates is a lesson for the next implementer.
+          for (const t of unresolvedThreads.slice(0, 6)) {
+            const first = t.comments?.nodes?.[0];
+            const rule = reviewLesson({ login: first?.author?.login, path: t.path, body: first?.body });
+            if (rule) lessonsStore?.addLesson(repoFull, { source: "pr_review", rule, issueNumber });
           }
-          for (const c of actionableComments.slice(0, 2)) {
-            const firstLine = String(c.body || "").split("\n").find((l) => l.trim().length > 15) || "";
-            if (firstLine) {
-              lessonsStore?.addLesson(repoFull, {
-                source: "pr_review",
-                rule: `${c.author}: ${firstLine}`,
-                issueNumber,
-              });
-            }
+          for (const c of actionableComments.slice(0, 3)) {
+            const rule = reviewLesson({ login: c.author, body: c.body });
+            if (rule) lessonsStore?.addLesson(repoFull, { source: "pr_review", rule, issueNumber });
           }
           const feedbackPayload = [
             ...unresolvedThreads.map((t) => ({ kind: "thread", ...t })),
@@ -702,12 +718,15 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
           const priorFeedbackNote = saved?.lastShepherdFeedback
             ? `\n\n## Previous Attempt Failure (MUST FIX THIS TIME)\nYour previous shepherd attempt was rejected with the following feedback — address every item below in addition to the PR comments:\n${saved.lastShepherdFeedback}`
             : "";
+          // The fixer follows the same project rules as the implementer: a fix that breaks one costs another round.
+          const fixerRules = projectRules({ repoConfig, stateFile: config.runtime.stateFile, worktreePath: wt.worktreePath, maxChars: 6000 });
+          const rulesNote = fixerRules ? `\n\n## Project Rules (Mandatory: the reviewer rejects a fix that breaks one)\n${fixerRules}` : "";
           const prompt = renderPrompt("review-shepherd", {
             PR_NUMBER: pr.number,
             ISSUE_NUMBER: issueNumber,
             ISSUE_TITLE: saved?.title || prSummary.title,
             REVIEW_THREADS_JSON:
-              JSON.stringify(feedbackPayload, null, 2) + conflictNote + ciFailureNote + priorFeedbackNote + researchContext("", saved),
+              JSON.stringify(feedbackPayload, null, 2) + conflictNote + ciFailureNote + priorFeedbackNote + rulesNote + researchContext("", saved),
           });
 
           const res = await invokeAgent({

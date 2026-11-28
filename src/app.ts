@@ -2228,6 +2228,7 @@ app.get("/api/metrics/bottlenecks", (c) => {
       running: new Set((getLiveAgentsSnapshot().pipelines || []).filter((p: Record<string, any>) => p.repo === repoFull).map((p: Record<string, any>) => Number(p.issueNumber))),
       drivers: state.data.driverHealth || {},
       slots: config.runtime.concurrency || 2,
+      attempts: listAttempts(state, { repo: repoFull, limit: 500 }),
       days: Number(c.req.query("days")) || 7,
     })
   );

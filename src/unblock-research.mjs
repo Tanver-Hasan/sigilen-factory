@@ -44,6 +44,71 @@ export function selectUnblockCandidates({ items = [], repoFull, live = new Set()
     .sort((a, b) => String(a.updatedAt || "").localeCompare(String(b.updatedAt || "")));
 }
 
+let cachedBuildId = null;
+/** Which build of the factory is running: changes with every deploy (FACTORY_BUILD_ID overrides it). */
+export function factoryBuildId(env = process.env) {
+  if (env.FACTORY_BUILD_ID) return String(env.FACTORY_BUILD_ID);
+  if (cachedBuildId !== null) return cachedBuildId;
+  try {
+    cachedBuildId = crypto.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex").slice(0, 12);
+  } catch {
+    cachedBuildId = "";
+  }
+  return cachedBuildId;
+}
+
+/**
+ * Blocks the research agent put down to the factory itself, still the same block, on a factory build other than
+ * the one that diagnosed them, and not yet retried for that reason. Nothing follows that verdict otherwise.
+ * @param {{ items?: any[], repoFull: string, build: string, live?: Set<number>, max?: number }} params
+ */
+export function selectFactoryFaultRetries({ items = [], repoFull, build, live = new Set(), max = 1 }) {
+  if (!build) return [];
+  return items
+    .filter((it) => it.repo === repoFull && it.stage === "blocked" && !it.deferred && !it.redesigning && !live.has(it.issueNumber))
+    .filter((it) => it.unblock?.action === "factory_problem" && it.unblock.key === blockKey(it.reason))
+    .filter((it) => it.unblock.build !== build && (it.unblock.buildRetries || 0) < max);
+}
+
+/**
+ * Put those issues back to work, once each, saying why on the issue. A block that comes back the same way stays
+ * blocked for the owner (same block key, so no new research; retry already used).
+ * @param {{ config: any, repoConfig: any, state: any, api: any, build: string, live?: Set<number>, logger?: any, limit?: number }} params
+ */
+export async function retryFactoryFaults({ config, repoConfig, state, api, build, live = new Set(), logger = null, limit = 3 }) {
+  if (process.env.FACTORY_FAULT_RETRY === "false" || process.env.FACTORY_DRY_RUN === "true") return [];
+  const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+  const L = config.labels;
+  const done = [];
+  for (const item of selectFactoryFaultRetries({ items: state.listItems?.() || [], repoFull, build, live }).slice(0, limit)) {
+    const n = item.issueNumber;
+    const cause = String(item.unblock.rootCause || "").replace(/\s+/g, " ").slice(0, 600);
+    const body = [
+      "### Factory: trying again after a factory update",
+      "",
+      "The research agent found the factory itself at fault for this block, not the change:",
+      "",
+      `> ${cause || "(no cause was recorded)"}`,
+      "",
+      "The factory has been updated since then, so this issue is tried once more. If it stops the same way again it stays blocked for the owner.",
+    ].join("\n");
+    await Promise.resolve(api.commentOnIssue(repoConfig.owner, repoConfig.name, n, body)).catch(() => {});
+    await Promise.resolve(api.editIssueLabels(repoConfig.owner, repoConfig.name, n, { add: item.prNumber ? [] : [L.queued], remove: [L.blocked, L.inProgress] })).catch(() => {});
+    state.upsertItem(repoFull, n, {
+      unblock: { ...item.unblock, build, buildRetries: (item.unblock.buildRetries || 0) + 1, retriedAt: new Date().toISOString() },
+      stage: item.prNumber ? "pr_open" : "approved",
+      shepherdRetries: 0,
+      failures: [],
+      fixRejections: [],
+      reason: "",
+    });
+    state.recordEvent?.(repoFull, n, "factory_fault_retry", { build });
+    logger?.info?.("factory_fault_retry", { issue: n, build });
+    done.push(n);
+  }
+  return done;
+}
+
 /** A parsed, bounded diagnosis; null when the output names no valid action. */
 export function normalizeDiagnosis(json) {
   if (!json || typeof json !== "object") return null;
@@ -137,7 +202,7 @@ export function formatDiagnosis(diagnosis, decision) {
     rerun_ci: "The factory is re-running CI on the pull request; nothing in the change needs to be different.",
     wait_for: `The factory is waiting for ${(decision.waitFor || []).map((n) => `#${n}`).join(", ")} and picks this issue up again when they land.`,
     needs_owner: "This needs your decision.",
-    factory_problem: "The factory's own setup is at fault; the issue stays blocked until that is fixed.",
+    factory_problem: "The factory's own setup is at fault. The issue is tried once more, by itself, after the factory has been updated.",
   }[decision.action];
   const out = ["### Why this stopped (research agent)", "", diagnosis?.rootCause || "The research run could not determine the cause.", "", `**Next:** ${next}`];
   if (decision.downgraded) out.push("", `_Not acted on automatically: ${decision.downgraded}._`);
@@ -159,9 +224,9 @@ export function formatDiagnosis(diagnosis, decision) {
  *   api: { editIssueLabels: Function, commentOnIssue: Function, rerunFailedRuns?: Function, fetchIssueStates?: Function },
  *   deferForPrerequisites?: Function, evidenceFor?: (item: any) => { cause?: string, failures?: string, outputs?: any[] },
  *   onLesson?: (repoFull: string, issue: number, lesson: string) => void, onHarnessGap?: (repoFull: string, issue: number, gap: any) => void,
- *   live?: Set<number>, limit?: number, projectKnowledge?: string, takeBudget?: () => boolean }} params
+ *   live?: Set<number>, limit?: number, projectKnowledge?: string, takeBudget?: () => boolean, build?: string }} params
  */
-export async function researchBlockedIssues({ config, repoConfig, state, logger = null, basePath, invoke, extractJson, api, deferForPrerequisites = null, evidenceFor = () => ({}), onLesson = () => {}, onHarnessGap = () => {}, live = new Set(), limit = Number(process.env.FACTORY_UNBLOCK_RESEARCH_BATCH) || 1, projectKnowledge = "", takeBudget = () => true }) {
+export async function researchBlockedIssues({ config, repoConfig, state, logger = null, basePath, invoke, extractJson, api, deferForPrerequisites = null, evidenceFor = () => ({}), onLesson = () => {}, onHarnessGap = () => {}, live = new Set(), limit = Number(process.env.FACTORY_UNBLOCK_RESEARCH_BATCH) || 1, projectKnowledge = "", takeBudget = () => true, build = "" }) {
   if (!unblockResearchEnabled()) return [];
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const L = config.labels;
@@ -219,7 +284,8 @@ export async function researchBlockedIssues({ config, repoConfig, state, logger 
       await deferForPrerequisites({ config, repoConfig, issue: { number: n, title: item.title || "", labels: item.labels || [] }, state, reason: diagnosis.rootCause, existing: decision.waitFor, log: logger });
     } else {
       if (decision.action === "needs_owner") await Promise.resolve(api.editIssueLabels(repoConfig.owner, repoConfig.name, n, { add: [L.needsApproval] })).catch(() => {});
-      state.upsertItem(repoFull, n, { unblock: { ...record, question: diagnosis?.question || "", recommendation: diagnosis?.recommendation || "" } });
+      // A factory fault remembers which build it was found on: it is retried once after a different build is running.
+      state.upsertItem(repoFull, n, { unblock: { ...record, question: diagnosis?.question || "", recommendation: diagnosis?.recommendation || "", ...(decision.action === "factory_problem" ? { build } : {}) } });
     }
     state.recordEvent?.(repoFull, n, "unblock_research", { action: decision.action, proposed: diagnosis?.action || null, confidence: diagnosis?.confidence || null, ...(decision.downgraded ? { downgraded: decision.downgraded } : {}) });
     logger?.info?.("unblock_research_done", { issue: n, action: decision.action, proposed: diagnosis?.action || null, moves });

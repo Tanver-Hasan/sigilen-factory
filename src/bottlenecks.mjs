@@ -56,10 +56,31 @@ export function systemicFailures(items = [], { minIssues = 2 } = {}) {
 }
 
 /**
- * The bottleneck report.
- * @param {{ items?: any[], eventsFor?: (item: any) => any[], running?: Set<number>, drivers?: Record<string, any>, slots?: number, now?: number, days?: number }} params
+ * What the factory's own gates let through: CI failures after its reviewer passed the change, and review-fix rounds
+ * by who raised the finding. Each one costs a full fix, Gate A, Gate B and push round.
+ * @param {any[]} attempts
  */
-export function bottleneckReport({ items = [], eventsFor = () => [], running = new Set(), drivers = {}, slots = 0, now = Date.now(), days = 7 }) {
+export function lateSignals(attempts = []) {
+  const withPr = attempts.filter((a) => a.prNumber || (a.reviewFindingRounds || 0) > 0 || (a.ciFailuresAfterGateB || 0) > 0 || ["pr_open", "merged", "deployed"].includes(a.outcome));
+  const sum = (key) => attempts.reduce((n, a) => n + (Number(a[key]) || 0), 0);
+  const reviewRoundsBy = {};
+  for (const a of attempts) for (const [kind, n] of Object.entries(a.reviewRoundsBy || {})) reviewRoundsBy[kind] = (reviewRoundsBy[kind] || 0) + (Number(n) || 0);
+  return {
+    attempts: attempts.length,
+    reachedPr: withPr.length,
+    ciFailuresAfterReview: sum("ciFailuresAfterGateB"),
+    attemptsWithCiFailureAfterReview: attempts.filter((a) => (a.ciFailuresAfterGateB || 0) > 0).length,
+    reviewRounds: sum("reviewFindingRounds"),
+    attemptsWithReviewRounds: attempts.filter((a) => (a.reviewFindingRounds || 0) > 0).length,
+    reviewRoundsBy,
+  };
+}
+
+/**
+ * The bottleneck report.
+ * @param {{ items?: any[], eventsFor?: (item: any) => any[], running?: Set<number>, drivers?: Record<string, any>, slots?: number, now?: number, days?: number, attempts?: any[] }} params
+ */
+export function bottleneckReport({ items = [], eventsFor = () => [], running = new Set(), drivers = {}, slots = 0, now = Date.now(), days = 7, attempts = [] }) {
   const since = now - days * 24 * HOUR;
   const recent = items.filter((it) => (Date.parse(it.updatedAt || it.createdAt || "") || 0) >= since);
   const perStage = {};
@@ -91,8 +112,12 @@ export function bottleneckReport({ items = [], eventsFor = () => [], running = n
   if (stages[0]) findings.push(`The stage with the most time in it is "${stages[0].stage}" (${stages[0].totalHours} h across ${stages[0].issues} issues, median ${stages[0].medianHours} h).`);
   if (idleStarted.length > Math.max(1, slots)) findings.push(`${idleStarted.length} started issues are standing idle for ${slots} slots: finish them before starting more.`);
   if (driverList.length && usable < Math.min(2, driverList.length)) findings.push(`Only ${usable} of ${driverList.length} CLIs is usable: independent review on a second CLI is not possible and every slot shares one quota.`);
+  const late = lateSignals(attempts);
+  if (late.reachedPr > 0 && late.attemptsWithCiFailureAfterReview * 2 >= late.reachedPr) findings.push(`${late.attemptsWithCiFailureAfterReview} of ${late.reachedPr} pull requests failed CI after the factory's reviewer passed them: Gate A does not run everything CI runs.`);
+  const topReviewer = Object.entries(late.reviewRoundsBy).sort((a, b) => b[1] - a[1])[0];
+  if (topReviewer && topReviewer[1] >= 3) findings.push(`${topReviewer[1]} review-fix rounds came from ${topReviewer[0]}: turn its repeated findings into rules so they are caught before the pull request.`);
   const systemic = systemicFailures(items);
   for (const s of systemic.slice(0, 3)) findings.push(`The same failure hit issues ${s.issues.map((n) => `#${n}`).join(", ")}: ${s.sample.slice(0, 140)}`);
 
-  return { at: new Date(now).toISOString(), days, waitingHours: round(waitingHours), workingHours: round(workingHours), stages, idleStarted, systemic, capacity: { slots, usableClis: usable, clis: driverList }, findings };
+  return { at: new Date(now).toISOString(), days, waitingHours: round(waitingHours), workingHours: round(workingHours), stages, idleStarted, systemic, late, capacity: { slots, usableClis: usable, clis: driverList }, findings };
 }

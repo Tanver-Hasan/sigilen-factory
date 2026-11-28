@@ -362,7 +362,8 @@ export async function runGateA({
     .filter((check) => (!onlyChecks || onlyChecks.includes(check.name)) && !(skipChecks || []).includes(check.name))
     .map((check) => (check.name === "affected-test" ? { ...check, cmd: renderAffectedTestCommand() } : check));
   const semgrep = semgrepCheck(repoConfig, { excludeRules: retiredSemgrepIds(config?.runtime?.stateFile, repoFull) });
-  if (semgrep && (!onlyChecks || onlyChecks.includes(semgrep.name)) && !(skipChecks || []).includes(semgrep.name)) checks.push(semgrep);
+  // First, not last: it takes seconds and needs no install, so a rule finding does not wait for the slow checks.
+  if (semgrep && (!onlyChecks || onlyChecks.includes(semgrep.name)) && !(skipChecks || []).includes(semgrep.name)) checks.unshift(semgrep);
   const manifestChanged = (changedFiles ?? []).some((f) =>
     /(?:^|\/)(?:package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|go\.mod|go\.sum)$/.test(f)
   );
@@ -1150,6 +1151,37 @@ export function semgrepCheck(repoConfig, { excludeRules = [] } = {}) {
     `node "$FMT" "$OUT" "$DIFF" "$NEW"`,
   ].join("\n");
   return { name: "semgrep-rules", cmd, timeoutSec: 300 };
+}
+
+/**
+ * The blocking rule checks in plain words, for the implementer's prompt: a rule it has read is a finding it does
+ * not introduce. Baseline rules, this repo's rules kept in the factory, and the repo's own .factory/semgrep/.
+ * @param {any} repoConfig
+ * @param {{ worktreePath?: string | null, stateFile?: string | null, max?: number }} [opts]
+ */
+export function semgrepRuleSummary(repoConfig, { worktreePath = null, stateFile = null, max = 30 } = {}) {
+  if (process.env.FACTORY_SEMGREP === "false" || repoConfig?.semgrep === false) return "";
+  const root = path.join(FACTORY_ROOT, "rules", "semgrep");
+  const dirs = [root, repoConfig?.name ? path.join(root, "repos", repoConfig.name) : null, worktreePath ? path.join(worktreePath, ".factory", "semgrep") : null];
+  const retired = new Set(stateFile && repoConfig?.owner ? retiredSemgrepIds(stateFile, `${repoConfig.owner}/${repoConfig.name}`) : []);
+  const lines = new Map();
+  for (const dir of dirs) {
+    if (!dir || !fs.existsSync(dir)) continue;
+    for (const file of fs.readdirSync(dir).filter((f) => /\.ya?ml$/.test(f)).sort()) {
+      for (const block of fs.readFileSync(path.join(dir, file), "utf8").split(/^\s*- id:\s*/m).slice(1)) {
+        const id = block.split(/\r?\n/)[0].trim().replace(/^["']|["']$/g, "");
+        if (!id || retired.has(id) || lines.has(id)) continue;
+        if (!/^\s*severity:\s*(ERROR|WARNING)\s*$/m.test(block)) continue;
+        const m = /^\s*message:\s*(.*)$/m.exec(block);
+        if (!m) continue;
+        // A folded or literal block ("message: >") keeps its text on the following lines.
+        const inline = m[1].trim().replace(/^[>|][+-]?$/, "");
+        const text = (inline || block.slice(m.index + m[0].length).split(/\r?\n/).find((l) => l.trim()) || "").trim().replace(/^["']|["']$/g, "");
+        if (text) lines.set(id, `- \`${id}\`: ${text.slice(0, 220)}`);
+      }
+    }
+  }
+  return [...lines.values()].slice(0, max).join("\n");
 }
 
 const globToRegExp = (glob) =>
