@@ -742,6 +742,27 @@ export async function runGateB({
     }
   }
 
+  // Layer 4c: UI coverage (0 tokens): criteria that describe console screens or navigation, with a diff that touches
+  // no UI package, go back to the fixer before the LLM review (#1212: API built, console missing).
+  const uiPackages = Array.isArray(repoConfig?.uiPackages) ? repoConfig.uiPackages : [];
+  if (process.env.FACTORY_UI_COVERAGE_CHECK !== "false" && uiCoverageGap({ issueBody: issue.body, changedFiles: diffSummary.changedFiles, uiPackages })) {
+    {
+      logger?.warn("gate_b_ui_coverage_blocked", { issue: issue.number });
+      return {
+        rateLimited: false,
+        passed: false,
+        driver: "ui-coverage",
+        model: "deterministic-0-token",
+        verdict: {
+          verdict: "FAIL",
+          summary: `The acceptance criteria describe console behaviour, but the change touches no UI package (${uiPackages.join(", ")}).`,
+          criteria: [],
+          defects: [{ severity: "major", file: uiPackages[0], line: 1, issue: "The acceptance criteria name console screens or navigation, and the diff changes no UI package. Add the screens, navigation, and loading/empty/error states the criteria describe (VerifyX AGENTS.md: Feature UI), wired to the API this change adds.", required_fix: "Implement the UI the acceptance criteria describe." }],
+        },
+      };
+    }
+  }
+
   const prompt = renderPrompt("verifier", {
     ISSUE_NUMBER: issue.number,
     ISSUE_TITLE: issue.title,
@@ -1128,4 +1149,13 @@ export async function countChangedLines(worktreePath, repoConfig) {
     }
   }
   return lines;
+}
+
+/** Acceptance criteria that describe console screens or navigation, with no changed file in a UI package. */
+export function uiCoverageGap({ issueBody = "", changedFiles = [], uiPackages = [] }) {
+  if (!uiPackages.length) return false;
+  const body = String(issueBody || "");
+  const criteria = (body.match(/#+\s*acceptance criteria[\s\S]*?(?=\n#+\s|$)/i) || [body])[0];
+  const wantsUi = /\b(console|nav(?:igation)? entry|navigation|screen|settings page|in the dashboard)\b/i.test(criteria);
+  return wantsUi && !(changedFiles || []).some((f) => uiPackages.some((p) => String(f).startsWith(`${p}/`)));
 }

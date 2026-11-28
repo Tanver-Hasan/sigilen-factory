@@ -200,7 +200,12 @@
           ]
         }
       },
-      "mergeQueue": false
+      "mergeQueue": false,
+      "uiPackages": [
+        "packages/dashboard",
+        "packages/super-admin",
+        "packages/ui"
+      ]
     },
     "verifyx-agentd": {
       "owner": "Tanver-Hasan",

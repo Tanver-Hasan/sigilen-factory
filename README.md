@@ -182,6 +182,13 @@ Layers, in the order a change meets them:
 - **CI diagnosis before fixing:** runner or network failures in the CI log are re-run once; a failure that does not
   reproduce locally is re-run as flaky; one that also fails on `main` opens a single P0 issue; only real code failures
   go to the fixer. A Gate B reply without a valid verdict goes to the next verifier.
+- **Factory failures don't block:** a CLI that loops is stopped and the issue goes back to the queue for another CLI
+  (when one is out of its rate-limit pause), continuing from the saved work with the loop as a hint; only loops on two
+  different CLIs block. Deferring an issue also removes `factory:blocked`.
+- **Deterministic pre-checks before Gate B** use the fix-retry budget, not Gate B's cycles: the wiring check (test-only
+  helpers in production source are reported as "move it next to the tests"; `*.test-support.*` files count as tests)
+  and a UI coverage check (acceptance criteria that name console screens or navigation, with no change in the repo's
+  `uiPackages`, go back to the fixer; `FACTORY_UI_COVERAGE_CHECK=false` turns it off).
 - **Gate B rework is planned, not patched:** after a Gate B rejection, a read-only high-tier reviewer first writes a
   fix plan (root cause, every instance of the same pattern, the design change, the tests that must fail before and
   pass after, what the threat model must say); the fixer follows it on the high tier. A threat-model entry the verifier

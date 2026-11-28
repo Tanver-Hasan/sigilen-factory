@@ -314,7 +314,7 @@ export async function readOwnerDecisions({ config, repoConfig, store, agent, api
       await api.editIssueLabels(repoConfig.owner, repoConfig.name, b.issue.number, { add: [labels.queued], remove: [labels.needsApproval] }).catch(() => {});
       await api.commentOnIssue(repoConfig.owner, repoConfig.name, b.issue.number, `### Picked up your decision\n\nApproved${why ? `: ${why}` : ""}. Back in the queue.`).catch(() => {});
     } else if (d?.decision === "defer") {
-      await api.editIssueLabels(repoConfig.owner, repoConfig.name, b.issue.number, { add: ["deferred"], remove: [labels.needsApproval, labels.queued] }).catch(() => {});
+      await api.editIssueLabels(repoConfig.owner, repoConfig.name, b.issue.number, { add: ["deferred"], remove: [labels.needsApproval, labels.queued, labels.blocked] }).catch(() => {});
       await api.commentOnIssue(repoConfig.owner, repoConfig.name, b.issue.number, `### Deferred, per your decision\n\n${why || "Not now."} Remove the \`deferred\` label to bring it back.`).catch(() => {});
     } else if (d?.decision === "close") {
       await api.closeIssue(repoConfig.owner, repoConfig.name, b.issue.number, `### Closed, per your decision\n\n${why || "Closed as you asked."}`).catch(() => {});

@@ -4,7 +4,7 @@ import { runCmd } from "./exec.mjs";
 
 // "Built but not wired" (e.g. #1161: a meter only called from tests, a helper with no route caller) is the most
 // common reason Gate B rejects otherwise-finished work. This deterministic, 0-token check catches it first.
-const TEST_FILE = /(^|\/)(test|tests|__tests__)\/|\.(test|spec)\.[cm]?[jt]sx?$/;
+const TEST_FILE = /(^|\/)(test|tests|__tests__)\/|\.(test|spec)\.[cm]?[jt]sx?$|\.test-support\.[cm]?[jt]sx?$/;
 // Browser / package E2E helpers live under packages/e2e — they are the product of an e2e issue, not
 // server production wiring (#1040 flagged gotoClientError / requestDeviceCode as "unwired").
 const TEST_ONLY_PACKAGE = /^packages\/e2e(\/|$)/;
@@ -40,6 +40,13 @@ export async function findUnwiredExports({ worktreePath, diff, run = runCmd, lim
     // A helper the module itself uses (exported only so tests can reach it) is wired through the module: only the top
     // of an unused chain is reported (#1157: helpers of an imported module were flagged).
     if (users.length === 0 && usedInOwnFile(worktreePath, file, name)) continue;
+    if (users.length === 0 && (await importedOnlyByTests(worktreePath, file, run))) {
+      // Test-only helpers living in production source (#1042: type-resolution probes): they cannot be wired, so the
+      // fix is to move them next to the tests, not to call them from production.
+      const base = path.basename(file).replace(/\.[cm]?[jt]sx?$/, "");
+      findings.push({ file, name, testOnly: true, detail: `\`${name}\` in ${file} is only used by tests, and no production code imports this module. It is a test helper: move it into a test-support file next to the tests (e.g. ${base}.test-support${path.extname(file)}) and import it from there, instead of keeping it in production source.` });
+      continue;
+    }
     if (users.length === 0) {
       findings.push({ file, name, detail: `\`${name}\` is exported from ${file} but nothing outside tests uses it. Wire it into the production path the issue needs (route, handler, dispatcher, binding) or remove it.` });
     }
@@ -55,4 +62,13 @@ function usedInOwnFile(worktreePath, file, name) {
   } catch {
     return false;
   }
+}
+
+/** True when the module is imported by test files only (or by nothing at all outside its own directory's tests). */
+async function importedOnlyByTests(worktreePath, file, run) {
+  const base = path.basename(file).replace(/\.[cm]?[jt]sx?$/, "");
+  const res = await run("git", ["-C", worktreePath, "grep", "-l", "--untracked", "-E", `from ['"][^'"]*/${base}(\\.[cm]?[jt]sx?)?['"]`, "--", "packages"], { timeoutMs: 30_000 }).catch(() => ({ code: 2, stdout: "" }));
+  if (res.code !== 0) return false;
+  const importers = String(res.stdout || "").split("\n").map((f) => f.trim()).filter((f) => f && f !== file);
+  return importers.length > 0 && importers.every((f) => TEST_FILE.test(f));
 }

@@ -150,6 +150,13 @@ export function hashDiffSummary(diffSummary) {
   return computeDiffHash(`${(diffSummary.changedFiles || []).join("\n")}\0${diffSummary.diff || ""}`);
 }
 
+/** The implementer chain without the CLIs to avoid (unchanged when that would leave none). */
+export function implementerChainWithout(runtime, avoid = []) {
+  const chain = [runtime.implementerDriver, ...String(runtime.implementerFailover || "").split(",")].map((d) => String(d || "").trim()).filter(Boolean);
+  const kept = chain.filter((d) => !avoid.includes(d));
+  return kept.length > 0 ? { ...runtime, implementerDriver: kept[0], implementerFailover: kept.slice(1).join(",") } : runtime;
+}
+
 /** Weighted size of a Gate B rejection: blockers 3, majors 2, others 1, plus each failed criterion. */
 export function verdictDefectScore(verdict) {
   const weight = { blocker: 3, major: 2 };
@@ -337,7 +344,11 @@ export async function processSingleIssue(args) {
 async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, state, logger, stopAfter = null }) {
   // Strip text GitHub hides from humans but agents read in full (prompt-injection carrier).
   issue = { ...issue, body: sanitizeUntrustedText(issue.body) };
-  const autoRetryPlan = state.getItem(`${repoConfig.owner}/${repoConfig.name}`, issue.number)?.retryPlan;
+  const runItem = state.getItem(`${repoConfig.owner}/${repoConfig.name}`, issue.number) || {};
+  const autoRetryPlan = runItem.retryPlan;
+  // After a loop: skip the CLI(s) that looped on this issue (when another is configured) and pass the loop as a hint.
+  if (Array.isArray(runItem.avoidDrivers) && runItem.avoidDrivers.length > 0) config = { ...config, runtime: implementerChainWithout(config.runtime, runItem.avoidDrivers) };
+  if (runItem.loopHint) issue = { ...issue, body: `${issue.body || ""}\n\n## Note from the last attempt\n\nThe previous CLI was stopped because ${runItem.loopHint}. Do not repeat that; continue from the saved work.` };
   if (autoRetryPlan) issue = { ...issue, body: `${issue.body || ""}\n\n## Instructions for this retry (the factory's plan after the last review)\n\n${autoRetryPlan}` };
   // Input guardrail: a secret pasted into the issue must not reach agent prompts, logs or transcripts.
   const leaked = scanDiffSecurity({ diff: `${issue.title || ""}\n${issue.body || ""}`.split("\n").map((l) => `+${l}`).join("\n"), changedFiles: [] }).secretFindings;
@@ -812,6 +823,18 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
           return { status: "requeued_infra", issue: issue.number };
         }
       }
+      // A looping CLI is a factory failure, not the issue's: re-queue it for another CLI (when one is out of its pause)
+      // with the loop as a hint, continuing from the saved work. Block only after loops on two different CLIs.
+      if (!implRes.ok && implRes.stopDetail && /loop|repeat/i.test(implRes.stopDetail)) {
+        const prior = state.getItem(repoFull, issue.number) || {};
+        const loopDrivers = [...new Set([...(prior.loopDrivers || []), implRes.driver].filter(Boolean))];
+        if (loopDrivers.length < 2) {
+          await editIssueLabels(repoConfig.owner, repoConfig.name, issue.number, { add: [config.labels.queued], remove: [config.labels.inProgress] }).catch(() => {});
+          state.upsertItem(repoFull, issue.number, { stage: "queued", loopDrivers, avoidDrivers: loopDrivers, loopHint: implRes.stopDetail, reason: `The ${implRes.driver || "implementer"} CLI looped (${implRes.stopDetail}); retrying on another CLI from the saved work.` });
+          log.warn("issue_requeued_loop", { driver: implRes.driver, loopDrivers });
+          return { status: "requeued_loop", issue: issue.number };
+        }
+      }
       if (!implRes.ok || implJson?.status === "blocked") {
         const failure = implRes.ok
           ? ""
@@ -860,6 +883,8 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
     let extraCycleUsed = false;
     let prevDefectScore = null;
     let lastReworkPlan = null;
+    // Deterministic pre-checks (wiring, UI coverage) use the fix-retry budget, not Gate B cycles (#1042).
+    let precheckFixes = 0;
     for (let verifyCycle = 1; verifyCycle <= maxCycles; verifyCycle++) {
       // Skip Gate A on cycle 1 if resuming from a verified identical diff hash
       const reuseCachedGateA =
@@ -1090,6 +1115,12 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
         return { status: "blocked", issue: issue.number };
       }
 
+      const deterministicPrecheck = ["wiring-check", "ui-coverage"].includes(gateB.driver);
+      if (deterministicPrecheck && precheckFixes < (config.budgets.maxFixRetries || 3)) {
+        precheckFixes += 1;
+        verifyCycle -= 1;
+        log.info("gate_b_precheck_fix", { check: gateB.driver, attempt: precheckFixes });
+      }
       const defectScore = verdictDefectScore(gateB.verdict);
       if (verifyCycle === maxCycles && !extraCycleUsed && prevDefectScore !== null && defectScore < prevDefectScore) {
         maxCycles += 1;
@@ -1162,7 +1193,7 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
         : [];
       const reworkVerdict = { ...gateB.verdict, defects: [...(gateB.verdict?.defects || []), ...threatModelConsistencyDefects(wt.worktreePath, gateB.verdict)] };
       const reworkRules = projectRules({ repoConfig, stateFile: config.runtime.stateFile, worktreePath: wt.worktreePath });
-      const planRes = await invokeAgent({
+      const planRes = ["wiring-check", "ui-coverage"].includes(gateB.driver) ? null : await invokeAgent({
         config,
         state,
         logger: log,
