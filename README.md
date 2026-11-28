@@ -278,6 +278,17 @@ Set a **read-only** Cloudflare token (`CLOUDFLARE_READONLY_API_TOKEN` + `CLOUDFL
   per issue), carrying the scheduler's CLI choice; the existing pipeline runs as a single step, so a crash re-runs it
   once and it resumes from its recorded stage and checkpoint. Next phase: one step per stage (implement, Gate A, each
   fix, Gate B, PR) so a restart continues at the exact step.
+- **Fewer repeated blocks and faster decisions**:
+  - *Wiring check* (before Gate B, 0 tokens): a new export in production source that nothing outside tests uses is
+    sent back to the fixer (`FACTORY_WIRING_CHECK=false` turns it off).
+  - *Polluted branch reset*: a retry whose branch differs from main by more than `FACTORY_POLLUTED_DIFF_FILES` (150)
+    files is rebuilt from main; the old tip is kept as `refs/factory-backup/issue-N`.
+  - *Draft reuse*: a retry reopens the draft PR that was closed when the issue blocked.
+  - *Suggested decisions*: suggestions for waiting issues are computed every 30 minutes, grouped by recommendation in
+    Needs you with one-click apply per group; a daily digest at 09:00 (`FACTORY_DECISION_DIGEST_CRON`). Opt-in
+    auto-approve for labels you choose: `FACTORY_AUTO_APPROVE_LABELS=tests,docs`.
+  - *Durable runs* panel in Build (list, cancel), an alert when durable workflows stay unavailable for 15 minutes,
+    and the workflow database (`pg_dump`) in the daily backup.
 - **Architecture**:
   - *Factory identity*: with a GitHub App configured (`FACTORY_GITHUB_APP_*`), installation tokens are minted and
     refreshed every 45 minutes and every gh/git call acts as the app (`<app>[bot]`), so branch rules can keep it off

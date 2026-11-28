@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useAutoAnimate } from "@formkit/auto-animate/react";
 import { flushSync } from "react-dom";
+import { DurableRuns } from "./components/DurableRuns";
 import { ConversationList } from "./components/ConversationList";
 import { CoordinatorBar } from "./components/CoordinatorBar";
 import { DecisionBar, type LinkedIssue } from "./components/DecisionBar";
@@ -1633,6 +1634,7 @@ export function App() {
           {/* Top KPI Strip + Active Execution Pipelines (Build view only) */}
           {view === "backlog" && (
             <>
+              <DurableRuns />
               {status?.wip && status.wip.limit > 0 && status.wip.open.length >= status.wip.limit && (
                 <div role="status" className="rounded-2xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-[12px] text-amber-100">
                   <div className="font-semibold">

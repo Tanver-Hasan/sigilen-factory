@@ -1,3 +1,4 @@
+import { runCmd } from "./exec.mjs";
 // Operations for running unattended: watchdog, start-up self-test, login checks, backups, the "Needs you" inbox
 // (with bulk actions), the daily digest and the weekly report. Registered on the app by src/app.ts.
 import path from "node:path";
@@ -140,6 +141,15 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
       getSharedStateStore().pruneEvents?.(90);
       const res = backupState(path.dirname(loadConfig().runtime.stateFile), { keep: Number(process.env.FACTORY_BACKUP_KEEP) || 14 });
       logger.info("state_backup_done", res);
+      // The durable workflows' Postgres goes into the same backup (pg_dump through Docker; skipped when not running).
+      void (async () => {
+        const ps = await runCmd("docker", ["ps", "-q", "--filter", "label=com.docker.compose.service=workflow-postgres"], { timeoutMs: 30_000 });
+        const id = String(ps.stdout || "").trim().split("\n")[0];
+        if (ps.code !== 0 || !id) return;
+        const dump = await runCmd("docker", ["exec", id, "pg_dump", "-U", "world", "-d", "world", "--no-owner"], { timeoutMs: 300_000 });
+        if (dump.code === 0) fs.writeFileSync(path.join(res.dir, "workflow-db.sql"), String(dump.stdout || ""));
+        logger.info("workflow_db_backup", { ok: dump.code === 0 });
+      })().catch(() => {});
       if (process.env.FACTORY_BACKUP_REPO) {
         void uploadBackup({ dir: res.dir, repo: process.env.FACTORY_BACKUP_REPO })
           .then((up) => {
@@ -329,14 +339,12 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
     return c.json(ctx);
   });
   const suggestions = new Map<string, { at: number; data: ReturnType<typeof parseSuggestion> }>();
-  app.post("/api/inbox/:issue/suggest", async (c) => {
-    const n = Number.parseInt(c.req.param("issue"), 10);
-    if (!Number.isFinite(n)) return c.json({ error: "Invalid issue number" }, 400);
-    const body = (await c.req.json().catch(() => ({}))) as { refresh?: boolean };
+  /** One suggestion (cached 30 minutes, or 6 hours when precomputed); throws with a readable reason on failure. */
+  async function suggestFor(n: number, refresh = false, ttlMs = 30 * 60_000) {
     const { config, repoConfig, repoFull, ctx } = await issueContextFor(n);
     const key = `${repoFull}#${n}`;
     const cached = suggestions.get(key);
-    if (cached && !body.refresh && Date.now() - cached.at < 30 * 60_000) return c.json({ ...cached.data, cached: true });
+    if (cached && !refresh && Date.now() - cached.at < ttlMs) return { ...cached.data, cached: true };
     const base = path.join(config.runtime.reposDir, repoConfig.name);
     const res = await invokeAgent({
       config,
@@ -352,11 +360,70 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
     });
     if (!res.ok) {
       const why = driverAvailability(getSharedStateStore(), helperDriverOrder(config));
-      return c.json({ error: `${res.rateLimited ? "No CLI could take the request" : "The suggestion run failed"} (${why}). Try again, or re-check the CLIs in Subscriptions.` }, 503);
+      throw new Error(`${res.rateLimited ? "No CLI could take the request" : "The suggestion run failed"} (${why}). Try again, or re-check the CLIs in Subscriptions.`);
     }
     const data = parseSuggestion(extractFinalJson(res.stdout));
     suggestions.set(key, { at: Date.now(), data });
-    return c.json(data);
+    return data;
+  }
+
+  app.post("/api/inbox/:issue/suggest", async (c) => {
+    const n = Number.parseInt(c.req.param("issue"), 10);
+    if (!Number.isFinite(n)) return c.json({ error: "Invalid issue number" }, 400);
+    const body = (await c.req.json().catch(() => ({}))) as { refresh?: boolean };
+    try {
+      return c.json(await suggestFor(n, Boolean(body.refresh)));
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 503);
+    }
+  });
+
+  // Decisions waiting on the owner: suggestions are computed ahead of time (one at a time), grouped by recommendation
+  // for bulk accept, summarised in a daily digest, and optionally auto-approved for owner-chosen low-risk labels.
+  const waitingIssues = async () =>
+    ((await inboxNow()) as { entries?: Array<{ issue?: number; kind?: string }> }).entries?.filter((e) => e.issue && (e.kind === "decision" || e.kind === "blocked")).map((e) => Number(e.issue)) || [];
+  async function precomputeSuggestions(limit = 25) {
+    let done = 0;
+    for (const n of (await waitingIssues()).slice(0, limit)) {
+      const data = await suggestFor(n, false, 6 * 3_600_000).catch(() => null);
+      if (data && !("cached" in data)) done++;
+      if (data) await applyAutoApprovePolicy(n, data as { recommendation?: string; reason?: string }).catch(() => {});
+    }
+    return done;
+  }
+  async function applyAutoApprovePolicy(n: number, data: { recommendation?: string; reason?: string }) {
+    const allowed = String(process.env.FACTORY_AUTO_APPROVE_LABELS || "").split(",").map((l) => l.trim()).filter(Boolean);
+    if (!allowed.length || data.recommendation !== "approve") return;
+    const { repoConfig } = await issueContextFor(n);
+    const res = await runCmd("gh", ["issue", "view", String(n), "-R", `${repoConfig.owner}/${repoConfig.name}`, "--json", "labels"], { timeoutMs: 30_000 });
+    const labels: string[] = res.code === 0 ? (JSON.parse(res.stdout || "{}").labels || []).map((l: { name: string }) => l.name) : [];
+    const hit = labels.find((l) => allowed.includes(l));
+    if (!hit) return;
+    await submitOwnerApproval({ repoKey: repoConfig.name, issueNumber: n, comment: `Auto-approved by policy (label \`${hit}\` is in FACTORY_AUTO_APPROVE_LABELS). Suggestion: ${String(data.reason || "").slice(0, 300)}` });
+    logger.info("decision_auto_approved", { issue: n, label: hit });
+  }
+  const groupedSuggestions = async () => {
+    const items = [];
+    for (const n of await waitingIssues()) {
+      const { repoFull } = await issueContextFor(n);
+      const cached = suggestions.get(`${repoFull}#${n}`);
+      if (cached) items.push({ issue: n, ...(cached.data as Record<string, unknown>), at: new Date(cached.at).toISOString() });
+    }
+    const groups: Record<string, number[]> = {};
+    for (const it of items) (groups[String((it as { recommendation?: string }).recommendation || "discuss")] ||= []).push(it.issue);
+    return { items, groups };
+  };
+  app.get("/api/inbox/suggestions", async (c) => c.json(await groupedSuggestions()));
+  app.post("/api/inbox/suggest-all", async (c) => c.json({ computed: await precomputeSuggestions() }));
+  if (process.env.FACTORY_PRECOMPUTE_SUGGESTIONS !== "false") {
+    new Cron(process.env.FACTORY_PRECOMPUTE_SUGGESTIONS_CRON || "*/30 * * * *", { protect: true }, () => void precomputeSuggestions().catch(() => {}));
+  }
+  new Cron(process.env.FACTORY_DECISION_DIGEST_CRON || "0 9 * * *", { protect: true }, async () => {
+    const { items, groups } = await groupedSuggestions().catch(() => ({ items: [], groups: {} as Record<string, number[]> }));
+    const waiting = await waitingIssues().catch(() => []);
+    if (!waiting.length) return;
+    const lines = Object.entries(groups).map(([rec, ns]) => `${rec}: ${ns.map((n) => `#${n}`).join(", ")}`);
+    await sendFactoryAlert({ event: "decision_digest", title: `${waiting.length} decision(s) waiting for you`, detail: `${lines.join("\n") || "No suggestions yet"}\n(${items.length} with a suggestion; accept a group from Needs you)` }).catch(() => {});
   });
 
   /** An owner action changed what waits for them: re-read GitHub on the next inbox / Blocked load. */

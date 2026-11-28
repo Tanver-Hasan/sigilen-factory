@@ -157,6 +157,12 @@ export async function createIssueWorktree({ reposDir, worktreesDir, repoConfig, 
       remoteCheck = await runCmd("git", ["-C", basePath, "rev-parse", "--verify", `origin/${branch}`]);
     }
   }
+  // A retry must not inherit a polluted branch (e.g. #1161: ~381 files vs main for a metering change): rebuild it from
+  // main instead, keeping the old tip as a local backup ref.
+  if (remoteCheck.code === 0 && (await branchIsPolluted(basePath, branch, baseRef))) {
+    await runCmd("git", ["-C", basePath, "update-ref", `refs/factory-backup/issue-${issueNumber}`, `origin/${branch}`]);
+    remoteCheck = { code: 1 };
+  }
   if (remoteCheck.code === 0) {
     await runCmdOrThrow(
       "git",
@@ -324,4 +330,11 @@ export async function ensureWarmWorktrees({ reposDir, worktreesDir, repoConfig, 
     ready.push(warm);
   }
   return ready;
+}
+
+/** True when a branch's diff against main is far larger than one issue's change (FACTORY_POLLUTED_DIFF_FILES, 150). */
+export async function branchIsPolluted(basePath, branch, baseRef, limit = Number(process.env.FACTORY_POLLUTED_DIFF_FILES) || 150) {
+  const res = await runCmd("git", ["-C", basePath, "diff", "--name-only", `${baseRef}...origin/${branch}`], { timeoutMs: 60_000 });
+  if (res.code !== 0) return false;
+  return String(res.stdout || "").split("\n").filter(Boolean).length > limit;
 }

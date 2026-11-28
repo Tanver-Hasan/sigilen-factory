@@ -518,39 +518,35 @@ export async function linkSubIssue(owner, name, parentNumber, childNumber) {
 
 /** @param {string} owner @param {string} name @param {{ base: string, head: string, title: string, body: string, draft?: boolean }} pr */
 export async function createPullRequest(owner, name, { base, head, title, body, draft = false }) {
-  const existing = await runCmd("gh", ["pr", "list", "-R", `${owner}/${name}`, "--head", head, "--state", "open", "--json", "number,url", "--limit", "1"], { timeoutMs: 30_000 }).catch(() => null);
-  const found = existing?.code === 0 ? JSON.parse(existing.stdout || "[]")[0] : null;
-  if (found?.number) {
-    reportAction(owner, name, Number(String(head).match(/issue-(\d+)/)?.[1]), "pr_reused", { number: found.number });
-    const created = { number: found.number, url: found.url, reused: true };
-  reportAction(owner, name, Number(String(head).match(/issue-(\d+)/)?.[1]), "pr_created", { number: created.number, draft });
-  return created;
+  const repo = `${owner}/${name}`;
+  const issue = Number(String(head).match(/issue-(\d+)/)?.[1]);
+  const list = async (state) => {
+    const res = await runCmd("gh", ["pr", "list", "-R", repo, "--head", head, "--state", state, "--json", "number,url,mergedAt", "--limit", "5"], { timeoutMs: 30_000 }).catch(() => null);
+    return res?.code === 0 ? JSON.parse(res.stdout || "[]") : [];
+  };
+  // Idempotent: an open PR for the branch is reused.
+  const open = (await list("open"))[0];
+  if (open?.number) {
+    reportAction(owner, name, issue, "pr_reused", { number: open.number });
+    return { number: open.number, url: open.url, reused: true };
+  }
+  // A retry reopens the draft that was closed when the issue blocked, so its review history stays in one PR.
+  const closed = (await list("closed")).find((pr) => !pr.mergedAt);
+  if (closed?.number && (await ghRun("gh", ["pr", "reopen", String(closed.number), "-R", repo], { timeoutMs: 30_000 }).then(() => true, () => false))) {
+    await ghRun("gh", ["pr", "edit", String(closed.number), "-R", repo, "--title", title, "--body", body], { timeoutMs: 30_000 }).catch(() => {});
+    reportAction(owner, name, issue, "pr_reopened", { number: closed.number });
+    return { number: closed.number, url: closed.url, reused: true, reopened: true };
   }
   const { stdout } = await ghRun(
     "gh",
-    [
-      "pr",
-      "create",
-      "-R",
-      `${owner}/${name}`,
-      "--base",
-      base,
-      "--head",
-      head,
-      "--title",
-      title,
-      "--body",
-      body,
-      ...(draft ? ["--draft"] : []),
-    ],
+    ["pr", "create", "-R", repo, "--base", base, "--head", head, "--title", title, "--body", body, ...(draft ? ["--draft"] : [])],
     { timeoutMs: 60_000 }
   );
   const url = stdout.trim().split("\n").pop();
   const match = url.match(/\/pull\/(\d+)/);
-  return {
-    url,
-    number: match ? Number.parseInt(match[1], 10) : null,
-  };
+  const created = { url, number: match ? Number.parseInt(match[1], 10) : null };
+  reportAction(owner, name, issue, "pr_created", { number: created.number, draft });
+  return created;
 }
 
 export async function fetchPrDetails(owner, name, prNumber) {

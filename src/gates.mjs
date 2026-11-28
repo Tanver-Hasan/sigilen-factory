@@ -1,3 +1,4 @@
+import { findUnwiredExports } from "./wiring-check.mjs";
 import { projectRules, semgrepRuleCount } from "./project-rules.mjs";
 import { recordRuleActivity, retiredSemgrepIds, semgrepRuleIdsFromOutput, suppressedRuleIds } from "./rule-store.mjs";
 import fs from "node:fs";
@@ -704,6 +705,26 @@ export async function runGateB({
         })),
       },
     };
+  }
+
+  // Layer 4b: deterministic wiring check (0 tokens): new code only used by tests is sent back before the LLM review.
+  if (process.env.FACTORY_WIRING_CHECK !== "false" && worktreePath) {
+    const unwired = await findUnwiredExports({ worktreePath, diff: diffSummary.scanDiff ?? diffSummary.diff });
+    if (unwired.length > 0) {
+      logger?.warn("gate_b_wiring_blocked", { issue: issue.number, unwired: unwired.map((u) => u.name).slice(0, 10) });
+      return {
+        rateLimited: false,
+        passed: false,
+        driver: "wiring-check",
+        model: "deterministic-0-token",
+        verdict: {
+          verdict: "FAIL",
+          summary: `New code is not wired into production (${unwired.length} export(s) used only by tests or nowhere).`,
+          criteria: [],
+          defects: unwired.map((u) => ({ severity: "blocker", file: u.file, line: 1, issue: u.detail, required_fix: `Call ${u.name} from the production code path, or remove it.` })),
+        },
+      };
+    }
   }
 
   const prompt = renderPrompt("verifier", {

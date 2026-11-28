@@ -1,0 +1,39 @@
+import { runCmd } from "./exec.mjs";
+
+// "Built but not wired" (e.g. #1161: a meter only called from tests, a helper with no route caller) is the most
+// common reason Gate B rejects otherwise-finished work. This deterministic, 0-token check catches it first.
+const TEST_FILE = /(^|\/)(test|tests|__tests__)\/|\.(test|spec)\.[cm]?[jt]sx?$/;
+const PROD_SOURCE = /^packages\/[^/]+\/src\/.+\.[cm]?[jt]sx?$/;
+const PUBLIC_ENTRY = /\/src\/index\.[cm]?[jt]sx?$/;
+
+/** Exported functions, classes and constants the diff adds to production source (not tests, not package entries). */
+export function addedExports(diff = "") {
+  const added = [];
+  let file = null;
+  for (const line of String(diff).split("\n")) {
+    const header = line.match(/^\+\+\+ b\/(.+)$/);
+    if (header) {
+      file = header[1];
+      continue;
+    }
+    if (!file || !PROD_SOURCE.test(file) || TEST_FILE.test(file) || PUBLIC_ENTRY.test(file)) continue;
+    const m = line.match(/^\+export\s+(?:default\s+)?(?:async\s+)?(?:function\*?|class|const|let)\s+([A-Za-z_$][\w$]*)/);
+    if (m && !added.some((a) => a.name === m[1])) added.push({ name: m[1], file });
+  }
+  return added;
+}
+
+/** New exports that nothing outside tests (and outside their own file) uses. */
+export async function findUnwiredExports({ worktreePath, diff, run = runCmd, limit = 40 }) {
+  const findings = [];
+  for (const { name, file } of addedExports(diff).slice(0, limit)) {
+    const res = await run("git", ["-C", worktreePath, "grep", "-l", "-w", "--untracked", name, "--", "packages", ":(exclude)*.test.*", ":(exclude)*.spec.*"], { timeoutMs: 30_000 }).catch(() => ({ code: -1, stdout: "" }));
+    // git grep: 0 = found, 1 = nothing found; anything else means it could not check, which must not block.
+    if (res.code !== 0 && res.code !== 1) continue;
+    const users = String(res.stdout || "").split("\n").map((f) => f.trim()).filter((f) => f && f !== file && !TEST_FILE.test(f));
+    if (users.length === 0) {
+      findings.push({ file, name, detail: `\`${name}\` is exported from ${file} but nothing outside tests uses it. Wire it into the production path the issue needs (route, handler, dispatcher, binding) or remove it.` });
+    }
+  }
+  return findings;
+}

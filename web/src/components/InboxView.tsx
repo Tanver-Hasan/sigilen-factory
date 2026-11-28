@@ -1,3 +1,4 @@
+import { SuggestedDecisions } from "./SuggestedDecisions";
 import { useEffect, useState } from "react";
 import { InboxCard } from "./InboxCard";
 
@@ -98,6 +99,7 @@ export function InboxView({
           Run self-test
         </button>
       </div>
+      <SuggestedDecisions repoFull={repoFull} onChanged={() => setReloadKey((k) => k + 1)} />
       <p className="mt-1 text-[12px] text-slate-400">
         Decisions, blocked work, issues ready to queue, approvals and factory health in one list, oldest first. Select several to act on them at
         once. A daily digest goes to your alert channel.

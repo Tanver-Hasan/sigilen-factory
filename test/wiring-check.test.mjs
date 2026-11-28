@@ -1,0 +1,39 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { addedExports, findUnwiredExports } from "../src/wiring-check.mjs";
+
+test("wiring check (#1161): a new export used only by tests is flagged; one with a production caller is not", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vf-wire-"));
+  const git = (...a) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...a], { cwd: dir, stdio: "pipe" }).toString();
+  try {
+    git("init", "-q");
+    fs.mkdirSync(path.join(dir, "packages/server/src/lib"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "packages/server/src/lib/request-units.ts"), "export function recordRequestUnits() {}\nexport const meterName = 'ru';\n");
+    fs.writeFileSync(path.join(dir, "packages/server/src/lib/request-units.test.ts"), "import { recordRequestUnits } from './request-units';\nrecordRequestUnits();\n");
+    fs.writeFileSync(path.join(dir, "packages/server/src/dispatch.ts"), "import { meterName } from './lib/request-units';\nexport const x = meterName;\n");
+    const diff = [
+      "+++ b/packages/server/src/lib/request-units.ts",
+      "+export function recordRequestUnits() {}",
+      "+export const meterName = 'ru';",
+      "+++ b/packages/server/src/lib/request-units.test.ts",
+      "+export function helperOnlyInTests() {}",
+      "+++ b/packages/server/src/index.ts",
+      "+export function publicApi() {}",
+    ].join("\n");
+    assert.deepEqual(addedExports(diff).map((a) => a.name), ["recordRequestUnits", "meterName"], "tests and package entry points are not checked");
+    const findings = await findUnwiredExports({ worktreePath: dir, diff });
+    assert.deepEqual(findings.map((f) => f.name), ["recordRequestUnits"]);
+    assert.match(findings[0].detail, /nothing outside tests uses it/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("wiring check never blocks when it cannot search (not a git checkout)", async () => {
+  const findings = await findUnwiredExports({ worktreePath: "/nonexistent/worktree", diff: "+++ b/packages/server/src/token.ts\n+export const x = 1;\n" });
+  assert.deepEqual(findings, []);
+});

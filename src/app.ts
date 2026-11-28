@@ -56,7 +56,8 @@ import { mergeAnyway } from "./merge-override.mjs";
 import { registerOps } from "./ops-routes.ts";
 import { isOn } from "./switches.mjs";
 import { startAppIdentity } from "./github-app.mjs";
-import { bootDurable, durableEnabled, ensureAfterMergeWorkflow, ensureDecisionWorkflow, mountDurableRoutes, resolveDecision, runIssueDurably } from "./durable.ts";
+import { bootDurable, durableEnabled, ensureAfterMergeWorkflow, ensureDecisionWorkflow, mountDurableAdminRoutes, mountDurableRoutes, resolveDecision, runIssueDurably } from "./durable.ts";
+import { durableWanted } from "./durable-flag.mjs";
 import { setDurableIssueRunner } from "./orchestrator.mjs";
 import { mergedAwaitingFollowUp, waitingForOwner } from "./durable-steps.mjs";
 import { setActionSink } from "./github.mjs";
@@ -206,6 +207,22 @@ for (const route of ["/api/issues/*", "/api/inbox/*"]) {
 }
 // Durable workflows (Workflow SDK): the SDK's internal routes, its worker, and one decision run per waiting issue.
 mountDurableRoutes(app);
+mountDurableAdminRoutes(app);
+// Alert once when durable workflows stay unavailable for 15 minutes (pipelines run directly meanwhile).
+let durableOffSince: number | null = null;
+let durableOffAlerted = false;
+new Cron("*/5 * * * *", { protect: true }, () => {
+  if (!durableWanted() || durableEnabled()) {
+    durableOffSince = null;
+    durableOffAlerted = false;
+    return;
+  }
+  durableOffSince ??= Date.now();
+  if (!durableOffAlerted && Date.now() - durableOffSince > 15 * 60_000) {
+    durableOffAlerted = true;
+    void sendFactoryAlert({ event: "durable_unavailable", title: "Durable workflows are unavailable", detail: "The workflow engine has not started for 15 minutes (is workflow-postgres running?). Pipelines are running directly meanwhile." }).catch(() => {});
+  }
+});
 (globalThis as Record<string, unknown>).__vfSharedState = getSharedStateStore();
 
 // Claimed issues run as durable workflow runs once the engine is up (the step calls the pipeline directly, so this
