@@ -966,6 +966,16 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
 
         state.markStage(repoFull, issue.number, "gateAPassedAt");
         await publishEarlyDraft(diffSummary);
+        // Durable pipeline (phase 3): the "Gate A" step ends once Gate A first passes (worktree kept, draft PR open);
+        // the next step resumes at Gate B (resolveResumeStage matches gateADiffHash), so Gate A is never re-run.
+        if (stopAfter === "gate_a_passed" && verifyCycle === 1) {
+          keepWorktree = true;
+          await saveCheckpoint({ worktreePath: wt.worktreePath, issueNumber: issue.number })
+            .then((r) => r.saved && state.upsertItem(repoFull, issue.number, { checkpointSha: r.sha, checkpointAt: new Date().toISOString() }))
+            .catch(() => {});
+          log.info("durable_step_gate_a_passed", {});
+          return { status: "gate_a_passed", issue: issue.number };
+        }
 
         // Gate B: Independent read-only Verifier
         updateIssuePipeline(repoFull, issue.number, {

@@ -14,7 +14,8 @@ import * as wfFlow from "../.well-known/workflow/v1/flow.mjs";
 import * as wfWebhook from "../.well-known/workflow/v1/webhook.mjs";
 import { decisionRunToken, decisionToken, ownerDecisionWorkflow } from "../workflows/owner-decision.ts";
 import { afterMergeRunToken, afterMergeWorkflow } from "../workflows/after-merge.ts";
-import { issuePipelineWorkflow, issueRunToken } from "../workflows/issue-pipeline.ts";
+import { issueRunToken } from "../workflows/issue-pipeline.ts";
+import { issuePipelineWorkflowV2 } from "../workflows/issue-pipeline-v2.ts";
 import { prPilotRunToken, prPilotWorkflow, prWakeToken } from "../workflows/pr-pilot.ts";
 import { durableSelfTestWorkflow } from "../workflows/selftest.ts";
 import { deployWakeToken } from "../workflows/after-merge.ts";
@@ -192,7 +193,7 @@ export async function runIssueDurably(args: { config: { runtime: Record<string, 
   shared?.upsertItem(repo, args.issue.number, { durableIssueRun: true });
   let owned = true;
   try {
-    const run = await start(issuePipelineWorkflow, [{ repo, issue: args.issue.number, epic: args.epic?.number ?? null, runtime }], { experimental_hook: { token: issueRunToken(repo, args.issue.number) } } as never);
+    const run = await start(issuePipelineWorkflowV2, [{ repo, issue: args.issue.number, epic: args.epic?.number ?? null, runtime }], { experimental_hook: { token: issueRunToken(repo, args.issue.number) } } as never);
     return (await (run as unknown as { returnValue: Promise<Record<string, unknown>> }).returnValue) ?? { status: "unknown", issue: args.issue.number };
   } catch (err) {
     if (/HookConflict|conflict|already/i.test(`${(err as Error)?.name} ${(err as Error)?.message}`)) {

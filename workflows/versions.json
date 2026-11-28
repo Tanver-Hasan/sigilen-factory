@@ -3,6 +3,10 @@
     "structure": "workflow:afterMergeWorkflow step:followUpOnce step:afterDeployDueAt step:runAfterDeployChecks step:reportStuck",
     "fingerprint": "c214665ec97a"
   },
+  "issue-pipeline-v2.ts": {
+    "structure": "workflow:issuePipelineWorkflowV2 step:implementStepV2 step:gateAStepV2 step:verifyAndPublishStepV2",
+    "fingerprint": "a00a9ea1b09b"
+  },
   "issue-pipeline.ts": {
     "structure": "workflow:issuePipelineWorkflow step:implementStep step:verifyAndPublishStep",
     "fingerprint": "c4979efbb6f4"

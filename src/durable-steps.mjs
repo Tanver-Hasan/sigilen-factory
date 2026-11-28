@@ -119,7 +119,7 @@ export async function reportAfterMergeStuck(input, stage) {
 /** The whole existing pipeline for one issue, with the scheduler's CLI choice; returns its (serializable) result. */
 /** @param {{ repo: string, issue: number, epic: number | null, runtime?: Record<string, string> }} input @param {{ stopAfter?: string | null }} [opts] */
 export async function runIssuePipelineStep(input, { stopAfter = null } = {}) {
-  return asStep(stopAfter === "implemented" ? "implement" : "verify and publish", input, () => _runIssuePipelineStep(input, { stopAfter }));
+  return asStep(stopAfter === "implemented" ? "implement" : stopAfter === "gate_a_passed" ? "gate A" : "verify and publish", input, () => _runIssuePipelineStep(input, { stopAfter }));
 }
 /** @param {{ repo: string, issue: number, epic: number | null, runtime?: Record<string, string> }} input @param {{ stopAfter?: string | null }} [opts] */
 async function _runIssuePipelineStep(input, { stopAfter = null } = {}) {
