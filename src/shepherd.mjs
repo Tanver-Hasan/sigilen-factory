@@ -19,6 +19,8 @@ import { LessonsAndEvalsStore } from "./lessons.mjs";
 import {
   closePullRequest,
   commentOnIssue,
+  closeIssue,
+  fetchOpenIssues,
   rerunFailedRuns,
   fetchIssueStates,
   setCommitStatus,
@@ -1359,6 +1361,7 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
         });
         state.markStage(repoFull, issueNumber, "mergedAt");
         recordMergeOutcome(state, repoFull, issueNumber, new Date().toISOString());
+        await closeSameTitleDuplicates({ repoConfig, issueNumber, prNumber: pr.number, title: state.getItem(repoFull, issueNumber)?.title || pr.title || "" }).catch(() => {});
       }
       logger.info("shepherd_pr_auto_merged", { repo: repoFull, pr: pr.number, issue: issueNumber });
       outcomes.push({ pr: pr.number, issue: issueNumber, action: "auto_merged" });
@@ -1407,6 +1410,7 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
         state.upsertItem(repoFull, item.issueNumber, { stage: "merged", mergedAt });
         state.markStage(repoFull, item.issueNumber, "mergedAt", mergedAt);
         recordMergeOutcome(state, repoFull, item.issueNumber, mergedAt);
+        await closeSameTitleDuplicates({ repoConfig, issueNumber: item.issueNumber, prNumber: item.prNumber, title: item.title || "" }).catch(() => {});
         item.stage = "merged";
         item.mergedAt = mergedAt;
       } else if (pr?.state === "CLOSED") {
@@ -1808,4 +1812,19 @@ function recordFlaky(config, repoFull, entry) {
   }
   data[repoFull] = [...(data[repoFull] || []), { ...entry, at: new Date().toISOString() }].slice(-50);
   fs.writeFileSync(file, JSON.stringify(data, null, 2));
+}
+
+/**
+ * A merged PR implements its issue; open issues with exactly the same title are the same work (e.g. "[Scale]"
+ * copies on an epic): close them with a link, so the original is not left blocked or rebuilt.
+ */
+export async function closeSameTitleDuplicates({ repoConfig, issueNumber, prNumber, title, fetchOpen = fetchOpenIssues, close = closeIssue }) {
+  const norm = (t) => String(t || "").trim().toLowerCase().replace(/\s+/g, " ");
+  if (!norm(title) || !prNumber) return [];
+  const open = await fetchOpen(repoConfig.owner, repoConfig.name, 500).catch(() => []);
+  const dups = open.filter((i) => i.number !== issueNumber && norm(i.title) === norm(title));
+  for (const d of dups) {
+    await close(repoConfig.owner, repoConfig.name, d.number, `Implemented by PR #${prNumber} (for #${issueNumber}), which has the same title: closing this duplicate. Reopen it if it is different work.`).catch(() => {});
+  }
+  return dups.map((d) => d.number);
 }

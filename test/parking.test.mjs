@@ -90,3 +90,55 @@ test("decision help: the issue context and the AI suggestion are shaped for the 
   assert.deepEqual(s, { summary: "Caps traffic.", recommendation: "defer", reason: "Owner said no.", suggestedInstructions: "", questions: ["Which plan?"] });
   assert.equal(parseSuggestion({ recommendation: "ship it" }).recommendation, "discuss", "unknown recommendations fall back to discuss");
 });
+
+test("a merged PR closes open issues with the same title (copies on an epic)", async () => {
+  const { closeSameTitleDuplicates } = await import("../src/shepherd.mjs");
+  const closed = [];
+  const res = await closeSameTitleDuplicates({
+    repoConfig: { owner: "o", name: "r" },
+    issueNumber: 1229,
+    prNumber: 1262,
+    title: "[Scale] Fan out hourly fleet sweeps per tenant (purge 500/run, rotation 1,000/run)",
+    fetchOpen: async () => [
+      { number: 1133, title: "[Scale]  Fan out hourly fleet sweeps per tenant (purge 500/run, rotation 1,000/run) " },
+      { number: 1229, title: "[Scale] Fan out hourly fleet sweeps per tenant (purge 500/run, rotation 1,000/run)" },
+      { number: 1300, title: "[Scale] Something else" },
+    ],
+    close: async (_o, _n, num, comment) => closed.push([num, comment]),
+  });
+  assert.deepEqual(res, [1133]);
+  assert.match(closed[0][1], /Implemented by PR #1262 \(for #1229\)/);
+});
+
+test("the coordinator asks for the tooling label before building work that needs protected CI files", async () => {
+  const { coordinateQueue } = await import("../src/coordinator.mjs");
+  const { StateStore } = await import("../src/state.mjs");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vf-tool-"));
+  const state = new StateStore(path.join(dir, "state.json"));
+  const calls = [];
+  try {
+    const queued = [{ number: 1133, title: "[Scale] Fan out sweeps", body: "Use a queue", labels: [{ name: "factory:queued" }], updatedAt: "x" }];
+    const gh = {
+      fetchOpenIssuesByLabel: async (_o, _n, label) => (label === "factory:queued" ? queued : []),
+      fetchIssueComments: async () => [],
+      fetchIssueStates: async () => new Map(),
+      editIssueLabels: async (_o, _n, num, change) => calls.push(["labels", num, change]),
+      commentOnIssue: async (_o, _n, num, body) => calls.push(["comment", num, body]),
+      createIssue: async () => null,
+      fetchIssueForUpdate: async () => null,
+      editIssueBody: async () => {},
+      closeIssue: async () => {},
+    };
+    const agent = async ({ prompt }) => {
+      assert.match(prompt, /protected_files/);
+      return { ok: true, stdout: '```json\n{"issues":[{"number":1133,"ready":true,"protected_files":["scripts/ci-ensure-queues.mjs"],"notes":"A new queue consumer must be registered."}]}\n```' };
+    };
+    const run = await coordinateQueue({ config: { labels: LABELS, runtime: { stateFile: path.join(dir, "state.json"), reposDir: dir } }, repoConfig: { owner: "o", name: "r", defaultBranch: "main" }, state, agent, gh, mainWorktree: async () => ({ path: dir, basePath: dir, sha: "b".repeat(40) }), mainSha: async () => "" });
+    assert.equal(run.decisions, 1);
+    assert.ok(calls.some((c) => c[0] === "labels" && c[1] === 1133 && c[2].add.includes("needs-owner-approval")));
+    assert.ok(calls.some((c) => c[0] === "comment" && /needs the `tooling` label/.test(c[2]) && /ci-ensure-queues\.mjs/.test(c[2])));
+  } finally {
+    state.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

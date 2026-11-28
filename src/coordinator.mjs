@@ -130,7 +130,7 @@ export async function coordinateQueue({ config, repoConfig, state, logger = null
     run.proposals = (run.proposals || 0) + 1;
   }
   const openTitles = queued.map((i) => `- #${i.number} — ${i.title}`).slice(0, 150).join("\n");
-  const prompt = renderPrompt("coordinator", {
+  const prompt = renderPrompt("coordinator", { PROTECTED_PATHS: (repoConfig.forbiddenGatePaths || []).join(", ") || "none extra",
     REPO: repoFull,
     BRANCH: repoConfig.defaultBranch || "main",
     MAIN_SHA: main.sha.slice(0, 9),
@@ -143,6 +143,17 @@ export async function coordinateQueue({ config, repoConfig, state, logger = null
   for (const issue of candidates) {
     const v = verdicts.get(issue.number);
     if (!v) continue;
+    // Needs protected CI/config files (e.g. registering a queue in scripts/ci-ensure-queues.mjs): without the
+    // ci/tooling label Gate A would block or revert it, so ask the owner for the label before building.
+    const protectedFiles = (Array.isArray(v.protected_files) ? v.protected_files : []).map(String).filter(Boolean).slice(0, 5);
+    const issueLabelNames = (issue.labels || []).map((l) => (typeof l === "string" ? l : l.name));
+    if (protectedFiles.length && !issueLabelNames.some((l) => l === "ci" || l === "tooling")) {
+      await api.editIssueLabels(repoConfig.owner, repoConfig.name, issue.number, { add: [labels.needsApproval] }).catch(() => {});
+      await api.commentOnIssue(repoConfig.owner, repoConfig.name, issue.number, `### Coordinator: needs the \`tooling\` label before building\n\nThis work has to change protected CI/config files: ${protectedFiles.map((f) => `\`${f}\``).join(", ")}. ${String(v.notes || "").slice(0, 400)}\n\nAdd the \`tooling\` label to allow it (then approve), or tell the factory how to proceed without those files.`).catch(() => {});
+      store.data.issues[`${repoFull}#${issue.number}`] = { repo: repoFull, number: issue.number, ready: false, needsDecision: "tooling label", analyzedAt: new Date().toISOString(), mainSha: main.sha };
+      run.decisions++;
+      continue;
+    }
     // Too large for one reviewable PR: split into parts (queued); the original becomes their epic.
     const parts = (Array.isArray(v.split) ? v.split : []).filter((p) => p?.title).slice(0, 5);
     if (parts.length >= 2) {
@@ -229,7 +240,7 @@ export async function coordinateQueue({ config, repoConfig, state, logger = null
     if (batch.length) {
       const tres = await agent({
         config, state, logger, role: "verifier", tier: "fast", readOnly: true, worktreePath: main.path, baseRepoPath: main.basePath,
-        prompt: renderPrompt("coordinator", { REPO: repoFull, BRANCH: repoConfig.defaultBranch || "main", MAIN_SHA: main.sha.slice(0, 9), ISSUES: batch.map((i) => `### #${i.number}: ${i.title}\n${String(i.body || "").slice(0, 2500)}`).join("\n\n"), OPEN_ISSUES: open.map((i) => `- #${i.number} — ${i.title}`).slice(0, 150).join("\n") }),
+        prompt: renderPrompt("coordinator", { PROTECTED_PATHS: (repoConfig.forbiddenGatePaths || []).join(", ") || "none extra", REPO: repoFull, BRANCH: repoConfig.defaultBranch || "main", MAIN_SHA: main.sha.slice(0, 9), ISSUES: batch.map((i) => `### #${i.number}: ${i.title}\n${String(i.body || "").slice(0, 2500)}`).join("\n\n"), OPEN_ISSUES: open.map((i) => `- #${i.number} — ${i.title}`).slice(0, 150).join("\n") }),
       });
       if (tres.ok) {
         const tv = new Map((extractFinalJson(tres.stdout)?.issues || []).map((x) => [Number(x.number), x]));
