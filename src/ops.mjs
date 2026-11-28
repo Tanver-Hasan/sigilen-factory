@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { runCmd } from "./exec.mjs";
+import { gitAuthArgs } from "./worktree.mjs";
 
 const ACTIVE_PHASES = new Set(["implementing", "gate_a", "bugbot", "gate_b", "creating_pr"]);
 
@@ -101,7 +102,8 @@ export async function runSelfTest({ repoConfig, queuedLabel, clis = [], run = ru
   };
   await check("github", () => ok("gh", ["api", `repos/${repoConfig.owner}/${repoConfig.name}`, "--jq", ".full_name"]));
   if (fetchQueue) await check("queue", async () => `${(await fetchQueue(repoConfig.owner, repoConfig.name, queuedLabel)).length} queued`);
-  await check("git", () => ok("git", ["ls-remote", "--heads", `https://github.com/${repoConfig.owner}/${repoConfig.name}.git`, repoConfig.defaultBranch || "main"]));
+  // Same credentials as the pipelines (gh's credential helper): a private repo otherwise prompts for a username and fails.
+  await check("git", () => ok("git", [...gitAuthArgs(), "ls-remote", "--heads", `https://github.com/${repoConfig.owner}/${repoConfig.name}.git`, repoConfig.defaultBranch || "main"]));
   for (const cli of clis) await check(`cli:${cli}`, () => ok(cli, ["--version"]));
   // Docker mode: the agents run inside the worker image, so check the CLIs there.
   if (workerImage && imageClis.length) {

@@ -101,3 +101,19 @@ test("eval routing: a driver scoring far below the best is not picked first, but
   assert.ok(assignments.every((a) => a.primary !== "claude"), JSON.stringify(assignments));
   assert.ok(assignments.some((a) => a.failover.split(",").includes("claude")));
 });
+
+test("self-test: the git check uses the same GitHub credentials as the pipelines (private repos)", async () => {
+  const { runSelfTest } = await import("../src/ops.mjs");
+  const prev = process.env.GH_TOKEN;
+  process.env.GH_TOKEN = "test-token";
+  const calls = [];
+  try {
+    const res = await runSelfTest({ repoConfig: { owner: "o", name: "r", defaultBranch: "main" }, queuedLabel: "q", run: async (cmd, args) => (calls.push([cmd, ...args]), { code: 0, stdout: "ok\n", stderr: "" }) });
+    const git = calls.find((c) => c[0] === "git");
+    assert.ok(git.includes("credential.helper=!gh auth git-credential"), JSON.stringify(git));
+    assert.equal(res.checks.find((c) => c.name === "git")?.ok, true);
+  } finally {
+    if (prev === undefined) delete process.env.GH_TOKEN;
+    else process.env.GH_TOKEN = prev;
+  }
+});
