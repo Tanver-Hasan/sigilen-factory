@@ -99,7 +99,7 @@ export async function runSelfTest({ repoConfig, queuedLabel, clis = [], run = ru
     if (res.code !== 0) throw new Error((res.stderr || res.stdout || `exit ${res.code}`).trim().slice(0, 240));
     return (res.stdout || "").trim().split("\n")[0];
   };
-  await check("github", () => ok("gh", ["api", "user", "--jq", ".login"]));
+  await check("github", () => ok("gh", ["api", `repos/${repoConfig.owner}/${repoConfig.name}`, "--jq", ".full_name"]));
   if (fetchQueue) await check("queue", async () => `${(await fetchQueue(repoConfig.owner, repoConfig.name, queuedLabel)).length} queued`);
   await check("git", () => ok("git", ["ls-remote", "--heads", `https://github.com/${repoConfig.owner}/${repoConfig.name}.git`, repoConfig.defaultBranch || "main"]));
   for (const cli of clis) await check(`cli:${cli}`, () => ok(cli, ["--version"]));
@@ -151,9 +151,11 @@ export function backupState(stateDir, { keep = 14, today = new Date().toISOStrin
 export async function checkCredentials({ run = runCmd, fetchImpl = fetch, env = process.env, now = Date.now(), warnDays = 7 } = {}) {
   const warnings = [];
   const soon = (iso) => Number.isFinite(Date.parse(iso)) && Date.parse(iso) - now < warnDays * 86_400_000;
-  const gh = await run("gh", ["api", "-i", "user"], { timeoutMs: 30_000 }).catch(() => ({ code: 1, stdout: "" }));
-  if (gh.code !== 0) warnings.push({ name: "github", detail: "GitHub CLI is not signed in or the token was rejected" });
-  else {
+  // A GitHub App token is renewed every 45 minutes by the factory: only check that it is accepted.
+  const appIdentity = env.FACTORY_IDENTITY === "app";
+  const gh = await run("gh", appIdentity ? ["api", "-i", "rate_limit"] : ["api", "-i", "user"], { timeoutMs: 30_000 }).catch(() => ({ code: 1, stdout: "" }));
+  if (gh.code !== 0) warnings.push({ name: "github", detail: appIdentity ? "The GitHub App token was rejected (check the app's installation and permissions)" : "GitHub CLI is not signed in or the token was rejected" });
+  else if (!appIdentity) {
     const exp = /github-authentication-token-expiration:\s*([^\r\n]+)/i.exec(gh.stdout || "")?.[1];
     if (exp && soon(exp)) warnings.push({ name: "github", detail: `GitHub token expires ${exp.trim()}` });
   }

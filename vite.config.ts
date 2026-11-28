@@ -1,8 +1,10 @@
 import { flue } from "@flue/vite";
+import { workflowTransformPlugin } from "@workflow/rollup";
 import { defineConfig } from "vite";
 
 export default defineConfig({
-  plugins: [flue()],
+  // workflowTransformPlugin: gives app code the IDs of the durable workflows it starts (workflows/*.ts).
+  plugins: [flue(), workflowTransformPlugin()],
   build: {
     rollupOptions: {
       onwarn(warning, warn) {

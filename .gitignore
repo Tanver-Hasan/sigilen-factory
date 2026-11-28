@@ -9,3 +9,6 @@ dist/
 k8s/secret.yaml
 *.log
 .DS_Store
+.well-known/workflow/
+.workflow-data/
+/.swc

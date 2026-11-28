@@ -35,6 +35,8 @@ COPY rules ./rules
 COPY skills ./skills
 COPY web ./web
 COPY src ./src
+# Durable workflows (Workflow SDK): compiled by `workflow build` during `npm run build`.
+COPY workflows ./workflows
 
 RUN npm run build
 

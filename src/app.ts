@@ -55,6 +55,8 @@ import { mergeAnyway } from "./merge-override.mjs";
 import { registerOps } from "./ops-routes.ts";
 import { isOn } from "./switches.mjs";
 import { startAppIdentity } from "./github-app.mjs";
+import { bootDurable, durableEnabled, ensureDecisionWorkflow, mountDurableRoutes, resolveDecision } from "./durable.ts";
+import { waitingForOwner } from "./durable-steps.mjs";
 import { setActionSink } from "./github.mjs";
 import { setIssueLogSink } from "./logger.mjs";
 import { sendFactoryAlert } from "./alerts.mjs";
@@ -181,14 +183,40 @@ setIssueLogSink((record: Record<string, any>) => {
   const repo = record.repo || `${getRepoConfig(loadConfig(), getFocusTarget().repo).owner}/${getRepoConfig(loadConfig(), getFocusTarget().repo).name}`;
   getSharedStateStore().recordEvent(repo, Number(record.issue), "log", { level: record.level, event: record.event, driver: record.driver, reason: record.reason, error: record.error });
 });
-// Owner actions (approve, close, defer, merge anyway, decide, bulk) change what waits in "Needs you": re-read it.
+// Owner actions (approve, close, defer, merge anyway, decide, bulk) change what waits in "Needs you": re-read it,
+// and end the issue's durable decision run (when durable workflows are on).
 let invalidateInboxRef: () => void = () => {};
 for (const route of ["/api/issues/*", "/api/inbox/*"]) {
   app.use(route, async (c, next) => {
     await next();
-    if (c.req.method === "POST") invalidateInboxRef();
+    if (c.req.method !== "POST") return;
+    invalidateInboxRef();
+    if (!durableEnabled() || c.res.status >= 400) return;
+    const m = c.req.path.match(/^\/api\/(?:issues|inbox)\/(\d+)\/([a-z-]+)$/);
+    const rc = getRepoConfig(loadConfig(), getFocusTarget().repo);
+    const repoFull = `${rc.owner}/${rc.name}`;
+    if (m && m[2] !== "discuss" && m[2] !== "suggest") void resolveDecision(repoFull, Number(m[1]), m[2]);
+    if (c.req.path === "/api/inbox/bulk") {
+      const body = (await c.req.json().catch(() => ({}))) as { issues?: number[]; action?: string };
+      for (const n of body.issues || []) void resolveDecision(repoFull, Number(n), String(body.action || "bulk"));
+    }
   });
 }
+// Durable workflows (Workflow SDK): the SDK's internal routes, its worker, and one decision run per waiting issue.
+mountDurableRoutes(app);
+void bootDurable(logger).catch((err) => logger.warn("durable_boot_failed", { error: err instanceof Error ? err.message : String(err) }));
+async function syncDecisionRuns() {
+  if (!durableEnabled()) return { started: 0 };
+  const rc = getRepoConfig(loadConfig(), getFocusTarget().repo);
+  const repoFull = `${rc.owner}/${rc.name}`;
+  let started = 0;
+  for (const it of waitingForOwner(getSharedStateStore().listItems?.() || [], repoFull)) {
+    if (await ensureDecisionWorkflow(repoFull, it.issueNumber, String(it.title || "")).catch(() => false)) started++;
+  }
+  return { started };
+}
+new Cron(process.env.FACTORY_DURABLE_SYNC_SCHEDULE || "*/10 * * * *", { protect: true }, () => void syncDecisionRuns().catch(() => {}));
+app.post("/api/durable/decisions/sync", async (c) => c.json({ enabled: durableEnabled(), ...(await syncDecisionRuns()) }));
 let shuttingDown = false;
 
 // Cap request bodies before anything reads them (the webhook is internet-facing and is read in full

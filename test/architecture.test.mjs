@@ -83,3 +83,15 @@ test("the event log keeps every stage change and factory action, and survives a 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("bot identity: works from the Client ID alone, finding the installation for the repo", async () => {
+  const { privateKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const pem = privateKey.export({ type: "pkcs1", format: "pem" }).toString();
+  const urls = [];
+  const fetchImpl = async (url) => (urls.push(url), url.endsWith("/installation") ? { ok: true, json: async () => ({ id: 777 }) } : { ok: true, json: async () => ({ token: "ghs_y", expires_at: "x" }) });
+  const t = await mintInstallationToken({ appId: "Iv23liy09xp0OTGA5Fyu", privateKey: pem, installationId: "", repo: "Tanver-Hasan/VerifyX", fetchImpl });
+  assert.equal(t.token, "ghs_y");
+  assert.deepEqual(urls, ["https://api.github.com/repos/Tanver-Hasan/VerifyX/installation", "https://api.github.com/app/installations/777/access_tokens"]);
+  const jwt = appJwt("Iv23liy09xp0OTGA5Fyu", pem);
+  assert.equal(JSON.parse(Buffer.from(jwt.split(".")[1], "base64url").toString()).iss, "Iv23liy09xp0OTGA5Fyu");
+});

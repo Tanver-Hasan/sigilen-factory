@@ -243,6 +243,16 @@ Set a **read-only** Cloudflare token (`CLOUDFLARE_READONLY_API_TOKEN` + `CLOUDFL
   ready ones in "Needs you" to queue in bulk; nothing changes on GitHub until you queue them.
 - **Weekly report** (`FACTORY_WEEKLY_REPORT_SCHEDULE`, Mondays 08:00; `GET /api/report/weekly`): PRs merged,
   first-try success, median claim-to-merge time, and what blocks work now.
+- **Durable workflows (Vercel Workflow SDK, no Nitro)**: workflows live in `workflows/*.ts` (`"use workflow"`,
+  `"use step"`). `npm run build` runs the SDK's standalone `workflow build` (it generates
+  `.well-known/workflow/v1/flow.mjs` and `webhook.mjs`), then Vite with `@workflow/rollup`'s transform; the Hono app
+  mounts those handlers (`src/durable.ts`). The routes have no authentication of their own, so requests that came
+  through the tunnel or a proxy are refused. Production uses the Postgres World: `docker compose --profile workflows
+  up -d`, then `FACTORY_DURABLE_WORKFLOWS=true`, `WORKFLOW_TARGET_WORLD=@workflow/world-postgres` and
+  `WORKFLOW_POSTGRES_URL` (tables are created at boot; the worker starts with the server). Inspect runs with
+  `npm run workflow:web`. First workflow: **owner decisions** — every issue waiting for you gets one durable run (a
+  second start is refused), reminders are recorded after 1, 3 and 7 days (7 days also alerts), and the run ends when
+  you act in Mission Control; it survives restarts and deploys. Next: the after-merge flow and the issue pipeline.
 - **Architecture**:
   - *Factory identity*: with a GitHub App configured (`FACTORY_GITHUB_APP_*`), installation tokens are minted and
     refreshed every 45 minutes and every gh/git call acts as the app (`<app>[bot]`), so branch rules can keep it off

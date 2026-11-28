@@ -1,4 +1,18 @@
 services:
+  # Durable workflows (opt-in): docker compose --profile workflows up -d, then in .env set
+  # FACTORY_DURABLE_WORKFLOWS=true, WORKFLOW_TARGET_WORLD=@workflow/world-postgres and
+  # WORKFLOW_POSTGRES_URL=postgres://world:<WORKFLOW_DB_PASSWORD>@workflow-postgres:5432/world
+  workflow-postgres:
+    profiles: ["workflows"]
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: world
+      POSTGRES_PASSWORD: ${WORKFLOW_DB_PASSWORD:-world}
+      POSTGRES_DB: world
+    volumes:
+      - verifyx-factory-workflow-db:/var/lib/postgresql
+
   # Opt-in egress allowlist for workers: docker compose --profile egress up -d, then set
   # FACTORY_WORKER_NETWORK=factory-egress and FACTORY_EGRESS_PROXY=http://egress-proxy:8888 in .env.
   egress-proxy:
@@ -77,6 +91,7 @@ services:
     restart: unless-stopped
 
 volumes:
+  verifyx-factory-workflow-db:
   verifyx-factory-repos:
     name: verifyx-factory-repos
   verifyx-factory-pnpm-store:

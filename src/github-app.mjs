@@ -15,10 +15,25 @@ export function appJwt(appId, privateKeyPem, now = Math.floor(Date.now() / 1000)
   return `${head}.${body}.${sig}`;
 }
 
-export async function mintInstallationToken({ appId, privateKey, installationId, fetchImpl = fetch }) {
-  const res = await fetchImpl(`https://api.github.com/app/installations/${installationId}/access_tokens`, {
+const appHeaders = (jwt) => ({ authorization: `Bearer ${jwt}`, accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28" });
+
+/** The installation for a repo (owner/name), or the app's first installation when no repo is given. */
+export async function findInstallationId({ appId, privateKey, repo = "", fetchImpl = fetch }) {
+  const jwt = appJwt(appId, privateKey);
+  const url = repo ? `https://api.github.com/repos/${repo}/installation` : "https://api.github.com/app/installations";
+  const res = await fetchImpl(url, { headers: appHeaders(jwt), signal: AbortSignal.timeout(15_000) });
+  if (!res.ok) throw new Error(`GitHub App installation lookup${repo ? ` for ${repo}` : ""}: HTTP ${res.status} (is the app installed there?)`);
+  const json = await res.json();
+  const id = Array.isArray(json) ? json[0]?.id : json?.id;
+  if (!id) throw new Error("GitHub App has no installation; install it on the repository first");
+  return String(id);
+}
+
+export async function mintInstallationToken({ appId, privateKey, installationId, repo = "", fetchImpl = fetch }) {
+  const id = installationId || (await findInstallationId({ appId, privateKey, repo, fetchImpl }));
+  const res = await fetchImpl(`https://api.github.com/app/installations/${id}/access_tokens`, {
     method: "POST",
-    headers: { authorization: `Bearer ${appJwt(appId, privateKey)}`, accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28" },
+    headers: appHeaders(appJwt(appId, privateKey)),
     signal: AbortSignal.timeout(15_000),
   });
   if (!res.ok) throw new Error(`GitHub App installation token: HTTP ${res.status}`);
@@ -26,11 +41,15 @@ export async function mintInstallationToken({ appId, privateKey, installationId,
   return { token: json.token, expiresAt: json.expires_at };
 }
 
-/** Configured from FACTORY_GITHUB_APP_ID, FACTORY_GITHUB_APP_INSTALLATION_ID and the private key (inline or file). */
+/**
+ * Configured from the app's Client ID (preferred by GitHub) or App ID, its private key (inline or file), and
+ * optionally the installation ID (otherwise looked up for FACTORY_GITHUB_APP_REPO, or the app's first installation).
+ */
 export function appConfigFromEnv(env = process.env) {
   const key = env.FACTORY_GITHUB_APP_PRIVATE_KEY || (env.FACTORY_GITHUB_APP_PRIVATE_KEY_FILE && fs.existsSync(env.FACTORY_GITHUB_APP_PRIVATE_KEY_FILE) ? fs.readFileSync(env.FACTORY_GITHUB_APP_PRIVATE_KEY_FILE, "utf8") : "");
-  if (!env.FACTORY_GITHUB_APP_ID || !env.FACTORY_GITHUB_APP_INSTALLATION_ID || !key) return null;
-  return { appId: env.FACTORY_GITHUB_APP_ID, installationId: env.FACTORY_GITHUB_APP_INSTALLATION_ID, privateKey: key.replace(/\\n/g, "\n") };
+  const issuer = env.FACTORY_GITHUB_APP_CLIENT_ID || env.FACTORY_GITHUB_APP_ID;
+  if (!issuer || !key) return null;
+  return { appId: issuer, installationId: env.FACTORY_GITHUB_APP_INSTALLATION_ID || "", repo: env.FACTORY_GITHUB_APP_REPO || "", privateKey: key.replace(/\\n/g, "\n") };
 }
 
 /**
