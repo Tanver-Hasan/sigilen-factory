@@ -206,9 +206,14 @@ for (const route of ["/api/issues/*", "/api/inbox/*"]) {
 // Durable workflows (Workflow SDK): the SDK's internal routes, its worker, and one decision run per waiting issue.
 mountDurableRoutes(app);
 (globalThis as Record<string, unknown>).__vfSharedState = getSharedStateStore();
-// Claimed issues run as durable workflow runs (the step calls the pipeline directly, so this never recurses).
-if (durableEnabled()) setDurableIssueRunner((args: Parameters<typeof runIssueDurably>[0]) => runIssueDurably(args));
-void bootDurable(logger).catch((err) => logger.warn("durable_boot_failed", { error: err instanceof Error ? err.message : String(err) }));
+
+// Claimed issues run as durable workflow runs once the engine is up (the step calls the pipeline directly, so this
+// never recurses); if it cannot start, pipelines keep running directly.
+void bootDurable(logger)
+  .then((ok) => {
+    if (ok) setDurableIssueRunner((args: Parameters<typeof runIssueDurably>[0]) => runIssueDurably(args));
+  })
+  .catch((err) => logger.warn("durable_boot_failed", { error: err instanceof Error ? err.message : String(err) }));
 async function syncDecisionRuns() {
   if (!durableEnabled()) return { started: 0, afterMerge: 0 };
   const rc = getRepoConfig(loadConfig(), getFocusTarget().repo);

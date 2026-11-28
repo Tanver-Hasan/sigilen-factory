@@ -1,3 +1,4 @@
+import { durableReady } from "./durable-flag.mjs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { renderPrompt } from "./config.mjs";
@@ -152,7 +153,7 @@ export async function runPostDeployChecks({ config, repoConfig, state, item, log
 }
 
 /** Run the checks that are due (a few per pass), for issues deployed at least postDeploy.delayMin ago. */
-export async function runDuePostDeployChecks({ config, repoConfig, state, logger = null, skipDurable = process.env.FACTORY_DURABLE_WORKFLOWS === "true", now = Date.now(), run = runPostDeployChecks, limit = 2 }) {
+export async function runDuePostDeployChecks({ config, repoConfig, state, logger = null, skipDurable = durableReady(), now = Date.now(), run = runPostDeployChecks, limit = 2 }) {
   if (process.env.FACTORY_POST_DEPLOY_CHECKS === "false") return [];
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const due = (state.listItems?.() || [])

@@ -247,9 +247,10 @@ Set a **read-only** Cloudflare token (`CLOUDFLARE_READONLY_API_TOKEN` + `CLOUDFL
   `"use step"`). `npm run build` runs the SDK's standalone `workflow build` (it generates
   `.well-known/workflow/v1/flow.mjs` and `webhook.mjs`), then Vite with `@workflow/rollup`'s transform; the Hono app
   mounts those handlers (`src/durable.ts`). The routes have no authentication of their own, so requests that came
-  through the tunnel or a proxy are refused. Production uses the Postgres World: `docker compose --profile workflows
-  up -d`, then `FACTORY_DURABLE_WORKFLOWS=true`, `WORKFLOW_TARGET_WORLD=@workflow/world-postgres` and
-  `WORKFLOW_POSTGRES_URL` (tables are created at boot; the worker starts with the server). Inspect runs with
+  through the tunnel or a proxy are refused. **On by default**: `docker compose up -d` also starts the Postgres World
+  (`workflow-postgres`, set `WORKFLOW_DB_PASSWORD`); tables are created at boot and the worker starts with the server.
+  If the engine cannot start, pipelines run directly and the log says `durable_unavailable_running_directly`;
+  `FACTORY_DURABLE_WORKFLOWS=false` turns durable workflows off. Inspect runs with
   `npm run workflow:web`. First workflow: **owner decisions** — every issue waiting for you gets one durable run (a
   second start is refused), reminders are recorded after 1, 3 and 7 days (7 days also alerts), and the run ends when
   you act in Mission Control; it survives restarts and deploys. Second workflow: **after merge** — each merged issue
@@ -257,7 +258,7 @@ Set a **read-only** Cloudflare token (`CLOUDFLARE_READONLY_API_TOKEN` + `CLOUDFL
   reruns, remediation issue, canary probes, rollback, verification comment), then sleeps until the after-deploy
   checks are due and runs them; PR Pilot and the after-deploy cron skip issues a durable run owns. It ends on
   deployed, failed, skipped (no deploy ran) or unverified, and alerts after about 12 hours without a result.
-  Third: the **issue pipeline** (phase 1): with durable workflows on, every claimed issue runs as one durable run (one
+  Third: the **issue pipeline** (phase 1): every claimed issue runs as one durable run (one
   per issue), carrying the scheduler's CLI choice; the existing pipeline runs as a single step, so a crash re-runs it
   once and it resumes from its recorded stage and checkpoint. Next phase: one step per stage (implement, Gate A, each
   fix, Gate B, PR) so a restart continues at the exact step.

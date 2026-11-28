@@ -1,4 +1,5 @@
-// Durable workflows (Vercel Workflow SDK, standalone build: no Nitro). Off unless FACTORY_DURABLE_WORKFLOWS=true;
+// Durable workflows (Vercel Workflow SDK, standalone build: no Nitro). On by default (FACTORY_DURABLE_WORKFLOWS=false
+// turns them off); if the engine cannot start, pipelines run directly and the factory says so.
 // production uses the Postgres World (WORKFLOW_TARGET_WORLD=@workflow/world-postgres, WORKFLOW_POSTGRES_URL).
 import { spawnSync } from "node:child_process";
 import type { Hono } from "hono";
@@ -13,11 +14,14 @@ import { issuePipelineWorkflow, issueRunToken } from "../workflows/issue-pipelin
 
 type Log = { info: (e: string, f?: Record<string, unknown>) => void; warn: (e: string, f?: Record<string, unknown>) => void };
 
-export const durableEnabled = () => process.env.FACTORY_DURABLE_WORKFLOWS === "true";
+import { durableReady, durableWanted, setDurableReady } from "./durable-flag.mjs";
+
+export const durableEnabled = () => durableWanted() && durableReady();
 
 /** Create the Postgres World tables (idempotent) and start its worker. */
-export async function bootDurable(logger: Log) {
-  if (!durableEnabled()) return;
+export async function bootDurable(logger: Log): Promise<boolean> {
+  if (!durableWanted()) return false;
+  try {
   if (process.env.WORKFLOW_TARGET_WORLD === "@workflow/world-postgres") {
     // setupDatabase() exits its process when done, so it runs as a child (resolved from the app's node_modules).
     const res = spawnSync(process.execPath, ["--input-type=module", "-e", "const m = await import('@workflow/world-postgres/cli'); await m.setupDatabase();"], {
@@ -32,7 +36,14 @@ export async function bootDurable(logger: Log) {
   const { getWorld } = await import("workflow/runtime");
   const world = await getWorld();
   await (world as { start?: () => Promise<void> }).start?.();
+  setDurableReady(true);
   logger.info("durable_workflows_started", { world: process.env.WORKFLOW_TARGET_WORLD || "local" });
+  return true;
+  } catch (err) {
+    setDurableReady(false);
+    logger.warn("durable_unavailable_running_directly", { error: err instanceof Error ? err.message : String(err) });
+    return false;
+  }
 }
 
 /**

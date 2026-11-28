@@ -1,3 +1,4 @@
+import { durableReady } from "./durable-flag.mjs";
 import { failureSummary, recordFailure, shouldStop } from "./fingerprints.mjs";
 import fs from "node:fs";
 import { finishIssuePipeline } from "./drivers/stream-tracker.mjs";
@@ -1424,7 +1425,7 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger }) {
   }
 
   // 3. Follow up merged PRs (deploy, canary, after-deploy checks); issues owned by a durable after-merge run are skipped.
-  await followUpAfterMerge({ config, repoConfig, state, logger, openPrs, outcomes, skipDurable: process.env.FACTORY_DURABLE_WORKFLOWS === "true" });
+  await followUpAfterMerge({ config, repoConfig, state, logger, openPrs, outcomes, skipDurable: durableReady() });
 
   syncPipelinesWithTrackedItems(state.listItems?.() || []);
   await runDuePostDeployChecks({ config, repoConfig, state, logger }).catch((err) =>
