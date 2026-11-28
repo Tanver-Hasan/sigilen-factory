@@ -385,7 +385,8 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
   async function precomputeSuggestions(limit = 25) {
     let done = 0;
     for (const n of (await waitingIssues()).slice(0, limit)) {
-      const data = await suggestFor(n, false, 6 * 3_600_000).catch(() => null);
+      // Precomputed suggestions last a day (FACTORY_SUGGESTION_TTL_HOURS): each is an agent run on a subscription.
+      const data = await suggestFor(n, false, (Number(process.env.FACTORY_SUGGESTION_TTL_HOURS) || 24) * 3_600_000).catch(() => null);
       if (data && !("cached" in data)) done++;
       if (data) await applyAutoApprovePolicy(n, data as { recommendation?: string; reason?: string }).catch(() => {});
     }

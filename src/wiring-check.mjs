@@ -17,7 +17,8 @@ export function addedExports(diff = "") {
       continue;
     }
     if (!file || !PROD_SOURCE.test(file) || TEST_FILE.test(file) || PUBLIC_ENTRY.test(file)) continue;
-    const m = line.match(/^\+export\s+(?:default\s+)?(?:async\s+)?(?:function\*?|class|const|let)\s+([A-Za-z_$][\w$]*)/);
+    // `export default` is an entry point (a Worker's handler, a page) that the platform calls; nothing imports it.
+    const m = line.match(/^\+export\s+(?:async\s+)?(?:function\*?|class|const|let)\s+([A-Za-z_$][\w$]*)/);
     if (m && !added.some((a) => a.name === m[1])) added.push({ name: m[1], file });
   }
   return added;

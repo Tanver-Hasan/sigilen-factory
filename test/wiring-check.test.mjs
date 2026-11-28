@@ -37,3 +37,7 @@ test("wiring check never blocks when it cannot search (not a git checkout)", asy
   const findings = await findUnwiredExports({ worktreePath: "/nonexistent/worktree", diff: "+++ b/packages/server/src/token.ts\n+export const x = 1;\n" });
   assert.deepEqual(findings, []);
 });
+
+test("wiring check skips `export default` entry points (the platform calls them; nothing imports them)", () => {
+  assert.deepEqual(addedExports("+++ b/packages/server/src/worker.ts\n+export default function handler() {}\n+export default class Entry {}\n"), []);
+});

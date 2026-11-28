@@ -289,7 +289,8 @@ Set a **read-only** Cloudflare token (`CLOUDFLARE_READONLY_API_TOKEN` + `CLOUDFL
     files is rebuilt from main; the old tip is kept as `refs/factory-backup/issue-N`.
   - *Draft reuse*: a retry reopens the draft PR that was closed when the issue blocked.
   - *Suggested decisions*: suggestions for waiting issues are computed every 30 minutes, grouped by recommendation in
-    Needs you with one-click apply per group; a daily digest at 09:00 (`FACTORY_DECISION_DIGEST_CRON`). Opt-in
+    Needs you with one-click apply per group (each precomputed suggestion lasts 24 hours, `FACTORY_SUGGESTION_TTL_HOURS`,
+    since each is an agent run); a daily digest at 09:00 (`FACTORY_DECISION_DIGEST_CRON`). Opt-in
     auto-approve for labels you choose: `FACTORY_AUTO_APPROVE_LABELS=tests,docs`.
   - *Durable runs* panel in Build (list, cancel), an alert when durable workflows stay unavailable for 15 minutes,
     and the workflow database (`pg_dump`) in the daily backup.

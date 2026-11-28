@@ -108,6 +108,11 @@ test("durable PR Pilot: one run per open factory PR; the workflow loops until me
   ];
   assert.deepEqual(openPrsAwaitingPilot(items, "o/r").map((i) => i.prNumber), [11, 12]);
   const src = fs.readFileSync(new URL("../workflows/pr-pilot.ts", import.meta.url), "utf8");
-  assert.match(src, /if \(state !== "open"\) return \{ state \}/);
+  assert.match(src, /if \(state !== "open"\) \{[\s\S]*?return \{ state \};/);
   assert.match(src, /sleep\("5m"\)/);
+});
+
+test("durable PR Pilot hands the PR back to the regular pass whenever its run ends", () => {
+  const src = fs.readFileSync(new URL("../workflows/pr-pilot.ts", import.meta.url), "utf8");
+  assert.equal((src.match(/await release\(input\)/g) || []).length, 2, "released on merge/close and when giving up");
 });

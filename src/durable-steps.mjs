@@ -122,3 +122,8 @@ export async function pilotPrOnce(input) {
   const pr = await fetchPrDetails(repoConfig.owner, repoConfig.name, input.pr).catch(() => null);
   return pr?.state === "MERGED" ? "merged" : pr?.state === "CLOSED" ? "closed" : "open";
 }
+
+/** The durable PR Pilot run ended: the PR is no longer owned by it. */
+export async function releasePrPilot(input) {
+  await withStore((s) => s.upsertItem(input.repo, input.issue, { durablePrPilot: false }));
+}

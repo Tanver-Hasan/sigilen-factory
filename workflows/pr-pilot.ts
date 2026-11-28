@@ -18,10 +18,21 @@ export async function prPilotWorkflow(input: PrPilotInput) {
   "use workflow";
   for (let i = 0; i < 2016; i++) {
     const state = await pilotOnce(input);
-    if (state !== "open") return { state };
+    if (state !== "open") {
+      await release(input);
+      return { state };
+    }
     await sleep("5m");
   }
+  // Hand the PR back to the regular pass (otherwise it would stay marked as owned by a durable run).
+  await release(input);
   return { state: "open", gaveUp: true };
+}
+
+async function release(input: PrPilotInput) {
+  "use step";
+  const { releasePrPilot } = await import("../src/durable-steps.mjs");
+  await releasePrPilot(input);
 }
 
 async function pilotOnce(input: PrPilotInput): Promise<string> {
