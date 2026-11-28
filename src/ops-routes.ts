@@ -12,6 +12,7 @@ import { listAttempts } from "./evals.mjs";
 import { closeIssue, closePullRequest, commentOnIssue, editIssueLabels, fetchIssueComments, fetchOpenIssues, fetchOpenIssuesByLabel, fetchPrDetails, fetchSingleIssue } from "./github.mjs";
 import { reconcileAll } from "./reconcile.mjs";
 import { SWITCHES, isOn, readSwitches, setSwitch } from "./switches.mjs";
+import { listPapercuts, resolvePapercut } from "./papercuts.mjs";
 import { backupState, buildBlockedList, buildInbox, buildIssueContext, checkCredentials, cliVersions, createWatchdog, digestText, freeDiskGb, latestBackupDir, parseSuggestion, runSelfTest, uploadBackup, validateRepoConfig, verifyBackup, weeklyReport } from "./ops.mjs";
 import fs from "node:fs";
 import { driverAvailability, helperDriverOrder, invokeAgent } from "./drivers/index.mjs";
@@ -125,6 +126,7 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
       selfTest: lastSelfTest,
       waitingIssues: waitingCache.repo === repoFull ? waitingCache.issues : [],
       readyToQueue: readyToQueue(config.runtime.stateFile, repoFull),
+      papercuts: listPapercuts(config.runtime.stateFile),
       parkedLabels: parkedLabelsFor(repoConfig, config.runtime.stateFile),
       parkGroup: (labels: string[]) => parkedGroup(labels, repoConfig, parkedLabelsFor(repoConfig, config.runtime.stateFile)),
     });
@@ -244,6 +246,8 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
     }
   });
+  app.get("/api/papercuts", (c) => c.json({ papercuts: listPapercuts(loadConfig().runtime.stateFile) }));
+  app.post("/api/papercuts/:id/resolve", (c) => c.json({ ok: resolvePapercut(loadConfig().runtime.stateFile, decodeURIComponent(c.req.param("id"))) }));
   app.get("/api/inbox", async (c) => {
     await refreshWaiting();
     return c.json(inboxNow());

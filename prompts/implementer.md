@@ -52,9 +52,13 @@ End your response with a single fenced JSON block matching this exact schema:
   "follow_ups": ["Optional out-of-scope or manual/live-production items noticed"],
   "split_off": [{ "title": "Follow-up work you deliberately left out to keep this PR small", "body": "What remains, with files and acceptance criteria" }],
   "blocked_by": [1090],
-  "prerequisites": [{ "title": "Missing work that must land first, when no issue covers it", "body": "What it is, files and acceptance criteria" }]
+  "prerequisites": [{ "title": "Missing work that must land first, when no issue covers it", "body": "What it is, files and acceptance criteria" }],
+  "papercuts": [{ "kind": "missing_tool | wrong_instruction | broken_command | flaky_setup | other", "detail": "What in the factory environment got in your way", "suggestion": "How to fix it" }]
 }
 ```
+**Papercuts.** If something about the factory environment cost you time (a missing tool or command, an instruction
+that was wrong, a broken script, a flaky setup step), list it in `papercuts`. Only problems with the environment, never
+problems in the code you are changing. Leave it empty when nothing got in your way.
 **Research-owned files.** Do not create or edit architecture design documents (for this repo:
 {{RESEARCH_OWNED}}); research agents own them. If the code needs a design change, list it in `follow_ups`. Required
 status updates the repo's AGENTS.md asks for (threat model, security and status lists) are allowed.

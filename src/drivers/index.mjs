@@ -1,4 +1,5 @@
 import { saveAgentOutput } from "../logger.mjs";
+import { extractPapercuts, recordPapercuts } from "../papercuts.mjs";
 import { runCmd as runGitCmd } from "../exec.mjs";
 import { extractFinalJson } from "../gates.mjs";
 
@@ -312,6 +313,12 @@ export async function invokeAgent(params) {
     if (issue !== undefined && issue !== null && res) {
       const file = saveAgentOutput({ issue, role: params.role, driver: res.driver, stdout: res.stdout, stderr: res.stderr, code: res.code, stopDetail: res.stopDetail || "" });
       if (file) params.logger?.debug?.("agent_output_saved", { role: params.role, driver: res.driver, file });
+      // Papercuts: problems with the factory itself that the agent reported in its final JSON.
+      const cuts = res.ok ? extractPapercuts(extractFinalJson(res.stdout)) : [];
+      if (cuts.length > 0 && params.config?.runtime?.stateFile) {
+        recordPapercuts(params.config.runtime.stateFile, { repo: params.logger?.fields?.repo || "", issue, role: params.role, driver: res.driver, papercuts: cuts });
+        params.logger?.warn?.("agent_papercuts", { role: params.role, driver: res.driver, papercuts: cuts.map((c) => `${c.kind}: ${c.detail}`.slice(0, 160)) });
+      }
     }
   } catch {
     // never fatal

@@ -179,8 +179,8 @@ export async function checkCredentials({ run = runCmd, fetchImpl = fetch, env = 
 }
 
 /** Everything that needs the owner, in one list (Mission Control "Needs you" and the daily digest). */
-/** @param {{ items?: any[], rulesPending?: number, coordinator?: any, credentials?: any, watchdog?: any, selfTest?: any, waitingIssues?: any[], readyToQueue?: any[], now?: number, parkedLabels?: string[], parkGroup?: Function | null }} params */
-export function buildInbox({ items = [], rulesPending = 0, coordinator = null, credentials = null, watchdog = null, selfTest = null, waitingIssues = [], readyToQueue = [], now = Date.now(), parkedLabels = [], parkGroup = null }) {
+/** @param {{ papercuts?: any[], items?: any[], rulesPending?: number, coordinator?: any, credentials?: any, watchdog?: any, selfTest?: any, waitingIssues?: any[], readyToQueue?: any[], now?: number, parkedLabels?: string[], parkGroup?: Function | null }} params */
+export function buildInbox({ papercuts = [], items = [], rulesPending = 0, coordinator = null, credentials = null, watchdog = null, selfTest = null, waitingIssues = [], readyToQueue = [], now = Date.now(), parkedLabels = [], parkGroup = null }) {
   const entries = [];
   const ageDays = (iso) => (Number.isFinite(Date.parse(iso || "")) ? Math.floor((now - Date.parse(iso)) / 86_400_000) : null);
   const tracked = new Set();
@@ -219,6 +219,10 @@ export function buildInbox({ items = [], rulesPending = 0, coordinator = null, c
   for (const w of credentials?.warnings || []) entries.push({ kind: "credentials", detail: `${w.name}: ${w.detail}` });
   for (const a of watchdog?.active || []) entries.push({ kind: "watchdog", detail: `${a.title}: ${a.detail}` });
   for (const c of (selfTest?.checks || []).filter((x) => !x.ok)) entries.push({ kind: "self_test", detail: `${c.name}: ${c.detail}` });
+  // Factory problems agents reported more than once (papercuts): fix the environment, not the issue.
+  for (const p of papercuts.filter((g) => g.status === "open" && g.count >= 2).slice(0, 5)) {
+    entries.push({ kind: "papercut", detail: `${p.kind.replaceAll("_", " ")} (${p.count}x, ${p.issues.length} issue(s)): ${p.detail}${p.suggestion ? ` · Suggested fix: ${p.suggestion}` : ""}`, papercutId: p.id });
+  }
   const groups = Object.entries(parkedGroups).map(([name, list]) => ({ name, items: list.sort((a, b) => a.issue - b.issue) }));
   return { total: entries.length, entries, parked: { total: groups.reduce((n, g) => n + g.items.length, 0), groups } };
 }
