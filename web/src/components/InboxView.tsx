@@ -20,7 +20,15 @@ const KIND_LABEL: Record<InboxEntry["kind"], string> = {
 };
 
 /** Everything that needs the owner, in one place (the factory mostly waits on these). */
-export function InboxView({ repoFull, onOpen }: { repoFull: string; onOpen: (view: "backlog" | "rules") => void }) {
+export function InboxView({
+  repoFull,
+  onOpen,
+  onDiscuss,
+}: {
+  repoFull: string;
+  onOpen: (view: "backlog" | "rules") => void;
+  onDiscuss: (issue: number) => void;
+}) {
   const [data, setData] = useState<{ total: number; entries: InboxEntry[] } | null>(null);
   const [error, setError] = useState("");
   useEffect(() => {
@@ -67,11 +75,16 @@ export function InboxView({ repoFull, onOpen }: { repoFull: string; onOpen: (vie
                   PR #{e.pr} ↗
                 </a>
               ) : null}
-              {(e.kind === "decision" || e.kind === "blocked") && (
-                <button type="button" className="btn ml-auto" onClick={() => onOpen("backlog")}>
-                  Open in Build
-                </button>
-              )}
+              {(e.kind === "decision" || e.kind === "blocked") && e.issue ? (
+                <span className="ml-auto flex gap-2">
+                  <button type="button" className="btn btn-primary" onClick={() => onDiscuss(e.issue as number)} title="Discuss with the research agent, then retry, return to the queue, close or redesign">
+                    Discuss
+                  </button>
+                  <button type="button" className="btn" onClick={() => onOpen("backlog")}>
+                    Open in Build
+                  </button>
+                </span>
+              ) : null}
               {e.kind === "rules" && (
                 <button type="button" className="btn ml-auto" onClick={() => onOpen("rules")}>
                   Open Rules

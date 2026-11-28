@@ -14,6 +14,15 @@ slug=$(git remote get-url origin | sed -E 's#^.*github\.com[:/]##; s#\.git$##')
 ci_ok=$(gh api "repos/$slug/commits/$remote_sha/check-runs" --jq '[.check_runs[].conclusion] | (length > 0 and all(. == "success" or . == "skipped" or . == "neutral"))')
 [ "$ci_ok" = "true" ] || { echo "self-update: CI has not passed on ${remote_sha:0:9} yet"; exit 0; }
 
+# Never cut off agent work: wait while pipelines are mid-run (at most 2 hours, then update anyway).
+marker="${TMPDIR:-/tmp}/verifyx-factory-self-update-busy"
+busy=$(curl -fsS -m 5 "$HEALTH_URL" 2>/dev/null | sed -nE 's/.*"busy":([0-9]+).*/\1/p')
+if [ "${busy:-0}" -gt 0 ]; then
+  [ -f "$marker" ] || date +%s > "$marker"
+  if [ $(( $(date +%s) - $(cat "$marker") )) -lt 7200 ]; then echo "self-update: $busy pipeline(s) mid-run; updating when they finish"; exit 0; fi
+fi
+rm -f "$marker"
+
 deploy() {
   if git diff --name-only "$local_sha" "$remote_sha" | grep -qx 'docker/Dockerfile.worker'; then
     docker build -f docker/Dockerfile.worker -t verifyx-factory-worker:latest .

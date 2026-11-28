@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import { useAutoAnimate } from "@formkit/auto-animate/react";
 import { flushSync } from "react-dom";
 import { ConversationList } from "./components/ConversationList";
+import { DecisionBar, type LinkedIssue } from "./components/DecisionBar";
 import { InboxView } from "./components/InboxView";
 import { RulesView } from "./components/RulesView";
 import { EvalQualityPanel } from "./components/EvalQualityPanel";
@@ -441,6 +442,7 @@ export function App() {
   const [plannerInput, setPlannerInput] = useState("");
   const [plannerBusy, setPlannerBusy] = useState(false);
   const [plannerMode, setPlannerMode] = useState<"deep" | "quick">("deep");
+  const [plannerLinkedIssue, setPlannerLinkedIssue] = useState<LinkedIssue | null>(null);
   const [plannerThreads, setPlannerThreads] = useState<
     Array<{ id: string; title: string; updatedAt: string; messages: number; hasDraft: boolean; published: boolean; active: boolean }>
   >([]);
@@ -667,6 +669,7 @@ export function App() {
       }
       setPlannerLiveStream(data.liveStream || null);
       setPlannerThreads(Array.isArray(data.threads) ? data.threads : []);
+      setPlannerLinkedIssue(data.linkedIssue || null);
       const isActive = Boolean(data.running || data.liveStream);
       setPlannerBusy(isActive);
     } catch {
@@ -2874,6 +2877,24 @@ export function App() {
           {/* VIEW 4: INTERACTIVE FRONTIER RESEARCH & PLANNING STUDIO (FLAT TAB ARCHITECTURE) */}
           {view === "planner" && (
             <div className="flex flex-col gap-4">
+              {plannerLinkedIssue && (
+                <DecisionBar
+                  issue={plannerLinkedIssue}
+                  repo={repo}
+                  repoFull={repoFull}
+                  lastAnswer={[...plannerMessages].reverse().find((m) => m.role === "assistant")?.text || ""}
+                  onDone={(message) => {
+                    flash(message);
+                    void loadPlannerChat();
+                    void loadPlanAndStatus();
+                  }}
+                  onAskDraft={() =>
+                    void sendPlannerMessage(
+                      `Draft a revised plan (epic and subtasks) that replaces #${plannerLinkedIssue.number}, based on our discussion. Keep each subtask small and declare dependencies.`
+                    )
+                  }
+                />
+              )}
               {/* Top Middle Workspace Tab Bar */}
               <div
                 role="tablist"
@@ -3911,7 +3932,27 @@ export function App() {
 
           {/* VIEW 8: SKILLS & MCP SERVERS */}
           {view === "rules" && <RulesView repo={repo} />}
-          {view === "inbox" && <InboxView repoFull={repoFull} onOpen={(v) => changeView(v)} />}
+          {view === "inbox" && (
+            <InboxView
+              repoFull={repoFull}
+              onOpen={(v) => changeView(v)}
+              onDiscuss={async (issue) => {
+                const res = await fetch(`/api/inbox/${issue}/discuss`, {
+                  method: "POST",
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify({ repo }),
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                  flash(data.error || "Could not start the discussion");
+                  return;
+                }
+                changeView("planner");
+                await loadPlannerChat();
+                void sendPlannerMessage(data.seedMessage);
+              }}
+            />
+          )}
           {view === "capabilities" && (
             <div className="grid grid-cols-1 gap-5 xl:grid-cols-2">
               <section className="panel-surface squircle rounded-2xl p-5">

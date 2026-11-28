@@ -1,3 +1,4 @@
+import { deleteCheckpoint, restoreCheckpoint, saveCheckpoint } from "./checkpoint.mjs";
 import { runCmdOrThrow } from "./exec.mjs";
 import { countRules, postBugbotStatus, projectRules, semgrepRuleCount } from "./project-rules.mjs";
 import { runInSandbox } from "./drivers/sandbox.mjs";
@@ -402,7 +403,25 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
     tier,
   });
 
+  let checkpointTimer = null;
+  let restoredNote = "";
   try {
+    // Progress is never lost: a fresh worktree gets the previous attempt's checkpoint back, and checkpoints are
+    // saved while the agents work and whenever the run ends without a PR.
+    if (!wt.resumed && !priorState?.implCompleted) {
+      const restored = await restoreCheckpoint({ worktreePath: wt.worktreePath, issueNumber: issue.number }).catch(() => ({ restored: false }));
+      if (restored.restored) {
+        restoredNote = `Work from a previous attempt (${restored.files} file(s)) has been restored into this worktree as uncommitted changes. Review it with \`git status\` and \`git diff\` and continue from it; do not start over.`;
+        log.info("checkpoint_restored", { files: restored.files, sha: restored.sha });
+        updateIssuePipeline(repoFull, issue.number, { currentStep: `Restored ${restored.files} file(s) from the previous attempt` });
+      }
+    }
+    checkpointTimer = setInterval(() => {
+      void saveCheckpoint({ worktreePath: wt.worktreePath, issueNumber: issue.number })
+        .then((r) => r.saved && state.upsertItem(repoFull, issue.number, { checkpointSha: r.sha, checkpointAt: new Date().toISOString() }))
+        .catch(() => {});
+    }, Math.max(1, Number(process.env.FACTORY_CHECKPOINT_MIN) || 5) * 60_000);
+    checkpointTimer.unref?.();
     let implJson = priorState?.implSummary ? { status: "completed", summary: priorState.implSummary } : null;
     let racedGateA = null;
 
@@ -535,7 +554,7 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
           activeDriver: raceDrivers.join(" vs "),
           currentStep: `Implementer race (${raceDrivers.join(" vs ")}): first to pass Gate A wins`,
         });
-        const raced = await raceImplementers({ config, repoConfig, issue, wt, tier, prompt: implPrompt, state, log, drivers: raceDrivers });
+        const raced = await raceImplementers({ config, repoConfig, issue, wt, tier, prompt: restoredNote ? `${implPrompt}\n\n${restoredNote}` : implPrompt, state, log, drivers: raceDrivers });
         implRes = raced.implRes;
         racedGateA = raced.gateA;
         if (raced.wt !== wt) {
@@ -549,7 +568,7 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
           logger: log,
           role: "implementer",
           tier,
-          prompt: implPrompt,
+          prompt: restoredNote ? `${implPrompt}\n\n${restoredNote}` : implPrompt,
           worktreePath: wt.worktreePath,
           baseRepoPath: wt.basePath,
           readOnly: false,
@@ -654,9 +673,9 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
           ? ""
           : implRes.stopDetail
             ? `The implementer was stopped because ${implRes.stopDetail} (last CLI: ${implRes.driver || "unknown"}), and the other CLIs could not continue the work either.`
-            : `Every implementer CLI failed (last: ${implRes.driver || "unknown"}, exit ${implRes.code}${implRes.timedOut ? ", timed out" : ""}). ${
-              (implRes.stderr || "").trim().slice(-800) || (implRes.stdout || "").trim().slice(-800)
-            }`.trim();
+            : `Every implementer CLI failed (last: ${implRes.driver || "unknown"}, exit ${implRes.code}${implRes.timedOut ? ", timed out" : ""}).${quoteAgentTail(
+              (implRes.stderr || "").trim() || (implRes.stdout || "").trim()
+            )}`;
         const detail =
           (implJson?.status === "blocked" && implJson?.summary) ||
           failure ||
@@ -1079,6 +1098,7 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
     });
 
     log.info("pr_created", { pr: pr.number, url: pr.url });
+    void deleteCheckpoint({ basePath: wt.basePath, issueNumber: issue.number });
     updateIssuePipeline(repoFull, issue.number, {
       phase: "awaiting_deploy",
       currentStep: `PR #${pr.number} opened — tracking until deploy`,
@@ -1086,6 +1106,13 @@ export async function processSingleIssue({ config, repoConfig, epic, issue, stat
     keepPipelineUntilDeploy = true;
     return { status: "pr_open", issue: issue.number, prNumber: pr.number, prUrl: pr.url };
   } finally {
+    if (checkpointTimer) clearInterval(checkpointTimer);
+    // No PR (blocked, failed, waiting, aborted): keep the work as a checkpoint before the worktree goes.
+    if (!keepPipelineUntilDeploy && !keepWorktree) {
+      await saveCheckpoint({ worktreePath: wt.worktreePath, issueNumber: issue.number })
+        .then((r) => r.saved && state.upsertItem(repoFull, issue.number, { checkpointSha: r.sha, checkpointAt: new Date().toISOString() }))
+        .catch(() => {});
+    }
     if (!keepPipelineUntilDeploy) finishIssuePipeline(repoFull, issue.number);
     if (keepWorktree) releaseIssueWorktree(wt.worktreePath);
     else await removeIssueWorktree(wt.basePath, wt.worktreePath);
@@ -1888,7 +1915,7 @@ export async function deferForPrerequisites({ config, repoConfig, issue, state, 
   }
   await editIssueLabels(owner, name, issue.number, { add: [config.labels.queued], remove: [config.labels.inProgress, config.labels.blocked] }).catch(() => {});
   const list = waitingOn.map((n) => `#${n}`).join(", ");
-  const why = String(reason || "").replace(/\s+/g, " ").trim().slice(0, 600);
+  const why = String(reason || "").replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim().slice(0, 900);
   await commentOnIssue(
     owner,
     name,
@@ -1972,4 +1999,17 @@ export function applyPendingDeploys(issueStates, state, repoFull) {
   );
   for (const n of pending) if (issueStates.get(n) === "CLOSED") issueStates.set(n, "OPEN");
   return issueStates;
+}
+
+/** The end of an agent's output as a readable Markdown quote: starts at a sentence or line, never mid-word. */
+export function quoteAgentTail(text, max = 800) {
+  const raw = String(text || "").trim();
+  if (!raw) return "";
+  let tail = raw.slice(-max);
+  if (raw.length > max) {
+    const cut = tail.search(/(?<=[.!?])\s+|\n/);
+    if (cut >= 0 && cut < tail.length - 40) tail = tail.slice(cut).trim();
+  }
+  const lines = tail.replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").split("\n");
+  return `\n\nLast output:\n${lines.map((l) => `> ${l}`).join("\n")}`;
 }

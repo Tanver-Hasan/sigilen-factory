@@ -201,6 +201,11 @@ Set a **read-only** Cloudflare token (`CLOUDFLARE_READONLY_API_TOKEN` + `CLOUDFL
 
 - **Needs you** (Mission Control): one list of decisions, blocked work, rule approvals, login warnings and factory
   health, with a daily digest to your alert channel (`FACTORY_DIGEST_SCHEDULE`, Slack/Discord/webhook settings).
+  **Discuss** on a decision or blocked item opens a Research & Plan conversation linked to the issue, seeded with
+  its status, the reasons fix attempts were rejected, open review findings and recent comments. A decision bar on
+  that conversation then acts on what you concluded: **Retry with instructions** (used as the fixer's
+  instructions), **Return to queue** (closes the PR, keeps the branch and saved progress), **Close issue**, or
+  **Redesign** (the agent drafts a new plan; publishing it closes the original issue and its PR).
 - **Watchdog**: a start-up self-test (GitHub, the queue, git, CLIs; `GET /api/health`, `POST /api/self-test`), an
   alert when work is queued but passes claim nothing, when the same error repeats, and when a pipeline in an active
   step goes quiet for 30 minutes.
@@ -209,6 +214,12 @@ Set a **read-only** Cloudflare token (`CLOUDFLARE_READONLY_API_TOKEN` + `CLOUDFL
   for 20 (`FACTORY_AGENT_NO_PROGRESS_MIN`); the next CLI continues from the partial work. A safety ceiling of 4 hours
   (2 for fixers and verifiers; `FACTORY_AGENT_MAX_MIN`, `FACTORY_AGENT_MAX_MIN_SHORT`, `0` = none) guards against
   runaway use.
+- **Progress is never lost**: while agents work, their changes are saved every 5 minutes
+  (`FACTORY_CHECKPOINT_MIN`) to a `factory-checkpoint/issue-<N>` branch, and again whenever a run ends without a PR
+  (blocked, failed, waiting, stopped). The saving uses a temporary index, so the agent's files are untouched. The
+  next attempt restores the work onto the latest `main` (only the attempt's own changes, so newer commits are kept)
+  and is told to continue from it. The branch is deleted once the PR is open. Self-update waits while pipelines are
+  mid-run (up to 2 hours).
 - **Self-update**: `scripts/self-update.ps1` (Windows Task Scheduler) or `scripts/self-update.sh` (cron), every 15
   minutes: updates only when the factory repo's `main` is ahead and its CI passed, rebuilds, waits for `/api/health`,
   and rolls back if unhealthy. Skips when the checkout has local edits.

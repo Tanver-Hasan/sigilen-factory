@@ -289,6 +289,25 @@ export function createWorkerStreamTracker({
   let resultError = null;
   let rateLimitRejected = null;
   const textFragments = [];
+  // Text arrives as whole blocks (Claude) or as token deltas (Cursor, Antigravity). Consecutive deltas extend
+  // one segment (tokens carry their own spaces); segments are joined with blank lines and logged once each,
+  // not token by token, so comments and the live stream show readable text.
+  const streamsTokenDeltas = driver === "cursor" || driver === "antigravity";
+  let textSegmentOpen = false;
+  let pendingLogText = "";
+  const addText = (text, { delta = false, log = true } = {}) => {
+    if (delta && textSegmentOpen && textFragments.length) textFragments[textFragments.length - 1] += text;
+    else textFragments.push(text);
+    textSegmentOpen = delta;
+    if (log) pendingLogText += text;
+    worker.partialText = textFragments.join("\n\n").slice(-20000);
+  };
+  const endTextSegment = () => {
+    textSegmentOpen = false;
+    const t = pendingLogText.replace(/[ \t]+\n/g, "\n").trim();
+    pendingLogText = "";
+    if (t) logger?.info("worker_text", { workerId, driver, model, role, text: t.slice(0, 600) });
+  };
 
   function checkDoomLoop(toolName, target) {
     if (doomLoopTripped) return;
@@ -322,6 +341,12 @@ export function createWorkerStreamTracker({
       return;
     }
     if (!evt || typeof evt !== "object") return;
+    // Anything other than more text closes the current text segment (logged as one piece).
+    const textOnly =
+      evt.type === "thinking" ||
+      (evt.event === "step_update" && typeof evt.step_update?.text_delta === "string" && !evt.step_update?.thinking_delta) ||
+      (evt.type === "assistant" && Array.isArray(evt.message?.content) && evt.message.content.length > 0 && evt.message.content.every((b) => b?.type === "text"));
+    if (!textOnly) endTextSegment();
     if (typeof evt.session_id === "string" && evt.session_id) sessionId = evt.session_id;
     if (evt.type === "rate_limit_event") {
       const info = evt.rate_limit_info || {};
@@ -385,7 +410,7 @@ export function createWorkerStreamTracker({
         pushActivity("thinking", su.thinking_delta, "", true);
       }
       if (typeof su.text_delta === "string" && su.text_delta) {
-        textFragments.push(su.text_delta);
+        addText(su.text_delta, { delta: true, log: false });
         agyStepTextBuf += su.text_delta;
         pushActivity("text", su.text_delta, "", true);
       }
@@ -508,18 +533,9 @@ export function createWorkerStreamTracker({
       }
 
       if (block.type === "text" && typeof block.text === "string") {
-        textFragments.push(block.text);
-        worker.partialText = textFragments.join("\n\n").slice(-20000);
+        addText(block.text, { delta: streamsTokenDeltas });
         pushActivity("text", block.text, "", true);
-        if (block.text.trim()) {
-          logger?.info("worker_text", {
-            workerId,
-            driver,
-            model,
-            role,
-            text: block.text.trim().slice(0, 280),
-          });
-        }
+        if (!streamsTokenDeltas) endTextSegment();
       }
 
       if (block.type === "tool_use") {
@@ -588,6 +604,7 @@ export function createWorkerStreamTracker({
   }
 
   function finish(exitCode) {
+    endTextSegment();
     for (const sub of openSubagentsByToolId.values()) {
       sub.status = exitCode === 0 ? "completed" : "failed";
       sub.completedAt = new Date().toISOString();
@@ -599,7 +616,7 @@ export function createWorkerStreamTracker({
 
   function extractFinalText(rawStdout) {
     if (finalResultText !== null) return finalResultText;
-    if (textFragments.length > 0) return textFragments.join("\n");
+    if (textFragments.length > 0) return textFragments.join("\n\n");
     return rawStdout;
   }
 

@@ -125,7 +125,7 @@ export async function createIssueWorktree({ reposDir, worktreesDir, repoConfig, 
 
   // `variant` gives a parallel attempt (implementer race) its own branch and checkout.
   const suffix = variant ? `-${variant}` : "";
-  const branch = `${buildBranchName(issueNumber, title)}${suffix}`;
+  let branch = `${buildBranchName(issueNumber, title)}${suffix}`;
   const worktreePath = path.join(worktreesDir, `${repoConfig.name}-issue-${issueNumber}${suffix}`);
   const baseRef = `origin/${repoConfig.defaultBranch}`;
 
@@ -147,7 +147,16 @@ export async function createIssueWorktree({ reposDir, worktreesDir, repoConfig, 
   }
 
   // Check if branch already exists on origin (e.g. PR shepherd resuming)
-  const remoteCheck = await runCmd("git", ["-C", basePath, "rev-parse", "--verify", `origin/${branch}`]);
+  let remoteCheck = await runCmd("git", ["-C", basePath, "rev-parse", "--verify", `origin/${branch}`]);
+  if (remoteCheck.code !== 0 && !suffix) {
+    // The issue title may have changed since its branch was pushed: find it by issue number.
+    const refs = await runCmd("git", ["-C", basePath, "for-each-ref", "--format=%(refname:short)", `refs/remotes/origin/factory/issue-${issueNumber}-*`]);
+    const existing = String(refs.stdout || "").split("\n").map((r) => r.trim().replace(/^origin\//, "")).find(Boolean);
+    if (existing) {
+      branch = existing;
+      remoteCheck = await runCmd("git", ["-C", basePath, "rev-parse", "--verify", `origin/${branch}`]);
+    }
+  }
   if (remoteCheck.code === 0) {
     await runCmdOrThrow(
       "git",

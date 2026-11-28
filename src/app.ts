@@ -53,7 +53,7 @@ import { rulesSummary } from "./project-rules.mjs";
 import { coordinateQueue, coordinatorStatus, hasResearchProposal } from "./coordinator.mjs";
 import { mergeAnyway } from "./merge-override.mjs";
 import { sendFactoryAlert } from "./alerts.mjs";
-import { fetchOpenIssuesByLabel } from "./github.mjs";
+import { fetchIssueComments, fetchOpenIssuesByLabel, fetchPrDetails, fetchSingleIssue } from "./github.mjs";
 import { backupState, buildInbox, checkCredentials, createWatchdog, digestText, runSelfTest } from "./ops.mjs";
 import { learnRules, openRulesPr } from "./rule-learning.mjs";
 import { ruleStoreFor } from "./rule-store.mjs";
@@ -2004,6 +2004,8 @@ type PlannerSession = {
   repo: string;
   id?: string;
   title?: string;
+  // Set when the conversation was started from "Needs you" to decide what to do with an issue.
+  linkedIssue?: { number: number; prNumber?: number | null; title?: string; redesign?: boolean } | null;
   createdAt?: string;
   updatedAt?: string;
   claudeSessionId?: string | null;
@@ -2513,6 +2515,16 @@ app.post("/api/planner/publish", async (c) => {
       ...(plannerSession.history || []),
     ].slice(0, 20);
     savePlannerSessionToDisk(plannerSession);
+    // A redesign started from "Needs you": the published plan replaces the original issue.
+    const linked = plannerSession.linkedIssue;
+    if (linked?.redesign && created.epic?.number) {
+      const rc = getRepoConfig(loadConfig(), plannerSession.repo);
+      if (linked.prNumber) await closePullRequest(rc.owner, rc.name, linked.prNumber, `Closing: superseded by the redesign in Epic #${created.epic.number}.`).catch(() => {});
+      await closeIssue(rc.owner, rc.name, linked.number, `### Superseded by Epic #${created.epic.number}\n\nRedesigned in Research & Plan; the new plan replaces this issue.`).catch(() => {});
+      getSharedStateStore().upsertItem(`${rc.owner}/${rc.name}`, linked.number, { stage: "completed", reason: `Superseded by Epic #${created.epic.number}` });
+      linked.redesign = false;
+      savePlannerSessionToDisk(plannerSession);
+    }
     if (created.epic?.number) {
       pushShellMessage({
         ts: new Date().toISOString(),
@@ -2901,7 +2913,105 @@ app.get("/api/inbox", (c) => c.json(inboxNow()));
 app.post("/api/self-test", async (c) => c.json(await selfTestNow()));
 app.get("/api/health", (c) => {
   const ok = lastSelfTest?.ok !== false;
-  return c.json({ ok, selfTest: lastSelfTest, credentials: lastCredentials, watchdog: watchdog.status() }, ok ? 200 : 503);
+  // busy: pipelines mid-run; self-update waits for them so no agent work is cut off.
+  const busy = (getLiveAgentsSnapshot().pipelines || []).filter((p: Record<string, any>) => ["implementing", "gate_a", "bugbot", "gate_b", "creating_pr"].includes(p.phase)).length;
+  return c.json({ ok, busy, selfTest: lastSelfTest, credentials: lastCredentials, watchdog: watchdog.status() }, ok ? 200 : 503);
+});
+
+// ---- "Needs you" -> discuss with the research agent, then act on the decision ----
+app.post("/api/inbox/:issue/discuss", async (c) => {
+  if (plannerTurnInFlight) return c.json({ error: "Wait for the current research turn to finish." }, 409);
+  const issueNumber = Number.parseInt(c.req.param("issue"), 10);
+  if (!Number.isFinite(issueNumber)) return c.json({ error: "Invalid issue number" }, 400);
+  const body = (await c.req.json().catch(() => ({}))) as { repo?: string };
+  const config = loadConfig();
+  const repoKey = body.repo?.split("/").pop() || getFocusTarget().repo || "VerifyX";
+  const repoConfig = getRepoConfig(config, repoKey);
+  const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+  const item: Record<string, any> = getSharedStateStore().getItem(repoFull, issueNumber) || {};
+  const [issue, comments, pr] = await Promise.all([
+    fetchSingleIssue(repoConfig.owner, repoConfig.name, issueNumber).catch(() => null),
+    fetchIssueComments(repoConfig.owner, repoConfig.name, issueNumber, 6).catch(() => []),
+    item.prNumber ? fetchPrDetails(repoConfig.owner, repoConfig.name, item.prNumber).catch(() => null) : Promise.resolve(null),
+  ]);
+  const clean = (t: unknown, n: number) => String(t || "").replace(/<[^>]*>/g, "").replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim().slice(0, n);
+  const threads = ((pr as Record<string, any> | null)?.reviewThreads?.nodes || [])
+    .filter((t: Record<string, any>) => !t.isResolved)
+    .map((t: Record<string, any>) => `- \`${t.path || "?"}${t.line ? `:${t.line}` : ""}\`: ${clean(t.comments?.nodes?.[0]?.body, 400)}`);
+  const title = String((issue as Record<string, any> | null)?.title || item.title || "");
+  const seedMessage = [
+    `I need to decide what to do with issue #${issueNumber} "${title}" in ${repoFull}. It is stuck. Help me understand why, then recommend one option.`,
+    "",
+    `**Status:** ${String(item.stage || "unknown").replaceAll("_", " ")}${item.reason ? ` — ${clean(item.reason, 600)}` : ""}`,
+    item.prNumber ? `**PR:** #${item.prNumber}${item.prUrl ? ` (${item.prUrl})` : ""}` : "",
+    (item.fixRejections || []).length ? `**Why the last fix attempts were not pushed:**\n${(item.fixRejections || []).map((r: string) => `- ${r}`).join("\n")}` : "",
+    threads.length ? `**Open review findings:**\n${threads.join("\n")}` : "",
+    (comments as Array<{ body?: string }>).length ? `**Recent comments:**\n${(comments as Array<{ body?: string }>).slice(-4).map((x) => `> ${clean(x.body, 300).replace(/\n/g, "\n> ")}`).join("\n\n")}` : "",
+    `**Issue description (excerpt):**\n${clean((issue as Record<string, any> | null)?.body, 1500)}`,
+    "",
+    "Read the relevant code. Explain the root cause in plain words, then recommend exactly one of:",
+    "1. **Retry with instructions**: write the exact instructions the fixer should follow.",
+    "2. **Return to the queue**: start again from the saved progress.",
+    "3. **Close**: duplicate, already done, or not worth doing (say why).",
+    "4. **Redesign**: what the new plan should be (then I will ask you to draft it).",
+  ]
+    .filter(Boolean)
+    .join("\n");
+  const session = emptyPlannerSession(repoKey);
+  session.title = `Decide #${issueNumber}: ${title.slice(0, 70)}`;
+  session.linkedIssue = { number: issueNumber, prNumber: item.prNumber ?? null, title };
+  activatePlannerThread(session);
+  savePlannerSessionToDisk(plannerSession);
+  return c.json({ ok: true, threadId: plannerSession.id, seedMessage });
+});
+
+app.post("/api/inbox/:issue/action", async (c) => {
+  const issueNumber = Number.parseInt(c.req.param("issue"), 10);
+  if (!Number.isFinite(issueNumber)) return c.json({ error: "Invalid issue number" }, 400);
+  const body = (await c.req.json().catch(() => ({}))) as { repo?: string; action?: string; instructions?: string };
+  const config = loadConfig();
+  const repoKey = body.repo?.split("/").pop() || getFocusTarget().repo || "VerifyX";
+  const repoConfig = getRepoConfig(config, repoKey);
+  const { owner, name } = repoConfig;
+  const repoFull = `${owner}/${name}`;
+  const state = getSharedStateStore();
+  const item: Record<string, any> = state.getItem(repoFull, issueNumber) || {};
+  const note = String(body.instructions || "").trim();
+  const labels = config.labels;
+  try {
+    switch (body.action) {
+      case "retry":
+        await submitOwnerApproval({ repoKey, issueNumber, comment: note || "Retry after a discussion in Research & Plan.", triggerRun: true });
+        return c.json({ ok: true, message: `#${issueNumber} is being retried with your instructions` });
+      case "requeue":
+        if (item.prNumber) await closePullRequest(owner, name, item.prNumber, "Closing: returned to the queue after a discussion in Research & Plan. The work restarts from the saved progress.").catch(() => {});
+        state.resetItem(repoFull, issueNumber);
+        await editIssueLabels(owner, name, issueNumber, { add: [labels.queued], remove: [labels.blocked, labels.needsApproval, labels.inProgress, labels.readyForReview] });
+        await commentOnIssue(owner, name, issueNumber, `### Back in the queue (decided in Research & Plan)${note ? `\n\n${note}` : ""}`).catch(() => {});
+        finishIssuePipeline(repoFull, issueNumber);
+        scheduleImmediateSlotRefill("inbox_requeue");
+        return c.json({ ok: true, message: `#${issueNumber} is back in the queue` });
+      case "close":
+        if (item.prNumber) await closePullRequest(owner, name, item.prNumber, `Closing: issue #${issueNumber} was closed after a discussion in Research & Plan. The branch is kept.`).catch(() => {});
+        await closeIssue(owner, name, issueNumber, `### Closed after a discussion in Research & Plan${note ? `\n\n${note}` : ""}`);
+        state.upsertItem(repoFull, issueNumber, { stage: "completed", reason: note || "Closed after a discussion in Research & Plan" });
+        finishIssuePipeline(repoFull, issueNumber);
+        scheduleImmediateSlotRefill("inbox_close");
+        return c.json({ ok: true, message: `#${issueNumber} is closed` });
+      case "redesign":
+        await editIssueLabels(owner, name, issueNumber, { add: [labels.needsApproval], remove: [labels.inProgress, labels.queued] });
+        await commentOnIssue(owner, name, issueNumber, `### Being redesigned in Research & Plan${note ? `\n\n${note}` : ""}\n\nThe revised plan replaces this issue when it is published.`).catch(() => {});
+        if (plannerSession.linkedIssue?.number === issueNumber) {
+          plannerSession.linkedIssue.redesign = true;
+          savePlannerSessionToDisk(plannerSession);
+        }
+        return c.json({ ok: true, message: `Ask the research agent to draft the new plan for #${issueNumber}, then publish it; #${issueNumber} closes when it is published` });
+      default:
+        return c.json({ error: "Unknown action (retry, requeue, close or redesign)" }, 400);
+    }
+  } catch (err) {
+    return c.json({ error: err instanceof Error ? err.message : String(err) }, 409);
+  }
 });
 
 // Owner override: merge a factory PR despite open review findings (threads answered and resolved, findings

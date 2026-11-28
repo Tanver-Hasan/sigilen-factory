@@ -19,6 +19,15 @@ $slug = ((git remote get-url origin) -replace '^.*github\.com[:/]', '' -replace 
 $ciOk = gh api "repos/$slug/commits/$remote/check-runs" --jq '[.check_runs[].conclusion] | (length > 0 and all(. == "success" or . == "skipped" or . == "neutral"))'
 if ($ciOk -ne "true") { Write-Output "self-update: CI has not passed on $($remote.Substring(0,9)) yet. Waiting."; exit 0 }
 
+# Never cut off agent work: wait while pipelines are mid-run (at most 2 hours, then update anyway).
+$marker = Join-Path ([System.IO.Path]::GetTempPath()) "verifyx-factory-self-update-busy"
+try { $h = Invoke-RestMethod -TimeoutSec 5 $HealthUrl } catch { $h = $null }
+if ($h -and $h.busy -gt 0) {
+  if (-not (Test-Path $marker)) { Set-Content $marker (Get-Date).ToString("o") }
+  if (((Get-Date) - [datetime](Get-Content $marker)).TotalMinutes -lt 120) { Write-Output "self-update: $($h.busy) pipeline(s) mid-run; updating when they finish."; exit 0 }
+}
+Remove-Item $marker -ErrorAction SilentlyContinue
+
 function Deploy([string[]]$changed) {
   if ($changed -match '^docker/Dockerfile\.worker$') { docker build -f docker/Dockerfile.worker -t verifyx-factory-worker:latest . }
   docker @compose build flue-factory
