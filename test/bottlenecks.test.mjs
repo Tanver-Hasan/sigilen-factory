@@ -80,6 +80,8 @@ test("issues blocked by a failure outside their reach are released; orphaned dep
     state.upsertItem("o/demo", 1160, { title: "C", stage: "blocked", reason: TYPECHECK, changedFiles: ["packages/dashboard/src/x.tsx"] });
     state.upsertItem("o/demo", 1161, { title: "D", stage: "blocked", reason: "Independent Verifier rejected after 2 cycles", changedFiles: ["packages/server/src/a.ts"] });
     state.upsertItem("o/demo", 1136, { title: "E", stage: "deploy_failed", deployFixIssueNumber: 1208 });
+    // Many issues waiting on many prerequisites must not push the deploy fix out of the sweep.
+    for (let i = 0; i < 12; i++) state.upsertItem("o/demo", 2000 + i, { title: "W", stage: "waiting_dependency", waitingOn: [3000 + i] });
 
     const deferred = [];
     const released = await recoverForeignBlocks({ config, repoConfig, state, ensureIssue: async () => 1349, defer: async (a) => (deferred.push(a), [1349]) });
@@ -90,7 +92,8 @@ test("issues blocked by a failure outside their reach are released; orphaned dep
 
     const edits = [];
     const tended = await tendWaitingIssues({ config, repoConfig, state, fetchIssue: async () => ({ state: "OPEN", labels: ["bug", "priority:P0"] }), editLabels: async (o, n, num, change) => edits.push({ num, ...change }) });
-    assert.deepEqual(edits, [{ num: 1208, add: [labels.queued] }], "the deploy fix nobody queued is queued");
+    assert.deepEqual(edits[0], { num: 1208, add: [labels.queued] }, "the deploy fix nobody queued is queued first");
+    assert.equal(edits.length, 13, "and every waiting issue's prerequisite as well");
     assert.equal(tended.systemic.length, 1);
     const cuts = Object.values(JSON.parse(fs.readFileSync(path.join(dir, "state", "papercuts.json"), "utf8")).groups);
     assert.ok(cuts.some((c) => /The same failure stopped issues #1155, #1157, #1160/.test(c.detail)));

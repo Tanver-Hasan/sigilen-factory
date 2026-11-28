@@ -2619,12 +2619,12 @@ export async function ensureMainBrokenIssue({ config, repoConfig, check, verdict
  * factory, has already said something about those). FACTORY_AUTO_QUEUE_PREREQUISITES=false turns it off.
  * @returns {Promise<number[]>} the issues that were queued
  */
-export async function queuePrerequisites({ config, repoConfig, numbers = [], log = null, fetchIssue = fetchSingleIssue, editLabels = editIssueLabels }) {
+export async function queuePrerequisites({ config, repoConfig, numbers = [], log = null, fetchIssue = fetchSingleIssue, editLabels = editIssueLabels, limit = 8 }) {
   if (process.env.FACTORY_AUTO_QUEUE_PREREQUISITES === "false") return [];
   const L = config.labels;
   const hands = new Set([L.queued, L.inProgress, L.blocked, L.needsApproval, L.readyForReview, "epic", "deferred", ...(repoConfig.parking?.labels || [])]);
   const queued = [];
-  for (const n of [...new Set(numbers)].slice(0, 8)) {
+  for (const n of [...new Set(numbers)].slice(0, limit)) {
     const dep = await Promise.resolve(fetchIssue(repoConfig.owner, repoConfig.name, n)).catch(() => null);
     if (!dep || dep.state !== "OPEN") continue;
     const labels = (dep.labels || []).map((l) => (typeof l === "string" ? l : l?.name)).filter(Boolean);
@@ -2674,7 +2674,7 @@ export async function tendWaitingIssues({ config, repoConfig, state, logger = nu
   const waitingSet = new Set(waiting.map((it) => it.issueNumber));
   // A failed deploy waits on its fix issue in the same way: that issue must be in the queue.
   const deployFixes = (state.listItems?.() || []).filter((it) => it.repo === repoFull && it.stage === "deploy_failed" && it.deployFixIssueNumber).map((it) => Number(it.deployFixIssueNumber));
-  const queued = await queuePrerequisites({ config, repoConfig, numbers: [...numbers.filter((n) => !waitingSet.has(n)), ...deployFixes], log: logger, fetchIssue, editLabels });
+  const queued = await queuePrerequisites({ config, repoConfig, numbers: [...deployFixes, ...numbers.filter((n) => !waitingSet.has(n))], log: logger, fetchIssue, editLabels, limit: 30 });
   const cycles = findDependencyCycles(waiting, repoFull);
   for (const cycle of cycles) {
     recordPapercuts(config.runtime.stateFile, { repo: repoFull, issue: cycle[0], role: "scheduler", papercuts: [{ kind: "other", detail: `Dependency cycle: issues ${cycle.map((n) => `#${n}`).join(" -> ")} wait on each other and will never start`, suggestion: "Remove one Depends on line so one of them can be built first" }] });
