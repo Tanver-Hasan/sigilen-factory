@@ -49,3 +49,34 @@ test("an agent's work survives a stop: checkpointed without touching its files, 
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("a checkpoint that cannot reach GitHub is kept as a local ref and restored from it", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vf-ckpt-local-"));
+  try {
+    git(tmp, "init", "-q", "--bare", "-b", "main", "origin.git");
+    const wt = path.join(tmp, "wt");
+    git(tmp, "clone", "-q", path.join(tmp, "origin.git"), wt);
+    fs.writeFileSync(path.join(wt, "a.ts"), "export const a = 1;\n");
+    git(wt, "add", "-A"); git(wt, "commit", "-q", "-m", "base"); git(wt, "push", "-q", "origin", "HEAD:main");
+    // GitHub goes away.
+    fs.renameSync(path.join(tmp, "origin.git"), path.join(tmp, "gone.git"));
+
+    fs.writeFileSync(path.join(wt, "a.ts"), "export const a = 2;\n");
+    fs.writeFileSync(path.join(wt, "new.ts"), "export const fresh = true;\n");
+    const saved = await saveCheckpoint({ worktreePath: wt, issueNumber: 12 });
+    assert.equal(saved.saved, true);
+    assert.equal(saved.pushed, false, "the push could not happen");
+    assert.equal(saved.local, true);
+    assert.equal(git(wt, "rev-parse", "refs/factory-checkpoint/issue-12").trim(), saved.sha, "the commit is held by a local ref");
+
+    // The worktree is wiped (a rebuilt branch, a fresh attempt); the work comes back without the remote.
+    git(wt, "checkout", "-q", "--", "."); git(wt, "clean", "-fdq");
+    const restored = await restoreCheckpoint({ worktreePath: wt, issueNumber: 12 });
+    assert.equal(restored.restored, true, JSON.stringify(restored));
+    assert.equal(restored.source, "local");
+    assert.equal(fs.readFileSync(path.join(wt, "a.ts"), "utf8"), "export const a = 2;\n");
+    assert.equal(fs.readFileSync(path.join(wt, "new.ts"), "utf8"), "export const fresh = true;\n");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

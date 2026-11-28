@@ -1,6 +1,25 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+
+/**
+ * This process's identity for issue leases: host, pid and a per-start id. The start id tells a restarted process
+ * (same host, often the same pid in a container) apart from the one that died holding the lease.
+ */
+export const LEASE_HOLDER = `${os.hostname()}:${process.pid}:${crypto.randomBytes(4).toString("hex")}`;
+
+/** True when a process with this pid exists on this machine. */
+export function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
 
 /**
  * @typedef {{ status?: string, detail?: string, cooldownUntil?: string, checkedAt?: string, model?: string | null, durationMs?: number }} DriverHealth
@@ -264,24 +283,39 @@ export class StateStore {
   }
 
   /**
-   * Drop issue leases left by a previous process (container rebuild/restart never runs releaseLease).
-   * Without this, acquireLease fails for up to ttlMs (2h) and durable pipelines exit as already_running —
-   * the UI card flashes then disappears.
+   * Drop issue leases left by a previous process (a crash or restart never runs releaseLease). Without this,
+   * acquireLease and runIssue refuse the issue for up to ttlMs (2h): pipelines exit as already_running and the UI
+   * card flashes then disappears.
+   *
+   * With `self` (this process's LEASE_HOLDER) a lease is kept only when this process holds it, or when another
+   * process that is still alive on this host does (a CLI run next to the server). Leases of a dead pid, of an earlier
+   * start of this pid (a restarted container reuses pids) and of other hosts (a recreated container gets a new
+   * hostname; the compose setup has one factory per database) are dropped.
+   *
+   * A plain string keeps the old meaning: keep only holders that start with it. No argument drops every lease.
+   * @param {string | { self: string, host?: string, isAlive?: (pid: number) => boolean }} [current]
    */
-  clearOrphanLeases(currentHolderPrefix = "") {
-    if (currentHolderPrefix) {
-      const rows = this.db.prepare("SELECT key, holder FROM issue_leases").all();
+  clearOrphanLeases(current = "") {
+    if (!current) return Number(this.db.prepare("DELETE FROM issue_leases").run().changes || 0);
+    const keep =
+      typeof current === "string"
+        ? (holder) => holder.startsWith(current)
+        : (holder) => {
+            if (holder === current.self) return true;
+            const [host, pid] = holder.split(":");
+            if (host !== (current.host ?? os.hostname())) return false;
+            if (Number(pid) === process.pid) return false; // an earlier start of this pid
+            return (current.isAlive ?? pidAlive)(Number(pid));
+          };
+    return this._transaction(() => {
       let cleared = 0;
-      for (const row of rows) {
-        if (!String(row.holder || "").startsWith(currentHolderPrefix)) {
-          this.db.prepare("DELETE FROM issue_leases WHERE key = ?").run(row.key);
-          cleared++;
-        }
+      for (const row of this.db.prepare("SELECT key, holder FROM issue_leases").all()) {
+        if (keep(String(row.holder || ""))) continue;
+        this.db.prepare("DELETE FROM issue_leases WHERE key = ? AND holder = ?").run(row.key, row.holder);
+        cleared++;
       }
       return cleared;
-    }
-    const info = this.db.prepare("DELETE FROM issue_leases").run();
-    return Number(info.changes || 0);
+    });
   }
 
   /** Append one event to an issue's durable log (stage changes are recorded automatically). */

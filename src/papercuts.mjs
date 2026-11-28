@@ -1,7 +1,7 @@
 // Papercuts (after Uber's agent-skill work): when an agent hits a problem with the factory itself (a missing tool, a
 // wrong instruction, a broken command, a flaky setup step), it reports it in its final JSON. Reports are grouped by
 // fingerprint so recurring factory problems surface in Needs you instead of silently costing runs.
-import fs from "node:fs";
+import { readJsonFile, writeJsonAtomic } from "./atomic-file.mjs";
 import path from "node:path";
 
 const KINDS = new Set(["missing_tool", "wrong_instruction", "broken_command", "flaky_setup", "other"]);
@@ -25,11 +25,8 @@ function fingerprint(p) {
 }
 
 function read(stateFile) {
-  try {
-    return JSON.parse(fs.readFileSync(fileFor(stateFile), "utf8"));
-  } catch {
-    return { groups: {} };
-  }
+  const data = readJsonFile(fileFor(stateFile), null);
+  return data && typeof data.groups === "object" && data.groups ? data : { groups: {} };
 }
 
 export function recordPapercuts(stateFile, { repo = "", issue = null, role = "", driver = "", papercuts = [] }) {
@@ -49,8 +46,7 @@ export function recordPapercuts(stateFile, { repo = "", issue = null, role = "",
     if (g.status === "resolved") g.status = "open"; // it came back
     g.repo = repo || g.repo || "";
   }
-  fs.mkdirSync(path.dirname(fileFor(stateFile)), { recursive: true });
-  fs.writeFileSync(fileFor(stateFile), JSON.stringify(data, null, 2));
+  writeJsonAtomic(fileFor(stateFile), data);
   return papercuts.length;
 }
 
@@ -65,6 +61,6 @@ export function resolvePapercut(stateFile, id) {
   if (!data.groups[id]) return false;
   data.groups[id].status = "resolved";
   data.groups[id].resolvedAt = new Date().toISOString();
-  fs.writeFileSync(fileFor(stateFile), JSON.stringify(data, null, 2));
+  writeJsonAtomic(fileFor(stateFile), data);
   return true;
 }

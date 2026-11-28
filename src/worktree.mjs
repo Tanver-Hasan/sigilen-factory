@@ -3,6 +3,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { removeWorktreeSandbox } from "./drivers/sbx.mjs";
 import { runCmd, runCmdOrThrow } from "./exec.mjs";
+import { withRetry } from "./resilience.mjs";
+
+// A fetch that failed for a reason a retry cannot fix (login, permissions, a repository that is gone).
+const FETCH_NOT_RETRYABLE = /authentication failed|could not read username|permission denied|repository not found|40[134]|not a git repository/i;
 
 const worktreeRefCounts = new Map();
 
@@ -99,10 +103,10 @@ export async function ensureBaseRepo(reposDir, repoConfig) {
   if (now - lastFetch >= FETCH_TTL_MS) {
     let fetchPromise = inFlightBaseFetches.get(basePath);
     if (!fetchPromise) {
-      fetchPromise = runCmdOrThrow(
-        "git",
-        [...gitAuthArgs(), "-C", basePath, "fetch", "origin", "--prune"],
-        { timeoutMs: 5 * 60 * 1000 }
+      // Every new worktree and every resume passes through this fetch: a network blip must not fail the issue.
+      fetchPromise = withRetry(
+        () => runCmdOrThrow("git", [...gitAuthArgs(), "-C", basePath, "fetch", "origin", "--prune"], { timeoutMs: 5 * 60 * 1000 }),
+        { attempts: Number(process.env.FACTORY_FETCH_ATTEMPTS) || 3, baseMs: 2000, maxMs: 20_000, rateLimitMinMs: 0, isRetryable: (err) => !FETCH_NOT_RETRYABLE.test(String(err?.message || "")) }
       )
         .then(() => {
           lastBaseFetchAt.set(basePath, Date.now());

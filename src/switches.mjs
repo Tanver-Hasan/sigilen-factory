@@ -1,3 +1,4 @@
+import { writeJsonAtomic } from "./atomic-file.mjs";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -36,8 +37,7 @@ export function isOn(stateFile, name, defaultOn = true) {
 export function setSwitch(stateFile, name, on) {
   if (!(name in SWITCHES)) throw new Error(`Unknown switch: ${name}`);
   const data = { ...readSwitches(stateFile), [name]: Boolean(on) };
-  fs.mkdirSync(path.dirname(fileFor(stateFile)), { recursive: true });
-  fs.writeFileSync(fileFor(stateFile), JSON.stringify(data, null, 2));
+  writeJsonAtomic(fileFor(stateFile), data);
   cache = { at: Date.now(), file: fileFor(stateFile), data };
   return data;
 }

@@ -1,6 +1,7 @@
 // Blocked runs become regression cases (after Uber's practice of turning rejected agent work into eval cases): each
 // code-caused block is recorded with what the agent tried, so prompt, model and skill changes can be replayed on real
 // failures (`npm run eval:replay -- --include-candidates`).
+import { readJsonFile, writeJsonAtomic } from "./atomic-file.mjs";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -24,13 +25,10 @@ export function summarizeTrajectory(text = "") {
 export function recordReplayCandidate(stateFile, candidate) {
   if (!stateFile || !candidate?.issue) return;
   const file = fileFor(stateFile);
-  let data = { candidates: [] };
-  try {
-    data = JSON.parse(fs.readFileSync(file, "utf8"));
-  } catch {}
+  let data = readJsonFile(file, null);
+  if (!data || !Array.isArray(data.candidates)) data = { candidates: [] };
   data.candidates = [{ ...candidate, at: new Date().toISOString() }, ...data.candidates.filter((c) => !(c.repo === candidate.repo && c.issue === candidate.issue))].slice(0, 200);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(data, null, 2));
+  writeJsonAtomic(file, data);
 }
 
 export function listReplayCandidates(stateFile, { repo = null } = {}) {

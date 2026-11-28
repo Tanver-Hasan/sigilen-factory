@@ -1,3 +1,4 @@
+import { writeJsonAtomic } from "./atomic-file.mjs";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -65,7 +66,6 @@ export function checkParkingRelease({ repoConfig, stateFile, openIssues }) {
   const remaining = openIssues.filter((i) => names(i.labels).some((l) => rule.phaseLabels.includes(l)) && !parkedBy(i.labels, parked));
   if (remaining.length > 0) return [];
   data[repoFull] = { labels: [...already, ...pending], releasedAt: new Date().toISOString() };
-  fs.mkdirSync(path.dirname(releasedFile(stateFile)), { recursive: true });
-  fs.writeFileSync(releasedFile(stateFile), JSON.stringify(data, null, 2));
+  writeJsonAtomic(releasedFile(stateFile), data);
   return pending;
 }

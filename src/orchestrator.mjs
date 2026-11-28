@@ -4,6 +4,7 @@ import { ensureWarmWorktrees } from "./worktree.mjs";
 import { failureSummary, recordFailure, shouldStop } from "./fingerprints.mjs";
 import { parkedLabelsFor } from "./parking.mjs";
 import { deleteCheckpoint, restoreCheckpoint, saveCheckpoint } from "./checkpoint.mjs";
+import { LEASE_HOLDER } from "./state.mjs";
 import { runCmdOrThrow } from "./exec.mjs";
 import { countRules, postBugbotStatus, projectRules, semgrepRuleCount } from "./project-rules.mjs";
 import { runInSandbox } from "./drivers/sandbox.mjs";
@@ -365,7 +366,7 @@ export async function processSingleIssue(args) {
     return { status: "already_running", issue: args.issue.number };
   }
   // A lease in the shared state database, so a second process or machine never works the same issue.
-  const holder = `${os.hostname()}:${process.pid}`;
+  const holder = LEASE_HOLDER;
   const repoFull = `${args.repoConfig.owner}/${args.repoConfig.name}`;
   if (args.state?.acquireLease && !args.state.acquireLease(repoFull, args.issue.number, holder)) {
     args.logger?.warn?.("issue_leased_elsewhere", { issue: args.issue.number });

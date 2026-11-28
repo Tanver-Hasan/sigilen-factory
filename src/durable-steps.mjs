@@ -1,3 +1,4 @@
+import { writeJsonAtomic } from "./atomic-file.mjs";
 import path from "node:path";
 import fs from "node:fs";
 import { sendFactoryAlert } from "./alerts.mjs";
@@ -196,7 +197,7 @@ function readSelfTests() {
 function updateSelfTest(id, fn) {
   const all = readSelfTests();
   all[id] = fn(all[id] || { slowAttempts: 0, finishes: 0, done: false });
-  fs.writeFileSync(selfTestFile(), JSON.stringify(all, null, 2));
+  writeJsonAtomic(selfTestFile(), all);
 }
 export async function selfTestSlowStep(input) {
   updateSelfTest(input.id, (t) => ({ ...t, slowAttempts: t.slowAttempts + 1, startedAt: t.startedAt || new Date().toISOString() }));

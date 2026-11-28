@@ -86,7 +86,8 @@ import { buildPlannerRuntimeConfig, checkIssueReadiness, confirmUnansweredInstru
 import { selectModelTier } from "./scheduler.mjs";
 import { runManualSecurityReview, SecurityAuditLog } from "./security-gate.mjs";
 import { shepherdOpenPrs } from "./shepherd.mjs";
-import { openStateStore, StateStore } from "./state.mjs";
+import { LEASE_HOLDER, openStateStore, StateStore } from "./state.mjs";
+import { writeJsonAtomic } from "./atomic-file.mjs";
 import { isCrossSiteWrite } from "./http-guard.ts";
 import { renderControlUiHtml } from "./ui.ts";
 import { ensureBaseRepo } from "./worktree.mjs";
@@ -409,8 +410,7 @@ function setFocusTarget(next: Partial<FocusTarget>): FocusTarget {
     focusIssues: next.focusIssues ?? cur.focusIssues,
   };
   const focusPath = getFocusFilePath();
-  fs.mkdirSync(path.dirname(focusPath), { recursive: true });
-  fs.writeFileSync(focusPath, JSON.stringify(merged, null, 2) + "\n", "utf8");
+  writeJsonAtomic(focusPath, merged);
   logger.info("factory_focus_updated", merged);
   return merged;
 }
@@ -2016,8 +2016,7 @@ function loadSecurityReviewRuns(): SecurityReviewRunRecord[] {
 }
 function saveSecurityReviewRuns() {
   try {
-    fs.mkdirSync(path.dirname(securityReviewsPath()), { recursive: true });
-    fs.writeFileSync(securityReviewsPath(), JSON.stringify(securityReviewRuns.slice(-25), null, 2));
+    writeJsonAtomic(securityReviewsPath(), securityReviewRuns.slice(-25));
   } catch (err) {
     logger.warn("security_reviews_save_failed", { error: err instanceof Error ? err.message : String(err) });
   }
@@ -3256,7 +3255,14 @@ process.on("unhandledRejection", (reason) => {
 });
 process.on("uncaughtException", (err) => {
   logger.error("uncaught_exception", { error: err.stack || err.message });
-  process.exit(1);
+  // Save the running agents' work first (the same checkpointing as a normal stop, bounded by its timeouts), then
+  // exit non-zero so the supervisor restarts the factory. A second exception meanwhile waits for that work and exits.
+  if (shuttingDown) return void process.exit(1);
+  try {
+    shutdown("uncaughtException", 1);
+  } catch {
+    process.exit(1);
+  }
 });
 
 // Graceful shutdown: stop claiming work, reap worker containers so none keep editing worktrees
@@ -3282,7 +3288,7 @@ process.exit = ((code?: number) => {
   return realExit(code);
 }) as typeof process.exit;
 
-function shutdown(signal: string) {
+function shutdown(signal: string, exitCode = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
   logger.warn("factory_shutdown", { signal, activeRuns: activeRuns.length });
@@ -3307,7 +3313,7 @@ function shutdown(signal: string) {
     const reap = config.runtime.executionMode === "docker" ? cleanupOrphanWorkerContainers(logger) : Promise.resolve(0);
     await Promise.race([reap, new Promise((r) => setTimeout(r, 10_000))]);
   })();
-  void shutdownWork.finally(() => setTimeout(() => realExit(0), 200));
+  void shutdownWork.finally(() => setTimeout(() => realExit(exitCode), 200));
 }
 process.once("SIGTERM", () => shutdown("SIGTERM"));
 process.once("SIGINT", () => shutdown("SIGINT"));
@@ -3365,7 +3371,7 @@ if (process.env.FACTORY_AUTO_PROBE !== "false") {
         if (process.env.FACTORY_AUTO_RESUME_ON_BOOT !== "false") {
           // Leases survive process death for up to 2h; without clearing, resumes hit issue_leased_elsewhere
           // and durable pipelines exit immediately (active cards flash then disappear).
-          const clearedLeases = state.clearOrphanLeases?.(`${os.hostname()}:`) ?? 0;
+          const clearedLeases = state.clearOrphanLeases?.({ self: LEASE_HOLDER }) ?? 0;
           if (clearedLeases > 0) logger.info("orphan_issue_leases_cleared", { count: clearedLeases });
           const maxSlots = config.runtime.concurrency || 2;
           const freeSlots = Math.max(0, maxSlots - activeRuns.length);

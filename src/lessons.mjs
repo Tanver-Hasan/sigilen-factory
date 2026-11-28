@@ -1,5 +1,4 @@
-import fs from "node:fs";
-import path from "node:path";
+import { readJsonFile, writeJsonAtomic } from "./atomic-file.mjs";
 
 const MAX_LESSONS_PER_REPO = 40;
 const MAX_EVAL_HISTORY = 300;
@@ -78,25 +77,26 @@ export class LessonsAndEvalsStore {
   }
 
   _load() {
-    try {
-      if (fs.existsSync(this.filePath)) {
-        const parsed = JSON.parse(fs.readFileSync(this.filePath, "utf8"));
-        return {
-          lessons: parsed.lessons && typeof parsed.lessons === "object" ? parsed.lessons : {},
-          evals: Array.isArray(parsed.evals) ? parsed.evals : [],
-        };
-      }
-    } catch {
-      // Fall back to empty store on corrupt file
-    }
-    return { lessons: {}, evals: [] };
+    // A corrupt file is kept as <file>.corrupt-<time> instead of being overwritten by the next save.
+    const parsed = readJsonFile(this.filePath, null) || {};
+    return {
+      lessons: parsed.lessons && typeof parsed.lessons === "object" ? parsed.lessons : {},
+      evals: Array.isArray(parsed.evals) ? parsed.evals : [],
+    };
+  }
+
+  /**
+   * Pick up what other store instances wrote since this one was created. Each issue pipeline holds its own instance
+   * for hours while other pipelines, PR Pilot and the nightly jobs write the same file; saving a stale copy would
+   * drop their lessons and eval records. Every method that changes the store calls this first (the read, the change
+   * and the save run without yielding, so within the factory process no update is lost).
+   */
+  _reload() {
+    this.data = this._load();
   }
 
   _save() {
-    fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
-    const tmp = `${this.filePath}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, `${JSON.stringify(this.data, null, 2)}\n`, "utf8");
-    fs.renameSync(tmp, this.filePath);
+    writeJsonAtomic(this.filePath, this.data);
   }
 
   /**
@@ -106,6 +106,7 @@ export class LessonsAndEvalsStore {
   addLesson(repoFull, { source, rule, issueNumber = null, packages = [] }) {
     const cleanRule = sanitizeLessonRule(rule);
     if (!cleanRule || cleanRule.length < 12) return null;
+    this._reload();
     if (!this.data.lessons[repoFull]) this.data.lessons[repoFull] = [];
     const list = this.data.lessons[repoFull];
     const meta = extractLessonMetadata(cleanRule, packages);
@@ -164,6 +165,7 @@ export class LessonsAndEvalsStore {
    * - Decays stale single-occurrence lessons older than 30 days
    */
   consolidateLessons(repoFull, { nowMs = Date.now() } = {}) {
+    this._reload();
     const rawList = this.data.lessons[repoFull] || [];
     const beforeCount = rawList.length;
     const merged = [];
@@ -302,6 +304,7 @@ export class LessonsAndEvalsStore {
       gateBDefectsCaught,
       durationMs,
     };
+    this._reload();
     this.data.evals.push(entry);
     if (this.data.evals.length > MAX_EVAL_HISTORY) {
       this.data.evals.splice(0, this.data.evals.length - MAX_EVAL_HISTORY);

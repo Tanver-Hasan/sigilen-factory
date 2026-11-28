@@ -1,3 +1,4 @@
+import { writeJsonAtomic } from "./atomic-file.mjs";
 import { failureContext } from "./failure-context.mjs";
 import { durableReady } from "./durable-flag.mjs";
 import { failureSummary, recordFailure, shouldStop } from "./fingerprints.mjs";
@@ -1610,7 +1611,7 @@ function recordFlaky(config, repoFull, entry) {
     // first entry
   }
   data[repoFull] = [...(data[repoFull] || []), { ...entry, at: new Date().toISOString() }].slice(-50);
-  fs.writeFileSync(file, JSON.stringify(data, null, 2));
+  writeJsonAtomic(file, data);
 }
 
 /**

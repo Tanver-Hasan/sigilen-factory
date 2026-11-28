@@ -169,3 +169,31 @@ test("separate processes (two connections) see each other's commits and never dr
   cli.close();
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test("after a restart, leases of dead or earlier processes are dropped; a live process on this host keeps its lease", async () => {
+  const fsMod = await import("node:fs");
+  const osMod = await import("node:os");
+  const pathMod = await import("node:path");
+  const { StateStore: Store, LEASE_HOLDER, pidAlive } = await import("../src/state.mjs");
+  const dir = fsMod.mkdtempSync(pathMod.join(osMod.tmpdir(), "vf-orphan-lease-"));
+  const state = new Store(pathMod.join(dir, "state.json"));
+  try {
+    const host = osMod.hostname();
+    assert.match(LEASE_HOLDER, new RegExp(`:${process.pid}:[0-9a-f]{8}$`));
+    assert.equal(pidAlive(process.pid), true);
+    state.acquireLease("o/r", 1, LEASE_HOLDER); // held by this process now
+    state.acquireLease("o/r", 2, `${host}:${process.pid}:0ldb00t0`); // an earlier start with the same pid (container restart)
+    state.acquireLease("o/r", 3, `${host}:${process.pid}`); // the pre-upgrade holder format
+    state.acquireLease("o/r", 4, `${host}:424242:aaaaaaaa`); // a dead process on this host
+    state.acquireLease("o/r", 5, `${host}:515151:bbbbbbbb`); // a live CLI run on this host
+    state.acquireLease("o/r", 6, "old-container:7:cccccccc"); // the container before it was recreated
+    const cleared = state.clearOrphanLeases({ self: LEASE_HOLDER, isAlive: (pid) => pid === 515151 });
+    assert.equal(cleared, 4);
+    assert.equal(state.leaseHolder("o/r", 1), LEASE_HOLDER);
+    assert.equal(state.leaseHolder("o/r", 5), `${host}:515151:bbbbbbbb`);
+    for (const n of [2, 3, 4, 6]) assert.equal(state.leaseHolder("o/r", n), null, `lease on #${n} is released`);
+  } finally {
+    state.close();
+    fsMod.rmSync(dir, { recursive: true, force: true });
+  }
+});
