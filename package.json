@@ -28,7 +28,8 @@
     "workflow:web": "workflow web --backend @workflow/world-postgres",
     "chaos": "node scripts/chaos.mjs",
     "redeploy": "node scripts/redeploy.mjs",
-    "lint:skills": "node scripts/lint-skills.mjs"
+    "lint:skills": "node scripts/lint-skills.mjs",
+    "eval:ablate": "node scripts/eval-ablate.mjs"
   },
   "dependencies": {
     "@earendil-works/pi-ai": "1.6.1",

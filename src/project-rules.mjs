@@ -19,6 +19,8 @@ const clean = (text) =>
  */
 /** @param {{ repoConfig?: any, stateFile?: string | null, worktreePath?: string | null, maxChars?: number }} [params] */
 export function projectRules({ repoConfig, stateFile = null, worktreePath = null, maxChars = 12_000 } = {}) {
+  // Ablation (eval:ablate): replay with the project rules left out to measure whether they help.
+  if (process.env.FACTORY_DISABLE_PROJECT_RULES === "true") return "";
   const parts = [];
   const curated = repoConfig?.name ? path.join(FACTORY_ROOT, "rules", "review", `${repoConfig.name}.md`) : null;
   if (curated && fs.existsSync(curated)) {

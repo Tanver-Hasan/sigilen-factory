@@ -61,6 +61,7 @@ const summary = {
   githubWritesSkipped: dryRunActions.length,
   runs,
 };
+if (process.argv.includes("--json")) console.log(JSON.stringify(summary));
 console.log(JSON.stringify(summary, null, 2));
 if (process.argv.includes("--update-baseline")) {
   fs.writeFileSync(baselineFile, JSON.stringify(summary, null, 2));

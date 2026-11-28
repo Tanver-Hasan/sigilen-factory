@@ -730,7 +730,8 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
         contextPack.packages || []
       );
 
-      const lessonsBlock = lessonsStore.formatLessonsPromptBlock(repoFull, {
+      // Ablation (eval:ablate): FACTORY_DISABLE_LESSONS=true leaves the learned lessons out of the prompt.
+      const lessonsBlock = process.env.FACTORY_DISABLE_LESSONS === "true" ? "" : lessonsStore.formatLessonsPromptBlock(repoFull, {
         packages: issueMeta.packages,
         domains: issueMeta.domains,
       });
