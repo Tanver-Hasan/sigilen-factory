@@ -161,6 +161,13 @@ export function issueSize(body) {
   return { criteria, packages, large: criteria > maxCriteria || packages > maxPackages };
 }
 
+/** True when every CLI in the verifier chain is in a cooldown right now. */
+export function noVerifierAvailable(config, state) {
+  const chain = [config.runtime.verifierDriver, ...String(config.runtime.verifierFailover || "").split(",")].map((d) => String(d || "").trim()).filter(Boolean);
+  if (chain.length === 0 || typeof state?.isDriverCoolingDown !== "function") return false;
+  return chain.every((d) => state.isDriverCoolingDown(d));
+}
+
 /** True when every CLI in the implementer chain is in a cooldown right now. */
 export function noImplementerAvailable(config, state) {
   const chain = [config.runtime.implementerDriver, ...String(config.runtime.implementerFailover || "").split(",")].map((d) => String(d || "").trim()).filter(Boolean);
@@ -333,7 +340,17 @@ let durableIssueRunner = null;
 export function setDurableIssueRunner(fn) {
   durableIssueRunner = fn;
 }
-export const runIssue = (args) => (durableIssueRunner ? durableIssueRunner(args) : processSingleIssue(args));
+export const runIssue = (args) => {
+  // One owner per issue: do not start a second run (durable or direct) while another holds the issue's lease. Starting
+  // and bouncing ended durable runs as "already running" and made issues look claimed and abandoned (#1155 / PR #1335).
+  const repoFull = `${args.repoConfig.owner}/${args.repoConfig.name}`;
+  const holder = args.state?.leaseHolder?.(repoFull, args.issue.number);
+  if (holder) {
+    args.logger?.info?.("issue_start_skipped_leased", { issue: args.issue.number, holder });
+    return Promise.resolve({ status: "already_running", issue: args.issue.number });
+  }
+  return durableIssueRunner ? durableIssueRunner(args) : processSingleIssue(args);
+};
 
 const ISSUE_LOCKS = new Set();
 
@@ -369,7 +386,8 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
   const runItem = state.getItem(`${repoConfig.owner}/${repoConfig.name}`, issue.number) || {};
   // No capacity, no claim: when every implementer CLI is paused (rate limit, credits), leave the issue in the queue
   // untouched instead of claiming it, failing over through paused CLIs and pausing it again.
-  if (!runItem.implCompleted && noImplementerAvailable(config, state)) {
+  // Implemented work resumes at the gates: it needs a free verifier (Gate B) instead of an implementer.
+  if (runItem.implCompleted ? noVerifierAvailable(config, state) : noImplementerAvailable(config, state)) {
     logger?.info?.("issue_not_claimed_no_capacity", { issue: issue.number });
     return { status: "no_capacity", issue: issue.number };
   }

@@ -253,6 +253,12 @@ export class StateStore {
     });
   }
 
+  /** The holder of an unexpired lease on the issue, or null (another run is working on it). */
+  leaseHolder(repoFull, issueNumber, nowMs = Date.now()) {
+    const row = this.db.prepare("SELECT holder, expires_at FROM issue_leases WHERE key = ?").get(this.itemKey(repoFull, issueNumber));
+    return row && Date.parse(String(row.expires_at)) > nowMs ? String(row.holder) : null;
+  }
+
   releaseLease(repoFull, issueNumber, holder) {
     this.db.prepare("DELETE FROM issue_leases WHERE key = ? AND holder = ?").run(this.itemKey(repoFull, issueNumber), holder);
   }

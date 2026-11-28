@@ -79,6 +79,30 @@ test("#1129: no claim when every implementer CLI is paused; a paused issue goes 
   cooling.delete("cursor");
   assert.equal(noImplementerAvailable(config, state), false, "one free CLI is enough");
   const src = fs.readFileSync(new URL("../src/orchestrator.mjs", import.meta.url), "utf8");
-  assert.match(src, /if \(!runItem\.implCompleted && noImplementerAvailable\(config, state\)\) \{/);
+  assert.match(src, /if \(runItem\.implCompleted \? noVerifierAvailable\(config, state\) : noImplementerAvailable\(config, state\)\) \{/);
   assert.match(src, /add: \[config\.labels\.queued\],\s+remove: \[config\.labels\.inProgress\],\s+\}\);\s+state\.upsertItem\(repoFull, issue\.number, \{ stage: "paused_rate_limit" \}\);/);
+});
+
+test("#1155 / PR #1335: no second start while another run holds the lease; implemented work needs a free verifier", async () => {
+  const fsMod = await import("node:fs");
+  const osMod = await import("node:os");
+  const pathMod = await import("node:path");
+  const { StateStore } = await import("../src/state.mjs");
+  const { runIssue, noVerifierAvailable } = await import("../src/orchestrator.mjs");
+  const dir = fsMod.mkdtempSync(pathMod.join(osMod.tmpdir(), "vf-lease-"));
+  const state = new StateStore(pathMod.join(dir, "state.json"));
+  try {
+    assert.equal(state.acquireLease("o/r", 7, "other-host:1"), true);
+    assert.equal(state.leaseHolder("o/r", 7), "other-host:1");
+    const res = await runIssue({ repoConfig: { owner: "o", name: "r" }, issue: { number: 7 }, state, logger: null });
+    assert.deepEqual(res, { status: "already_running", issue: 7 });
+    state.releaseLease("o/r", 7, "other-host:1");
+    assert.equal(state.leaseHolder("o/r", 7), null);
+  } finally {
+    state.close();
+    fsMod.rmSync(dir, { recursive: true, force: true });
+  }
+  const cooling = new Set(["cursor", "claude"]);
+  assert.equal(noVerifierAvailable({ runtime: { verifierDriver: "cursor", verifierFailover: "claude" } }, { isDriverCoolingDown: (d) => cooling.has(d) }), true);
+  assert.equal(noVerifierAvailable({ runtime: { verifierDriver: "cursor", verifierFailover: "claude,devin" } }, { isDriverCoolingDown: (d) => cooling.has(d) }), false);
 });
