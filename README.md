@@ -673,6 +673,21 @@ gate integrity, secrets or security findings become a question for you instead. 
 issue is moved on automatically at most `FACTORY_UNBLOCK_RESEARCH_MAX` (2) times, so research cannot become a retry
 loop. Every diagnosis is posted on the issue and its lesson is kept. `FACTORY_UNBLOCK_RESEARCH=false` turns it off.
 
+## Research runs: strongest model, cached project knowledge, a daily budget
+
+- **Model:** task briefs and unblock research run on the most capable model: Claude Fable 5.2 by default
+  (`FACTORY_RESEARCH_MODEL`, else `FACTORY_PLANNER_MODEL`), failing over only to the CLIs in
+  `FACTORY_RESEARCH_FAILOVER` (default `cursor` on its strongest model). There is no fallback to a weaker default
+  model: with no listed CLI available there is no research run, and the factory carries on without it.
+- **Project knowledge, cached:** `src/project-knowledge.mjs` builds a project map with plain code (no model, no
+  tokens; about 20 ms on VerifyX): the repository's rules, every package with its purpose and check commands, scripts,
+  design documents, migrations, and any facts the repository keeps in `.factory/project-knowledge.md`. It is rebuilt
+  only when the default branch moves and kept in `<state>/project-knowledge/`. It is the first section of every
+  research prompt and is the same text until the repository's structure changes, so prompt caches can reuse it and
+  research starts from the map instead of exploring the layout again. `FACTORY_PROJECT_KNOWLEDGE=false` turns it off.
+- **Budget:** research runs are counted per day (`<state>/research-budget.json`); past
+  `FACTORY_RESEARCH_MAX_PER_DAY` (40; 0 = no limit) briefs and unblock research are skipped until the next day.
+
 ## Research & Plan
 
 - The planner is read-only on GitHub (optional `FACTORY_PLANNER_GH_TOKEN`), issue text is treated as untrusted,

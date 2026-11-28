@@ -5,6 +5,7 @@
 // FACTORY_UNBLOCK_RESEARCH_MAX (2) times, so research can never turn into an endless retry loop.
 import crypto from "node:crypto";
 import { renderPrompt } from "./config.mjs";
+import { knowledgePrefix } from "./project-knowledge.mjs";
 
 export const UNBLOCK_ACTIONS = ["retry_with_plan", "rerun_ci", "wait_for", "needs_owner", "factory_problem"];
 // Blocks the factory never retries on its own: tampering with gates or CI config, secrets, security findings.
@@ -119,9 +120,9 @@ export function formatDiagnosis(diagnosis, decision) {
  *   api: { editIssueLabels: Function, commentOnIssue: Function, rerunFailedRuns?: Function, fetchIssueStates?: Function },
  *   deferForPrerequisites?: Function, evidenceFor?: (item: any) => { cause?: string, failures?: string, outputs?: any[] },
  *   onLesson?: (repoFull: string, issue: number, lesson: string) => void, onHarnessGap?: (repoFull: string, issue: number, gap: any) => void,
- *   live?: Set<number>, limit?: number }} params
+ *   live?: Set<number>, limit?: number, projectKnowledge?: string, takeBudget?: () => boolean }} params
  */
-export async function researchBlockedIssues({ config, repoConfig, state, logger = null, basePath, invoke, extractJson, api, deferForPrerequisites = null, evidenceFor = () => ({}), onLesson = () => {}, onHarnessGap = () => {}, live = new Set(), limit = Number(process.env.FACTORY_UNBLOCK_RESEARCH_BATCH) || 1 }) {
+export async function researchBlockedIssues({ config, repoConfig, state, logger = null, basePath, invoke, extractJson, api, deferForPrerequisites = null, evidenceFor = () => ({}), onLesson = () => {}, onHarnessGap = () => {}, live = new Set(), limit = Number(process.env.FACTORY_UNBLOCK_RESEARCH_BATCH) || 1, projectKnowledge = "", takeBudget = () => true }) {
   if (!unblockResearchEnabled()) return [];
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const L = config.labels;
@@ -129,7 +130,13 @@ export async function researchBlockedIssues({ config, repoConfig, state, logger 
   for (const item of selectUnblockCandidates({ items: state.listItems?.() || [], repoFull, live }).slice(0, limit)) {
     const n = item.issueNumber;
     const key = blockKey(item.reason);
+    // The daily research budget is used up: leave the block for a later pass (or the owner).
+    if (!takeBudget()) {
+      logger?.info?.("unblock_research_skipped_budget", { issue: n });
+      break;
+    }
     const prompt = renderPrompt("unblock-research", {
+      PROJECT_KNOWLEDGE: knowledgePrefix(projectKnowledge),
       REPO: repoFull,
       BRANCH: repoConfig.defaultBranch || "main",
       ISSUE_NUMBER: n,

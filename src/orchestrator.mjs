@@ -73,9 +73,10 @@ import {
   markPullRequestReady,
 } from "./github.mjs";
 import { extractLessonMetadata, LessonsAndEvalsStore } from "./lessons.mjs";
-import { buildPlannerRuntimeConfig, checkIssueReadiness, clarifyUnclearIssue } from "./planner.mjs";
+import { checkIssueReadiness, clarifyUnclearIssue } from "./planner.mjs";
 import { buildTaskBrief, taskBriefEnabled, withTaskBrief } from "./task-brief.mjs";
 import { researchBlockedIssues, unblockResearchEnabled } from "./unblock-research.mjs";
+import { buildResearchRuntimeConfig, getProjectKnowledge, takeResearchBudget } from "./project-knowledge.mjs";
 import { blockCause } from "./ops.mjs";
 import { recordPapercuts } from "./papercuts.mjs";
 import { rerunFailedRuns } from "./github.mjs";
@@ -648,15 +649,16 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
       let briefBuilt = Boolean(priorState?.taskBrief?.markdown);
       let briefNeedsDecision = "";
       // Effort scales with the task: a simple (fast-tier, e.g. docs) issue that already has criteria gets no research run.
-      if (taskBriefEnabled() && !briefBuilt && (priorState?.taskBriefTries || 0) < 2 && !(tier === "fast" && readiness.ready)) {
+      if (taskBriefEnabled() && !briefBuilt && (priorState?.taskBriefTries || 0) < 2 && !(tier === "fast" && readiness.ready) && takeResearchBudget(config.runtime.stateFile, "task_brief")) {
         updateIssuePipeline(repoFull, issue.number, { phase: "implementing", currentStep: "Research agent writing the task brief (criteria, files, tests, example)" });
         const briefed = await buildTaskBrief({
-          config: buildPlannerRuntimeConfig(config, "auto").plannerConfig,
+          config: buildResearchRuntimeConfig(config),
           repoConfig,
           issue,
           state,
           logger: log,
           basePath: wt.basePath,
+          projectKnowledge: await getProjectKnowledge({ config, repoConfig, basePath: wt.basePath }).catch(() => ""),
           invoke: invokeAgent,
           extractJson: extractFinalJson,
         }).catch((err) => ({ brief: null, error: err instanceof Error ? err.message : String(err) }));
@@ -1751,12 +1753,17 @@ export function startUnblockResearch({ config, repoConfig, state, logger = null,
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const live = new Set((getLiveAgentsSnapshot().pipelines || []).filter((p) => p.repo === repoFull).map((p) => p.issueNumber));
   unblockResearchRunning = true;
-  void researchBlockedIssues({
-    config: buildPlannerRuntimeConfig(config, "auto").plannerConfig,
+  const basePath = path.join(config.runtime.reposDir, repoConfig.name);
+  void getProjectKnowledge({ config, repoConfig, basePath })
+    .catch(() => "")
+    .then((projectKnowledge) => researchBlockedIssues({
+    config: buildResearchRuntimeConfig(config),
     repoConfig,
     state,
     logger,
-    basePath: path.join(config.runtime.reposDir, repoConfig.name),
+    basePath,
+    projectKnowledge,
+    takeBudget: () => takeResearchBudget(config.runtime.stateFile, "unblock"),
     invoke,
     extractJson: extractFinalJson,
     api: { editIssueLabels, commentOnIssue, rerunFailedRuns, fetchIssueStates },
@@ -1773,7 +1780,7 @@ export function startUnblockResearch({ config, repoConfig, state, logger = null,
     onHarnessGap: (repo, issue, gap) => {
       recordPapercuts(config.runtime.stateFile, { repo, issue, role: "research", papercuts: [gap] });
     },
-  })
+  }))
     .catch((err) => logger?.warn?.("unblock_research_sweep_failed", { error: err instanceof Error ? err.message : String(err) }))
     .finally(() => {
       unblockResearchRunning = false;

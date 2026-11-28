@@ -5,6 +5,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { renderPrompt } from "./config.mjs";
+import { knowledgePrefix } from "./project-knowledge.mjs";
 
 export const BRIEF_MARKER = "## Task brief (from the factory's research agent)";
 const MAX_BRIEF_CHARS = 7000;
@@ -86,11 +87,12 @@ export const taskBriefEnabled = (env = process.env) => env.FACTORY_TASK_BRIEF !=
 /**
  * Run the research agent for one issue. Returns `{ brief, markdown, needsDecision, driver, model }`, or
  * `{ brief: null, error }` when the run failed or returned nothing usable (the issue is then built without a brief).
- * @param {{ config: any, repoConfig: any, issue: any, state?: any, logger?: any, basePath: string, invoke: Function, extractJson: Function }} params
+ * @param {{ config: any, repoConfig: any, issue: any, state?: any, logger?: any, basePath: string, invoke: Function, extractJson: Function, projectKnowledge?: string }} params
  */
-export async function buildTaskBrief({ config, repoConfig, issue, state = null, logger = null, basePath, invoke, extractJson }) {
+export async function buildTaskBrief({ config, repoConfig, issue, state = null, logger = null, basePath, invoke, extractJson, projectKnowledge = "" }) {
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const prompt = renderPrompt("task-brief", {
+    PROJECT_KNOWLEDGE: knowledgePrefix(projectKnowledge),
     REPO: repoFull,
     BRANCH: repoConfig.defaultBranch || "main",
     ISSUE_NUMBER: issue.number,
