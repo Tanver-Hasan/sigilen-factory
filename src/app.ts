@@ -38,6 +38,8 @@ import { FACTORY_ROOT, getRepoConfig, loadConfig } from "./config.mjs";
 import { listAttempts, listTranscripts, planQuality, readTranscript, summarizeAttempts, transcriptsDir } from "./evals.mjs";
 import { computeScorecard } from "./scorecard.mjs";
 import { bottleneckReport } from "./bottlenecks.mjs";
+import { analyzeWatch, appendSnapshot, buildSnapshot, parseDockerStats, pruneSnapshots, readSnapshots } from "./watch.mjs";
+import { researchBudgetStatus } from "./project-knowledge.mjs";
 import { recordWastePapercuts, wasteReport } from "./waste-report.mjs";
 import { readFindingStats } from "./finding-check.mjs";
 import { computeLeadTimeStats } from "./lead-time.mjs";
@@ -2230,6 +2232,44 @@ app.get("/api/metrics/bottlenecks", (c) => {
     })
   );
 });
+// Watch recorder: one snapshot of the factory every five minutes, kept on the state volume, so a stretch of
+// unattended running can be analysed afterwards (GET /api/watch/report?hours=5). FACTORY_WATCH=false turns it off.
+let lastWatchAt = new Date().toISOString();
+async function recordWatchSnapshot() {
+  if (process.env.FACTORY_WATCH === "false") return null;
+  const config = loadConfig();
+  const rc = getRepoConfig(config, getFocusTarget().repo);
+  const repoFull = `${rc.owner}/${rc.name}`;
+  const state = getSharedStateStore();
+  const stats = config.runtime.executionMode === "docker" ? await runCmd("docker", ["stats", "--no-stream", "--format", "{{json .}}"], { timeoutMs: 20_000 }).catch(() => null) : null;
+  const since = lastWatchAt;
+  lastWatchAt = new Date().toISOString();
+  const snapshot = buildSnapshot({
+    bootId: LEASE_HOLDER,
+    items: state.listItems().filter((it: Record<string, any>) => it.repo === repoFull),
+    pipelines: (getLiveAgentsSnapshot().pipelines || []).filter((p: Record<string, any>) => p.repo === repoFull),
+    slots: config.runtime.concurrency || 2,
+    drivers: state.data.driverHealth || {},
+    research: researchBudgetStatus(config.runtime.stateFile),
+    logs: readLogs({ level: "warn", since, days: 1, limit: 3000 }),
+    containers: parseDockerStats(String(stats?.stdout || "")),
+    attempts: listAttempts(state, { repo: repoFull, limit: 500 }),
+  });
+  appendSnapshot(config.runtime.stateFile, snapshot);
+  pruneSnapshots(config.runtime.stateFile);
+  return snapshot;
+}
+new Cron(process.env.FACTORY_WATCH_SCHEDULE || "*/5 * * * *", { protect: true }, () => {
+  void recordWatchSnapshot().catch((err) => logger.warn("watch_snapshot_failed", { error: err instanceof Error ? err.message : String(err) }));
+});
+setTimeout(() => void recordWatchSnapshot().catch(() => {}), 45_000).unref();
+app.get("/api/watch", (c) => {
+  const snapshots = readSnapshots(loadConfig().runtime.stateFile, { hours: Number(c.req.query("hours")) || 5 });
+  return c.json({ count: snapshots.length, first: snapshots[0]?.at ?? null, latest: snapshots.at(-1) ?? null });
+});
+app.get("/api/watch/report", (c) => c.json(analyzeWatch(readSnapshots(loadConfig().runtime.stateFile, { hours: Number(c.req.query("hours")) || 5 }))));
+app.post("/api/watch/snapshot", async (c) => c.json({ snapshot: await recordWatchSnapshot() }));
+
 app.get("/api/metrics/lead-time", (c) =>
   c.json({ stages: computeLeadTimeStats(getSharedStateStore().listItems()) })
 );
