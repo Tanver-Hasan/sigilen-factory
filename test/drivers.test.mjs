@@ -415,6 +415,23 @@ test("open PRs stay on the active pipeline until deploy, then the slot is releas
       getLiveAgentsSnapshot().pipelines.some((p) => p.issueNumber === issueNumber),
       false
     );
+
+    // Path-filtered merge: no Deploy workflow → deploy_skipped must drop the card (#1165 / PR #1332).
+    syncPipelinesWithTrackedItems([
+      { repo, issueNumber, title: "Hold until deploy", stage: "merged", prNumber: 42 },
+    ]);
+    assert.equal(
+      getLiveAgentsSnapshot().pipelines.find((p) => p.issueNumber === issueNumber)?.phase,
+      "deploying"
+    );
+    syncPipelinesWithTrackedItems([
+      { repo, issueNumber, title: "Hold until deploy", stage: "deploy_skipped", prNumber: 42 },
+    ]);
+    assert.equal(
+      getLiveAgentsSnapshot().pipelines.some((p) => p.issueNumber === issueNumber),
+      false,
+      "deploy_skipped clears the deploying card"
+    );
   } finally {
     finishIssuePipeline(repo, issueNumber);
     finishIssuePipeline(repo, 99002);

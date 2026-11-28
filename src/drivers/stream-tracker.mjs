@@ -79,7 +79,9 @@ export function finishIssuePipeline(repo, issueNumber) {
 }
 
 const PIPELINE_HOLD_STAGES = new Set(["pr_open", "ready_for_review", "merged", "monitoring_deploy"]);
-const PIPELINE_RELEASE_STAGES = new Set(["deployed", "deploy_failed", "blocked"]);
+// deploy_skipped: no Deploy workflow started (path filter) within FACTORY_NO_DEPLOY_RELEASE_MIN — drop the card
+// the same way a finished deploy does, or Mission Control keeps "deploying" forever (#1165 / PR #1332).
+const PIPELINE_RELEASE_STAGES = new Set(["deployed", "deploy_failed", "deploy_skipped", "completed", "blocked"]);
 const POST_PR_PHASES = new Set([
   "creating_pr",
   "pr_review",
