@@ -2,8 +2,10 @@ import { SuggestedDecisions } from "./SuggestedDecisions";
 import { useEffect, useState } from "react";
 import { InboxCard } from "./InboxCard";
 
+type Kind = "decision" | "blocked" | "ready" | "rules" | "coordinator" | "credentials" | "watchdog" | "self_test" | "papercut";
+
 interface InboxEntry {
-  kind: "decision" | "blocked" | "ready" | "rules" | "coordinator" | "credentials" | "watchdog" | "self_test";
+  kind: Kind;
   issue?: number;
   pr?: number | null;
   title?: string;
@@ -11,17 +13,26 @@ interface InboxEntry {
   at?: string;
   ageDays?: number | null;
   stale?: boolean;
+  research?: { action?: string; rootCause?: string; question?: string; recommendation?: string } | null;
 }
 
-const KIND_LABEL: Record<InboxEntry["kind"], string> = {
-  decision: "Decision needed",
-  blocked: "Blocked",
-  ready: "Ready to queue",
+type GroupId = "decision" | "blocked" | "ready" | "factory";
+
+/** The four things this screen asks of the owner, in the order they matter. */
+const GROUPS: Array<{ id: GroupId; label: string; help: string; chip: string; dot: string }> = [
+  { id: "decision", label: "Decisions", help: "A question only you can answer. The research agent has already tried to settle it from the code.", chip: "border-amber-400/50 bg-amber-500/15 text-amber-100", dot: "bg-amber-400" },
+  { id: "blocked", label: "Blocked", help: "Work the factory stopped on. Retry it with instructions, send it back to the queue, or close it.", chip: "border-rose-400/50 bg-rose-500/15 text-rose-100", dot: "bg-rose-400" },
+  { id: "ready", label: "Ready to queue", help: "Checked against main and ready to build. Queue the ones you want done.", chip: "border-emerald-400/50 bg-emerald-500/15 text-emerald-100", dot: "bg-emerald-400" },
+  { id: "factory", label: "Factory health", help: "Problems with the factory itself: logins, rules to approve, recurring environment faults.", chip: "border-sky-400/50 bg-sky-500/15 text-sky-100", dot: "bg-sky-400" },
+];
+const groupOf = (kind: Kind): GroupId => (kind === "decision" || kind === "blocked" || kind === "ready" ? kind : "factory");
+const FACTORY_LABEL: Partial<Record<Kind, string>> = {
   rules: "Rules to approve",
-  coordinator: "Questions before building",
+  coordinator: "Question before building",
   credentials: "Login or token",
-  watchdog: "Factory health",
+  watchdog: "Health alert",
   self_test: "Self-test failed",
+  papercut: "Recurring factory problem",
 };
 
 /** Everything that needs the owner, in one place (the factory mostly waits on these). */
@@ -42,6 +53,7 @@ export function InboxView({
     parked?: { total: number; groups: Array<{ name: string; items: Array<{ issue: number; title: string; parkedBy: string }> }> };
   } | null>(null);
   const [error, setError] = useState("");
+  const [filter, setFilter] = useState<GroupId | "all">("all");
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [bulkBusy, setBulkBusy] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
@@ -89,27 +101,56 @@ export function InboxView({
     };
   }, [reloadKey]);
 
+  const entries = data?.entries ?? [];
+  const byGroup = (id: GroupId) => entries.filter((e) => groupOf(e.kind) === id);
+  const oldest = Math.max(0, ...entries.map((e) => e.ageDays ?? 0));
+  const visibleGroups = GROUPS.filter((g) => (filter === "all" || filter === g.id) && byGroup(g.id).length > 0);
+
   return (
-    <section className="rounded-2xl border border-white/[0.07] bg-surface-1 p-5" aria-labelledby="inbox-title">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 id="inbox-title" className="text-base font-semibold text-white">
-          Needs you{data ? ` (${data.total})` : ""}
+    <section className="rounded-2xl border border-white/[0.07] bg-surface-1 p-4 sm:p-5" aria-labelledby="inbox-title">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+        <h2 id="inbox-title" className="text-lg font-semibold text-white">
+          Needs you
         </h2>
-        <button type="button" className="btn" onClick={() => void fetch("/api/self-test", { method: "POST" })}>
-          Run self-test
-        </button>
+        {data && data.total > 0 && (
+          <span className="text-[12px] text-slate-400">
+            {data.total} item{data.total === 1 ? "" : "s"}
+            {oldest > 0 ? ` · oldest has waited ${oldest} day${oldest === 1 ? "" : "s"}` : ""}
+          </span>
+        )}
       </div>
-      <SuggestedDecisions repoFull={repoFull} onChanged={() => setReloadKey((k) => k + 1)} />
-      <p className="mt-1 text-[12px] text-slate-400">
-        Decisions, blocked work, issues ready to queue, approvals and factory health in one list, oldest first. Select several to act on them at
-        once. A daily digest goes to your alert channel.
-      </p>
-      {error && <p className="mt-3 text-[12px] text-rose-300">Could not load the inbox: {error}</p>}
-      {!data && !error && <p className="mt-3 text-[12px] text-slate-400">Loading…</p>}
-      {data && data.total === 0 && <p className="mt-3 text-[12px] text-emerald-300">Nothing needs you right now.</p>}
+      <p className="mt-1 text-[12px] text-slate-400">The factory works on everything else by itself. What is here is waiting on you.</p>
+
+      {data && data.total > 0 && (
+        <div className="mt-3 flex flex-wrap gap-1.5" role="group" aria-label="Show">
+          <button type="button" aria-pressed={filter === "all"} onClick={() => setFilter("all")} className={`rounded-full border px-3 py-1 text-[12px] font-semibold transition ${filter === "all" ? "border-blue-400/60 bg-blue-500/20 text-blue-100" : "border-white/10 text-slate-300 hover:bg-white/5"}`}>
+            All <span className="tabular-nums opacity-80">{data.total}</span>
+          </button>
+          {GROUPS.map((g) => {
+            const n = byGroup(g.id).length;
+            if (n === 0) return null;
+            return (
+              <button key={g.id} type="button" aria-pressed={filter === g.id} onClick={() => setFilter(filter === g.id ? "all" : g.id)} className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[12px] font-semibold transition ${filter === g.id ? g.chip : "border-white/10 text-slate-300 hover:bg-white/5"}`}>
+                <span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${g.dot}`} />
+                {g.label} <span className="tabular-nums opacity-80">{n}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {error && <p className="mt-3 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[12px] text-rose-200">Could not load: {error}</p>}
+      {!data && !error && <p className="mt-4 text-[12px] text-slate-400">Loading…</p>}
+      {data && data.total === 0 && (
+        <div className="mt-4 rounded-xl border border-emerald-500/25 bg-emerald-500/[0.06] px-4 py-6 text-center">
+          <div className="text-sm font-semibold text-emerald-200">Nothing needs you right now</div>
+          <div className="mt-1 text-[12px] text-slate-400">The factory is working through the queue on its own.</div>
+        </div>
+      )}
+
       {selected.size > 0 && (
-        <div className="sticky top-2 z-10 mt-3 flex flex-wrap items-center gap-2 rounded-xl border border-blue-500/30 bg-surface-2 px-3 py-2 text-[12px]" role="toolbar" aria-label="Bulk actions">
-          <span className="font-semibold text-slate-200">{selected.size} selected</span>
+        <div className="sticky top-2 z-10 mt-3 flex flex-wrap items-center gap-2 rounded-xl border border-blue-500/40 bg-surface-2 px-3 py-2 text-[12px] shadow-lg" role="toolbar" aria-label="Actions for the selected issues">
+          <span className="font-semibold text-slate-100">{selected.size} selected</span>
           <span className="flex-1" />
           <button type="button" className="btn btn-primary" disabled={bulkBusy} onClick={() => void bulk("approve")}>
             Approve
@@ -120,104 +161,106 @@ export function InboxView({
           <button type="button" className="btn" disabled={bulkBusy} onClick={() => void bulk("defer")}>
             Defer
           </button>
-          <button type="button" className="btn" disabled={bulkBusy} onClick={() => void bulk("park")} title="Leave for later (adds horizon:later)">
+          <button type="button" className="btn" disabled={bulkBusy} onClick={() => void bulk("park")} title="Leave for later">
             Park
           </button>
           <button type="button" className="btn btn-danger" disabled={bulkBusy} onClick={() => void bulk("close")}>
             Close
           </button>
-          <button type="button" className="btn" disabled={bulkBusy} onClick={() => setSelected(new Set())}>
+          <button type="button" className="text-[12px] text-slate-400 hover:text-white" disabled={bulkBusy} onClick={() => setSelected(new Set())}>
             Clear
           </button>
         </div>
       )}
-      <ul className="mt-3 space-y-2">
-        {data?.entries.map((e, i) =>
-          e.issue && ["decision", "blocked", "ready"].includes(e.kind) ? (
-            <InboxCard
-              key={`${e.kind}-${e.issue}`}
-              entry={{ ...e, issue: e.issue }}
-              repoFull={repoFull}
-              selected={selected.has(e.issue)}
-              onToggleSelect={() => toggle(e.issue as number)}
-              onDiscuss={onDiscuss}
-              onShowCard={(n) => onOpen("backlog", n)}
-              onDone={(message) => {
-                flash?.(message);
-                setReloadKey((k) => k + 1);
-              }}
-            />
-          ) : (
-          <li key={`${e.kind}-${e.issue ?? i}`} className="rounded-xl border border-white/[0.07] bg-white/[0.02] px-3 py-2.5 text-[12px]">
-            <div className="flex flex-wrap items-center gap-2">
-              {e.issue && ["decision", "blocked", "ready"].includes(e.kind) ? (
-                <input
-                  type="checkbox"
-                  aria-label={`Select #${e.issue}`}
-                  checked={selected.has(e.issue)}
-                  onChange={() => toggle(e.issue as number)}
-                  className="h-3.5 w-3.5 accent-blue-500"
-                />
-              ) : null}
-              <span className="rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[11px] font-semibold text-amber-200">{KIND_LABEL[e.kind] || e.kind}</span>
-              {typeof e.ageDays === "number" && (
-                <span className={`text-[11px] ${e.stale ? "font-semibold text-rose-300" : "text-slate-500"}`}>
-                  {e.ageDays === 0 ? "today" : `waiting ${e.ageDays} day${e.ageDays === 1 ? "" : "s"}`}
-                </span>
-              )}
-              {e.issue ? (
-                <a href={`https://github.com/${repoFull}/issues/${e.issue}`} target="_blank" rel="noreferrer" className="font-semibold text-white hover:underline">
-                  #{e.issue} {e.title}
-                </a>
-              ) : null}
-              {e.pr ? (
-                <a href={`https://github.com/${repoFull}/pull/${e.pr}`} target="_blank" rel="noreferrer" className="font-mono text-[11px] text-emerald-200 hover:underline">
-                  PR #{e.pr} ↗
-                </a>
-              ) : null}
-              {(e.kind === "decision" || e.kind === "blocked") && e.issue ? (
-                <span className="ml-auto flex gap-2">
-                  <button type="button" className="btn btn-primary" onClick={() => onDiscuss(e.issue as number)} title="Discuss with the research agent, then retry, return to the queue, close or redesign">
-                    Discuss
-                  </button>
-                  <button type="button" className="btn" onClick={() => onOpen("backlog", e.issue)} title="Jump to this issue's card in Build (retry, merge anyway, defer, close)">
-                    Show card in Build
-                  </button>
-                </span>
-              ) : null}
-              {e.kind === "decision" && e.issue ? (
-                <button type="button" className="btn" onClick={() => void one(e.issue as number, "park")} title="Leave for later (adds horizon:later)">
-                  Park
-                </button>
-              ) : null}
-              {e.kind === "rules" && (
-                <button type="button" className="btn ml-auto" onClick={() => onOpen("rules")}>
-                  Open Rules
+
+      {(filter === "all" || filter === "decision") && byGroup("decision").length > 1 && <SuggestedDecisions repoFull={repoFull} onChanged={() => setReloadKey((k) => k + 1)} />}
+
+      {visibleGroups.map((g) => {
+        const list = byGroup(g.id);
+        const selectable = list.filter((e) => e.issue && g.id !== "factory").map((e) => e.issue as number);
+        const allSelected = selectable.length > 0 && selectable.every((n) => selected.has(n));
+        return (
+          <div key={g.id} className="mt-5">
+            <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 border-b border-white/[0.06] pb-1.5">
+              <h3 className="inline-flex items-center gap-2 text-sm font-semibold text-white">
+                <span aria-hidden="true" className={`h-2 w-2 rounded-full ${g.dot}`} />
+                {g.label}
+                <span className="font-normal tabular-nums text-slate-500">{list.length}</span>
+              </h3>
+              {selectable.length > 1 && (
+                <button
+                  type="button"
+                  className="text-[12px] text-blue-300 hover:underline"
+                  onClick={() =>
+                    setSelected((prev) => {
+                      const next = new Set(prev);
+                      for (const n of selectable) allSelected ? next.delete(n) : next.add(n);
+                      return next;
+                    })
+                  }
+                >
+                  {allSelected ? "Clear selection" : `Select all ${selectable.length}`}
                 </button>
               )}
             </div>
-            <p className="mt-1 whitespace-pre-line text-slate-300">{e.detail}</p>
-          </li>
-        ))}
-      </ul>
+            <p className="mt-1.5 text-[12px] text-slate-500">{g.help}</p>
+            <ul className="mt-2.5 space-y-2">
+              {list.map((e, i) =>
+                e.issue && g.id !== "factory" ? (
+                  <InboxCard
+                    key={`${e.kind}-${e.issue}`}
+                    entry={{ ...e, issue: e.issue }}
+                    repoFull={repoFull}
+                    selected={selected.has(e.issue)}
+                    onToggleSelect={() => toggle(e.issue as number)}
+                    onDiscuss={onDiscuss}
+                    onShowCard={(n) => onOpen("backlog", n)}
+                    onDone={(message) => {
+                      flash?.(message);
+                      setReloadKey((k) => k + 1);
+                    }}
+                  />
+                ) : (
+                  <li key={`${e.kind}-${i}`} className="flex flex-wrap items-start gap-x-3 gap-y-2 rounded-xl border border-white/[0.07] bg-white/[0.02] px-3 py-2.5 text-[12px]">
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[11px] font-semibold uppercase tracking-wide text-sky-300">{FACTORY_LABEL[e.kind] || e.kind}</div>
+                      <p className="mt-0.5 whitespace-pre-line break-words text-slate-200">{e.detail}</p>
+                    </div>
+                    {e.kind === "rules" && (
+                      <button type="button" className="btn" onClick={() => onOpen("rules")}>
+                        Open Rules
+                      </button>
+                    )}
+                    {e.kind === "self_test" && (
+                      <button type="button" className="btn" onClick={() => void fetch("/api/self-test", { method: "POST" }).then(() => setReloadKey((k) => k + 1))}>
+                        Run again
+                      </button>
+                    )}
+                  </li>
+                )
+              )}
+            </ul>
+          </div>
+        );
+      })}
+
       {(data?.parked?.total ?? 0) > 0 && (
-        <details className="mt-4 rounded-xl border border-white/[0.07] bg-white/[0.02] p-3">
+        <details className="mt-6 rounded-xl border border-white/[0.07] bg-white/[0.02] p-3">
           <summary className="cursor-pointer text-[12px] font-semibold text-slate-300">
-            Parked for later ({data!.parked!.total}): not counted, not queued, not asked about until you bring them back or their milestone is done
+            Parked for later ({data!.parked!.total}) <span className="font-normal text-slate-500">· not counted and not asked about until you bring them back</span>
           </summary>
           {data!.parked!.groups.map((g) => (
             <div key={g.name} className="mt-3">
               <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                 {g.name} ({g.items.length})
               </div>
-              <ul className="mt-1 space-y-1">
+              <ul className="mt-1 divide-y divide-white/[0.05]">
                 {g.items.map((p) => (
-                  <li key={p.issue} className="flex flex-wrap items-center gap-2 text-[12px]">
-                    <a href={`https://github.com/${repoFull}/issues/${p.issue}`} target="_blank" rel="noreferrer" className="text-slate-200 hover:underline">
+                  <li key={p.issue} className="flex items-center gap-2 py-1.5 text-[12px]">
+                    <a href={`https://github.com/${repoFull}/issues/${p.issue}`} target="_blank" rel="noreferrer" className="min-w-0 flex-1 truncate text-slate-200 hover:underline">
                       #{p.issue} {p.title}
                     </a>
-                    <span className="text-[11px] text-slate-500">({p.parkedBy})</span>
-                    <button type="button" className="btn ml-auto" onClick={() => void one(p.issue, "unpark")} title="Treat as current work (adds unparked)">
+                    <button type="button" className="btn shrink-0" onClick={() => void one(p.issue, "unpark")} title="Treat as current work again">
                       Bring back
                     </button>
                   </li>

@@ -9,7 +9,57 @@ export interface InboxCardEntry {
   detail: string;
   ageDays?: number | null;
   stale?: boolean;
+  research?: ResearchFinding | null;
 }
+
+export interface ResearchFinding {
+  action?: string;
+  rootCause?: string;
+  question?: string;
+  recommendation?: string;
+  at?: string | null;
+}
+
+const RESEARCH_VERDICT: Record<string, string> = {
+  retry_with_plan: "Retried with a new plan",
+  rerun_ci: "Re-ran the checks",
+  wait_for: "Other work has to land first",
+  factory_problem: "The factory is at fault, not the code",
+  needs_owner: "Only you can decide this",
+  research_failed: "Research could not finish",
+};
+
+/** What the research agent concluded about a stopped issue: shown first, because it is the shortest way in. */
+export function ResearchNote({ research }: { research?: ResearchFinding | null }) {
+  if (!research || !(research.rootCause || research.question || research.recommendation)) return null;
+  return (
+    <div className="rounded-lg border border-violet-500/25 bg-violet-500/[0.06] p-2.5 text-[12px]">
+      <div className="flex flex-wrap items-baseline gap-x-2 text-[11px]">
+        <span className="font-semibold uppercase tracking-wide text-violet-200">Research agent</span>
+        {research.action && <span className="text-violet-100/80">{RESEARCH_VERDICT[research.action] || research.action.replace(/_/g, " ")}</span>}
+      </div>
+      {research.rootCause && <p className="mt-1 break-words text-slate-200">{research.rootCause}</p>}
+      {research.question && (
+        <p className="mt-1.5 break-words text-amber-100">
+          <span className="font-semibold">Question for you: </span>
+          {research.question}
+        </p>
+      )}
+      {research.recommendation && (
+        <p className="mt-1.5 break-words text-slate-300">
+          <span className="font-semibold text-slate-200">It recommends: </span>
+          {research.recommendation}
+        </p>
+      )}
+    </div>
+  );
+}
+
+const KIND_TONE: Record<string, string> = {
+  decision: "border-l-amber-400/70",
+  blocked: "border-l-rose-400/70",
+  ready: "border-l-emerald-400/70",
+};
 
 interface IssueContext {
   title: string;
@@ -31,7 +81,6 @@ interface Suggestion {
   cached?: boolean;
 }
 
-const KIND: Record<string, string> = { decision: "Decision needed", blocked: "Blocked", ready: "Ready to queue" };
 const REC_LABEL: Record<string, string> = {
   approve: "Approve",
   retry: "Retry",
@@ -132,31 +181,34 @@ export function InboxCard({
 
   const isReady = entry.kind === "ready";
   return (
-    <li className={`rounded-xl border bg-white/[0.02] text-[12px] transition-colors ${open ? "border-blue-500/30" : "border-white/[0.07]"}`}>
-      <div className="flex flex-wrap items-center gap-2 px-3 py-2.5">
-        <input type="checkbox" aria-label={`Select #${entry.issue}`} checked={selected} onChange={onToggleSelect} className="h-3.5 w-3.5 accent-blue-500" />
-        <span className="rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[11px] font-semibold text-amber-200">{KIND[entry.kind] || entry.kind}</span>
-        {typeof entry.ageDays === "number" && (
-          <span className={`text-[11px] ${entry.stale ? "font-semibold text-rose-300" : "text-slate-500"}`}>{entry.ageDays === 0 ? "today" : `waiting ${entry.ageDays} day${entry.ageDays === 1 ? "" : "s"}`}</span>
-        )}
-        <button type="button" onClick={toggle} aria-expanded={open} className="min-w-0 flex-1 truncate text-left font-semibold text-white hover:underline">
-          #{entry.issue} {entry.title}
-        </button>
-        <a href={`https://github.com/${repoFull}/issues/${entry.issue}`} target="_blank" rel="noreferrer" className="text-[11px] text-slate-400 hover:underline">
-          GitHub ↗
-        </a>
-        {entry.pr ? (
-          <a href={`https://github.com/${repoFull}/pull/${entry.pr}`} target="_blank" rel="noreferrer" className="font-mono text-[11px] text-emerald-200 hover:underline">
-            PR #{entry.pr} ↗
-          </a>
-        ) : null}
-        <button type="button" className="btn" onClick={toggle} aria-expanded={open}>
-          {open ? "Close ▴" : "Decide ▾"}
+    <li className={`rounded-xl border border-l-2 bg-white/[0.02] text-[12px] transition-colors ${KIND_TONE[entry.kind] || ""} ${open ? "border-y-blue-500/30 border-r-blue-500/30" : "border-y-white/[0.07] border-r-white/[0.07]"}`}>
+      <div className="flex items-start gap-2.5 px-3 py-2.5">
+        <input type="checkbox" aria-label={`Select #${entry.issue}`} checked={selected} onChange={onToggleSelect} className="mt-1 h-4 w-4 shrink-0 accent-blue-500" />
+        <div className="min-w-0 flex-1">
+          <button type="button" onClick={toggle} aria-expanded={open} className="block w-full text-left text-[13px] font-semibold leading-snug text-white hover:underline">
+            <span className="font-mono text-slate-400">#{entry.issue}</span> {entry.title}
+          </button>
+          <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-slate-500">
+            {typeof entry.ageDays === "number" && <span className={entry.stale ? "font-semibold text-rose-300" : ""}>{entry.ageDays === 0 ? "since today" : `waiting ${entry.ageDays} day${entry.ageDays === 1 ? "" : "s"}`}</span>}
+            <a href={`https://github.com/${repoFull}/issues/${entry.issue}`} target="_blank" rel="noreferrer" className="hover:text-slate-200 hover:underline">
+              Issue ↗
+            </a>
+            {entry.pr ? (
+              <a href={`https://github.com/${repoFull}/pull/${entry.pr}`} target="_blank" rel="noreferrer" className="font-mono text-emerald-300 hover:underline">
+                PR #{entry.pr} ↗
+              </a>
+            ) : null}
+            {!open && entry.research?.action && <span className="text-violet-300">Research: {(RESEARCH_VERDICT[entry.research.action] || entry.research.action.replace(/_/g, " ")).toLowerCase()}</span>}
+          </div>
+          {!open && <p className="mt-1.5 line-clamp-2 break-words text-slate-400">{entry.research?.question || entry.research?.rootCause || entry.detail}</p>}
+        </div>
+        <button type="button" className={`btn shrink-0 ${open ? "" : "btn-primary"}`} onClick={toggle} aria-expanded={open}>
+          {open ? "Close" : isReady ? "Review" : entry.kind === "blocked" ? "Unblock" : "Decide"}
         </button>
       </div>
-      {!open && <p className="line-clamp-2 px-3 pb-2.5 text-slate-400">{entry.detail}</p>}
       {open && (
         <div className="space-y-3 border-t border-white/[0.06] px-3 py-3">
+          <ResearchNote research={entry.research} />
           {/* Context */}
           {ctxError && <p className="text-rose-300">Could not load the issue: {ctxError}</p>}
           {!ctx && !ctxError && <p className="text-slate-400">Loading the issue…</p>}

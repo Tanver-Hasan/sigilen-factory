@@ -178,6 +178,14 @@ export async function checkCredentials({ run = runCmd, fetchImpl = fetch, env = 
   return { at: new Date(now).toISOString(), warnings };
 }
 
+/** @param {any} item */
+/** What the research agent concluded about a stopped issue, for the owner's screens (null when it has not looked yet). */
+export function researchNote(item) {
+  const u = item?.unblock;
+  if (!u || !u.action) return null;
+  return { action: String(u.action), rootCause: String(u.rootCause || "").slice(0, 900), question: String(u.question || "").slice(0, 400), recommendation: String(u.recommendation || "").slice(0, 500), at: u.at || null };
+}
+
 /** Everything that needs the owner, in one list (Mission Control "Needs you" and the daily digest). */
 /** @param {{ papercuts?: any[], items?: any[], rulesPending?: number, coordinator?: any, credentials?: any, watchdog?: any, selfTest?: any, waitingIssues?: any[], readyToQueue?: any[], now?: number, parkedLabels?: string[], parkGroup?: Function | null }} params */
 export function buildInbox({ papercuts = [], items = [], rulesPending = 0, coordinator = null, credentials = null, watchdog = null, selfTest = null, waitingIssues = [], readyToQueue = [], now = Date.now(), parkedLabels = [], parkGroup = null }) {
@@ -200,7 +208,7 @@ export function buildInbox({ papercuts = [], items = [], rulesPending = 0, coord
   for (const it of items) {
     if (hidden.has(it.issueNumber)) continue;
     const age = ageDays(it.updatedAt);
-    const base = { issue: it.issueNumber, pr: it.prNumber ?? null, title: it.title || "", ageDays: age, stale: age !== null && age >= 7 };
+    const base = { issue: it.issueNumber, pr: it.prNumber ?? null, title: it.title || "", ageDays: age, stale: age !== null && age >= 7, research: researchNote(it) };
     if (it.stage === "needs_owner_approval") entries.push({ kind: "decision", ...base, detail: it.reason || "Waiting for your decision" });
     else if (it.stage === "blocked") entries.push({ kind: "blocked", ...base, detail: it.reason || "Blocked" });
     else continue;
@@ -291,6 +299,7 @@ export function buildBlockedList({ items = [], labelledIssues = [], now = Date.n
       escalated: Boolean(it.escalated),
       ageDays: age(it.updatedAt),
       tracked: true,
+      research: researchNote(it),
     })),
     ...labelledIssues
       .filter((i) => !tracked.has(i.number))

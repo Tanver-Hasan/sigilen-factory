@@ -244,3 +244,15 @@ test("the Blocked screen lists blocked runs and GitHub-only blocked issues by ca
   assert.deepEqual(list.causes, { other: 1, "review findings": 1, "agent stopped": 1 });
   assert.deepEqual(list.entries[2].rejections, ["21:05 UTC: Gate B rejected the fix"]);
 });
+
+test("the blocked list and the inbox carry what the research agent concluded, and nothing when it has not looked", async () => {
+  const { buildBlockedList, researchNote } = await import("../src/ops.mjs");
+  assert.equal(researchNote({ issueNumber: 1 }), null);
+  assert.equal(researchNote({ unblock: { key: "k" } }), null, "a research run that reached no verdict is not shown");
+  const unblock = { key: "k", at: "2026-11-28T10:00:00Z", action: "needs_owner", rootCause: "x".repeat(2000), question: "Keep the old schema?", recommendation: "Keep it." };
+  const note = researchNote({ unblock });
+  assert.deepEqual({ ...note, rootCause: note.rootCause.length }, { action: "needs_owner", rootCause: 900, question: "Keep the old schema?", recommendation: "Keep it.", at: "2026-11-28T10:00:00Z" });
+  const list = buildBlockedList({ now: Date.parse("2026-11-28T12:00:00Z"), items: [{ issueNumber: 5, stage: "blocked", reason: "r", updatedAt: "2026-11-28T00:00:00Z", unblock }, { issueNumber: 6, stage: "blocked", reason: "r", updatedAt: "2026-11-28T00:00:00Z" }] });
+  assert.equal(list.entries.find((e) => e.issue === 5).research.question, "Keep the old schema?");
+  assert.equal(list.entries.find((e) => e.issue === 6).research, null);
+});
