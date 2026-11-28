@@ -653,6 +653,26 @@ criteria. It replaces Auto-Clarify when it succeeds, unless it finds a question 
 high-tier run per issue (two tries at most); `FACTORY_TASK_BRIEF=false` turns it off. Attempts record
 `taskBrief: true`, so ship rates with and without a brief can be compared.
 
+## Unblock research (a blocked issue gets a diagnosis, not just a label)
+
+A blocked issue is researched before it waits for you (`src/unblock-research.mjs`, `prompts/unblock-research.md`).
+On each factory pass, beside the pass and one issue at a time, a read-only research agent gets the factory's evidence
+(the block reason, earlier failures, rejected fixes, the last rework plan, the task brief, the tails of the last agent
+runs) and the latest `main`, finds the root cause and chooses one next step. Plain code then carries it out:
+
+| The research agent finds | The factory does |
+|---|---|
+| The work can succeed with better instructions | Retries with the plan (as the retry instructions; PR fixers get it too) |
+| CI failed or was cancelled for reasons outside the change | Returns the PR to PR Pilot and re-runs CI |
+| Other open issues must land first | Waits for them and resumes automatically |
+| Only you can decide | Posts one question with a recommendation and options; adds `needs-owner-approval` |
+| The factory's own setup is at fault | Records it as a papercut; the issue stays blocked |
+
+Code has the last word: a low-confidence diagnosis, a retry with no plan, a CI re-run with no PR, and any block about
+gate integrity, secrets or security findings become a question for you instead. Each block is researched once, and an
+issue is moved on automatically at most `FACTORY_UNBLOCK_RESEARCH_MAX` (2) times, so research cannot become a retry
+loop. Every diagnosis is posted on the issue and its lesson is kept. `FACTORY_UNBLOCK_RESEARCH=false` turns it off.
+
 ## Research & Plan
 
 - The planner is read-only on GitHub (optional `FACTORY_PLANNER_GH_TOKEN`), issue text is treated as untrusted,

@@ -75,6 +75,10 @@ import {
 import { extractLessonMetadata, LessonsAndEvalsStore } from "./lessons.mjs";
 import { buildPlannerRuntimeConfig, checkIssueReadiness, clarifyUnclearIssue } from "./planner.mjs";
 import { buildTaskBrief, taskBriefEnabled, withTaskBrief } from "./task-brief.mjs";
+import { researchBlockedIssues, unblockResearchEnabled } from "./unblock-research.mjs";
+import { blockCause } from "./ops.mjs";
+import { recordPapercuts } from "./papercuts.mjs";
+import { rerunFailedRuns } from "./github.mjs";
 import { parseDependencies, planBacklog, selectModelTier } from "./scheduler.mjs";
 import { beginAttempt, listAttempts, rankDriversByEvidence, setOutcome, updateAttempt } from "./evals.mjs";
 import { raceAttempts } from "./race.mjs";
@@ -643,7 +647,8 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
       // It replaces Auto-Clarify when it succeeds, unless it found a question only the owner can answer.
       let briefBuilt = Boolean(priorState?.taskBrief?.markdown);
       let briefNeedsDecision = "";
-      if (taskBriefEnabled() && !briefBuilt && (priorState?.taskBriefTries || 0) < 2) {
+      // Effort scales with the task: a simple (fast-tier, e.g. docs) issue that already has criteria gets no research run.
+      if (taskBriefEnabled() && !briefBuilt && (priorState?.taskBriefTries || 0) < 2 && !(tier === "fast" && readiness.ready)) {
         updateIssuePipeline(repoFull, issue.number, { phase: "implementing", currentStep: "Research agent writing the task brief (criteria, files, tests, example)" });
         const briefed = await buildTaskBrief({
           config: buildPlannerRuntimeConfig(config, "auto").plannerConfig,
@@ -1737,6 +1742,45 @@ async function markBlocked(config, repoConfig, issueNumber, state, detail, baseS
   }
 }
 
+let unblockResearchRunning = false;
+/** Start one unblock-research sweep in the background unless one is running or no read-only CLI is free. */
+export function startUnblockResearch({ config, repoConfig, state, logger = null, invoke = invokeAgent }) {
+  if (unblockResearchRunning || !unblockResearchEnabled() || process.env.FACTORY_DRY_RUN === "true") return false;
+  // Without a base checkout there is nothing to read; and nothing here may ever fail the pass that called it.
+  if (!config?.runtime?.reposDir || noVerifierAvailable(config, state)) return false;
+  const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+  const live = new Set((getLiveAgentsSnapshot().pipelines || []).filter((p) => p.repo === repoFull).map((p) => p.issueNumber));
+  unblockResearchRunning = true;
+  void researchBlockedIssues({
+    config: buildPlannerRuntimeConfig(config, "auto").plannerConfig,
+    repoConfig,
+    state,
+    logger,
+    basePath: path.join(config.runtime.reposDir, repoConfig.name),
+    invoke,
+    extractJson: extractFinalJson,
+    api: { editIssueLabels, commentOnIssue, rerunFailedRuns, fetchIssueStates },
+    deferForPrerequisites,
+    live,
+    evidenceFor: (item) => ({
+      cause: blockCause(item.reason),
+      failures: failureSummary(item) || "",
+      outputs: readAgentOutputs(item.issueNumber, { bytes: 2500, limit: 2 }),
+    }),
+    onLesson: (repo, issue, lesson) => {
+      if (config.runtime.stateFile) new LessonsAndEvalsStore(path.join(path.dirname(config.runtime.stateFile), "lessons.json")).addLesson(repo, { source: "unblock", rule: lesson, issueNumber: issue });
+    },
+    onHarnessGap: (repo, issue, gap) => {
+      recordPapercuts(config.runtime.stateFile, { repo, issue, role: "research", papercuts: [gap] });
+    },
+  })
+    .catch((err) => logger?.warn?.("unblock_research_sweep_failed", { error: err instanceof Error ? err.message : String(err) }))
+    .finally(() => {
+      unblockResearchRunning = false;
+    });
+  return true;
+}
+
 /**
  * Continuous rolling worker pool (replaces wave barriers).
  * Keeps up to `maxParallel` slots saturated by refilling any freed slot the instant
@@ -2013,6 +2057,13 @@ export async function runFactoryPass({
   await healBlockedIssues({ config, repoConfig, state, logger }).catch((err) =>
     logger.warn("blocked_issue_heal_failed", { error: err instanceof Error ? err.message : String(err) })
   );
+  // Blocked issues get a research run (diagnosis, then one next step) instead of waiting for the owner by default.
+  // It runs beside the pass, one at a time, so claiming work never waits for it.
+  try {
+    startUnblockResearch({ config, repoConfig, state, logger });
+  } catch (err) {
+    logger?.warn?.("unblock_research_start_failed", { error: err instanceof Error ? err.message : String(err) });
+  }
   const deployedIssues = shepherdOutcomes.filter((outcome) => outcome.action === "deployed");
   // Work-in-progress limit: issues whose PR is open, in review, or merged but not yet deployed
   // take up room. New issues start only while there is room, so open PRs get merged and deployed

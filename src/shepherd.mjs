@@ -707,7 +707,7 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
             ISSUE_NUMBER: issueNumber,
             ISSUE_TITLE: saved?.title || prSummary.title,
             REVIEW_THREADS_JSON:
-              JSON.stringify(feedbackPayload, null, 2) + conflictNote + ciFailureNote + priorFeedbackNote,
+              JSON.stringify(feedbackPayload, null, 2) + conflictNote + ciFailureNote + priorFeedbackNote + researchContext("", saved),
           });
 
           const res = await invokeAgent({
@@ -821,7 +821,7 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
                 FAILURE_STAGE: `PR #${pr.number} Shepherd Gate B (Independent Verifier)`,
                 FAILURE_DETAILS: JSON.stringify(gateB.verdict, null, 2),
                 PREVIOUS_ATTEMPTS: "(in-worktree shepherd rework)",
-                ISSUE_BODY: saved?.body || "",
+                ISSUE_BODY: researchContext(saved?.body || "", saved),
               });
               const reworkRes = await invokeAgent({
                 config,
@@ -931,7 +931,7 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
             FAILURE_STAGE: `Git Merge Conflicts with origin/${repoConfig.defaultBranch || "main"}`,
             FAILURE_DETAILS: `Resolve all git merge conflict markers (<<<<<<< / ======= / >>>>>>>) in:\n${conflictedFiles.map((f) => `- ${f}`).join("\n")}\nPreserve both main's changes and this PR's changes cleanly.`,
             PREVIOUS_ATTEMPTS: "(none)",
-            ISSUE_BODY: saved?.body || "",
+            ISSUE_BODY: researchContext(saved?.body || "", saved),
           });
           const res = await invokeAgent({
             config,
@@ -1123,7 +1123,7 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
             ISSUE_TITLE: saved?.title || prSummary.title,
             FAILURE_STAGE: "GitHub Actions CI",
             FAILURE_DETAILS: failureDetails,
-            ISSUE_BODY: saved?.body || "",
+            ISSUE_BODY: researchContext(saved?.body || "", saved),
           });
           const res = await invokeAgent({
             config,
@@ -1612,6 +1612,18 @@ export async function openPostDeployCheck({ config, repoConfig, state, item, log
 
 /** CI log signs of a runner or network failure rather than a code failure. */
 export const CI_INFRA_FAILURE = /runner has received a shutdown signal|lost communication with the server|No space left on device|The operation was canceled|exit code 143|ECONNRESET|ETIMEDOUT|EAI_AGAIN|Could not resolve host|503 Service Unavailable|502 Bad Gateway|API rate limit exceeded/i;
+
+/**
+ * What the research agents wrote for this issue, for the agents that fix its pull request: the task brief (the
+ * definition of done) and, after a block, the unblock plan. Added to the text they already receive.
+ */
+export function researchContext(text, item) {
+  const parts = [String(text || "")];
+  const brief = item?.taskBrief?.markdown;
+  if (brief && !parts[0].includes(brief.slice(0, 60))) parts.push(brief);
+  if (item?.retryPlan) parts.push(`## Plan from the research agent after the last block (follow it)\n${String(item.retryPlan).slice(0, 4000)}`);
+  return parts.filter(Boolean).join("\n\n");
+}
 
 /** True when every failing check was cancelled (none actually failed). */
 export function ciOnlyCancelled(failedChecks = []) {
