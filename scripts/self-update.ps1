@@ -44,6 +44,36 @@ if ((Test-Path $bad) -and ((Get-Content $bad) -contains $remote)) { Write-Output
 
 $slug = ((git remote get-url origin) -replace '^.*github\.com[:/]', '' -replace '\.git$', '')
 $ciOk = gh api "repos/$slug/commits/$remote/check-runs" --jq '[.check_runs[].conclusion] | (length > 0 and all(. == "success" or . == "skipped" or . == "neutral"))'
+# GitHub sometimes refuses to start CI at all (billing / spending limit). Then verify the commit on this machine
+# instead: typecheck, tests and build in a Node container (no Node on Windows, no GitHub minutes). A commit that fails
+# is skipped until a newer one arrives; one that passed is not re-checked. FACTORY_SELF_UPDATE_LOCAL_CHECKS=off disables.
+$verified = Join-Path ([System.IO.Path]::GetTempPath()) "verifyx-factory-verified-sha"
+if ($ciOk -ne "true" -and $env:FACTORY_SELF_UPDATE_LOCAL_CHECKS -ne "off") {
+  if ((Test-Path $verified) -and ((Get-Content $verified) -eq $remote)) { $ciOk = "true" }
+  else {
+    $failedRuns = @(gh api "repos/$slug/commits/$remote/check-runs" --jq '.check_runs[] | select(.conclusion == "failure") | .id')
+    $refused = $false
+    foreach ($id in $failedRuns) {
+      $msgs = gh api "repos/$slug/check-runs/$id/annotations" --jq '.[].message'
+      if ($msgs -match 'spending limit|payments have failed|job was not started') { $refused = $true }
+    }
+    if ($refused) {
+      Write-Output "self-update: GitHub did not run CI on $($remote.Substring(0,9)) (billing); running the checks locally in Docker"
+      # A plain copy of the commit (git archive, no .git), checked in a fresh Node container. The test repos the suite
+      # creates are owned by the container user, so git's ownership check is relaxed inside the container only.
+      $tmp = Join-Path ([System.IO.Path]::GetTempPath()) "verifyx-factory-verify"
+      if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
+      New-Item -ItemType Directory $tmp | Out-Null
+      git archive --format=tar -o "$tmp.tar" $remote
+      tar -xf "$tmp.tar" -C $tmp
+      try {
+        docker run --rm -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e "GIT_CONFIG_VALUE_0=*" -e GIT_AUTHOR_NAME=verifyx-factory -e GIT_AUTHOR_EMAIL=factory@localhost -e GIT_COMMITTER_NAME=verifyx-factory -e GIT_COMMITTER_EMAIL=factory@localhost -v "${tmp}:/app" -w /app node:26-bookworm sh -c "npm ci --no-audit --no-fund && npm run typecheck && npm test && npm run build"
+        if ($LASTEXITCODE -eq 0) { $ciOk = "true"; Set-Content $verified $remote; Write-Output "self-update: local checks passed on $($remote.Substring(0,9))" }
+        else { Add-Content $bad $remote; Write-Output "self-update: local checks failed on $($remote.Substring(0,9)); waiting for a newer commit" }
+      } finally { Remove-Item -Recurse -Force $tmp, "$tmp.tar" -ErrorAction SilentlyContinue }
+    }
+  }
+}
 if ($ciOk -ne "true") { Write-Output "self-update: CI has not passed on $($remote.Substring(0,9)) yet. Waiting."; exit 0 }
 
 # Never cut off agent work: wait while pipelines are mid-run (at most 2 hours, then update anyway).

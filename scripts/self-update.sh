@@ -34,6 +34,31 @@ local_sha=$(git rev-parse HEAD); remote_sha=$(git rev-parse origin/main)
 if [ -f "$bad" ] && grep -qx "$remote_sha" "$bad"; then echo "self-update: ${remote_sha:0:9} was rolled back before; waiting for a newer commit"; exit 0; fi
 slug=$(git remote get-url origin | sed -E 's#^.*github\.com[:/]##; s#\.git$##')
 ci_ok=$(gh api "repos/$slug/commits/$remote_sha/check-runs" --jq '[.check_runs[].conclusion] | (length > 0 and all(. == "success" or . == "skipped" or . == "neutral"))')
+# GitHub sometimes refuses to start CI at all (billing / spending limit): then verify the commit here instead, in a
+# Node container (same as scripts/self-update.ps1). FACTORY_SELF_UPDATE_LOCAL_CHECKS=off disables.
+verified="${TMPDIR:-/tmp}/verifyx-factory-verified-sha"
+if [ "$ci_ok" != "true" ] && [ "${FACTORY_SELF_UPDATE_LOCAL_CHECKS:-auto}" != "off" ]; then
+  if [ "$(cat "$verified" 2>/dev/null)" = "$remote_sha" ]; then
+    ci_ok=true
+  else
+    refused=false
+    for id in $(gh api "repos/$slug/commits/$remote_sha/check-runs" --jq '.check_runs[] | select(.conclusion == "failure") | .id'); do
+      if gh api "repos/$slug/check-runs/$id/annotations" --jq '.[].message' | grep -qE 'spending limit|payments have failed|job was not started'; then refused=true; fi
+    done
+    if [ "$refused" = "true" ]; then
+      echo "self-update: GitHub did not run CI on ${remote_sha:0:9} (billing); running the checks locally in Docker"
+      tmp="${TMPDIR:-/tmp}/verifyx-factory-verify"
+      rm -rf "$tmp"; mkdir -p "$tmp"
+      git archive "$remote_sha" | tar -x -C "$tmp"
+      if docker run --rm -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e "GIT_CONFIG_VALUE_0=*" -e GIT_AUTHOR_NAME=verifyx-factory -e GIT_AUTHOR_EMAIL=factory@localhost -e GIT_COMMITTER_NAME=verifyx-factory -e GIT_COMMITTER_EMAIL=factory@localhost -v "$tmp:/app" -w /app node:26-bookworm sh -c "npm ci --no-audit --no-fund && npm run typecheck && npm test && npm run build"; then
+        ci_ok=true; echo "$remote_sha" > "$verified"; echo "self-update: local checks passed on ${remote_sha:0:9}"
+      else
+        echo "$remote_sha" >> "$bad"; echo "self-update: local checks failed on ${remote_sha:0:9}; waiting for a newer commit"
+      fi
+      rm -rf "$tmp"
+    fi
+  fi
+fi
 [ "$ci_ok" = "true" ] || { echo "self-update: CI has not passed on ${remote_sha:0:9} yet"; exit 0; }
 
 # Never cut off agent work: wait while pipelines are mid-run (at most 2 hours, then update anyway).

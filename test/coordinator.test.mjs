@@ -9,6 +9,9 @@ import { parseDependencies } from "../src/scheduler.mjs";
 import { StateStore } from "../src/state.mjs";
 import { tryResolveThreatModelConflict } from "../src/threat-model-merge.mjs";
 
+// Merges in these tests create commits: give git an identity, so they pass on machines and containers without a global one.
+for (const [k, v] of Object.entries({ GIT_AUTHOR_NAME: "factory-test", GIT_AUTHOR_EMAIL: "factory-test@localhost", GIT_COMMITTER_NAME: "factory-test", GIT_COMMITTER_EMAIL: "factory-test@localhost" })) process.env[k] ||= v;
+
 const LABELS = { queued: "factory:queued", inProgress: "factory:in-progress", readyForReview: "factory:ready-for-review", blocked: "factory:blocked", needsApproval: "needs-owner-approval" };
 
 test("a conflict in a generated file is resolved by taking main's version and re-running the generator", async () => {

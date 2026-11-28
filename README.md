@@ -444,6 +444,10 @@ Set a **read-only** Cloudflare token (`CLOUDFLARE_READONLY_API_TOKEN` + `CLOUDFL
 - **Self-update**: `scripts/self-update.ps1` (Windows Task Scheduler) or `scripts/self-update.sh` (cron), every 15
   minutes: updates only when the factory repo's `main` is ahead and its CI passed, rebuilds, waits for `/api/health`,
   and rolls back if unhealthy. Skips when the checkout has local edits.
+  When GitHub refuses to start the factory's CI (billing or spending limit), self-update verifies the commit on this
+  machine instead: typecheck, tests and build in a `node:26-bookworm` container on a clean copy of the commit (no Node
+  on Windows, no GitHub minutes). A commit that passes is installed; one that fails is skipped until a newer one
+  arrives. `FACTORY_SELF_UPDATE_LOCAL_CHECKS=off` turns this off.
 - **Safeguards**: at most `FACTORY_MAX_ISSUES_PER_HOUR` (12) new issues per repo per hour and no duplicate titles
   within a day; a broken `main` gets one P0 issue that is fixed first; a CI failure that does not reproduce locally
   re-runs CI once (suspected flaky; listed in `flaky-tests.json`) before any fix.
