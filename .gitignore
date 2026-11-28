@@ -1,5 +1,6 @@
 .env
 .env.local
+*.pem
 .factory/
 logs/
 worktrees/

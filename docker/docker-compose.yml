@@ -10,6 +10,12 @@ services:
       POSTGRES_DB: world
     volumes:
       - verifyx-factory-workflow-db:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U world -d world"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
 
   # Opt-in egress allowlist for workers: docker compose --profile egress up -d, then set
   # FACTORY_WORKER_NETWORK=factory-egress and FACTORY_EGRESS_PROXY=http://egress-proxy:8888 in .env.
@@ -47,7 +53,8 @@ services:
       dockerfile: docker/Dockerfile.orchestrator
     image: verifyx-factory-flue:latest
     depends_on:
-      - workflow-postgres
+      workflow-postgres:
+        condition: service_healthy
     env_file:
       - path: ../.env
         required: false
@@ -77,6 +84,13 @@ services:
       # Named volumes live on fast native WSL2 ext4 (never /mnt/c)
       - verifyx-factory-repos:/data
       - verifyx-factory-state:/state
+      # GitHub App private key (host path from FACTORY_GITHUB_APP_PRIVATE_KEY_HOST in .env)
+      - type: bind
+        source: ${FACTORY_GITHUB_APP_PRIVATE_KEY_HOST:-../verifyx-factory.2026-11-27.private-key.pem}
+        target: /run/secrets/github-app.pem
+        read_only: true
+        bind:
+          create_host_path: false
     restart: unless-stopped
 
   # Cloudflare Tunnel sidecar — exposes http://flue-factory:3000 at https://factory.tanver.xyz
