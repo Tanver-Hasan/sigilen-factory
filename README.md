@@ -243,6 +243,22 @@ Set a **read-only** Cloudflare token (`CLOUDFLARE_READONLY_API_TOKEN` + `CLOUDFL
   ready ones in "Needs you" to queue in bulk; nothing changes on GitHub until you queue them.
 - **Weekly report** (`FACTORY_WEEKLY_REPORT_SCHEDULE`, Mondays 08:00; `GET /api/report/weekly`): PRs merged,
   first-try success, median claim-to-merge time, and what blocks work now.
+- **Durable workflows: database password (`WORKFLOW_DB_PASSWORD`)** — a password you choose (not an existing account).
+  Docker uses it as the `world` user's password in the `workflow-postgres` container and builds the factory's
+  connection string from it (`postgres://world:<password>@workflow-postgres:5432/world`). It defaults to `world`.
+  1. Generate one (PowerShell): `[guid]::NewGuid().ToString("N")`
+  2. Add it to the factory's `.env`: `WORKFLOW_DB_PASSWORD=<value>`
+  3. Start compose with that file, so the value is used (the compose file lives in `docker/`):
+     `docker compose --env-file .env -f docker/docker-compose.yml up -d` (the self-update script already does this).
+
+  Postgres sets the password only when it first creates its volume. If `workflow-postgres` already ran with another
+  password, the factory cannot connect; recreate the volume once (it only holds durable-run records, not the factory's
+  own data):
+  ```
+  docker compose --env-file .env -f docker/docker-compose.yml rm -sf workflow-postgres
+  docker volume rm docker_verifyx-factory-workflow-db
+  docker compose --env-file .env -f docker/docker-compose.yml up -d
+  ```
 - **Durable workflows (Vercel Workflow SDK, no Nitro)**: workflows live in `workflows/*.ts` (`"use workflow"`,
   `"use step"`). `npm run build` runs the SDK's standalone `workflow build` (it generates
   `.well-known/workflow/v1/flow.mjs` and `webhook.mjs`), then Vite with `@workflow/rollup`'s transform; the Hono app
