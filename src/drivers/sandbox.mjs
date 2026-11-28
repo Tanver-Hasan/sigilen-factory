@@ -51,7 +51,108 @@ function releaseSandboxSlot() {
  * Reap any orphaned `vf-worker-*` containers left behind by an earlier crash or restart.
  */
 /** @param {{ warn: (event: string, fields?: object) => void } | null} [logger] */
+// ---- survivable agent runs (FACTORY_SURVIVABLE_AGENTS=true) ----
+//
+// A normal worker is `docker run --rm -i`: its output and its prompt travel over pipes held by the factory process, so
+// a restart of the factory ends the run. A survivable run is detached (`docker run -d`) and named after its worktree
+// and role. Its prompt comes from a file on the shared volume and its output is read with `docker logs -f`. When the
+// factory restarts, the container keeps working; the resumed pipeline step asks for the same worktree and role again
+// and is attached to the running container (or handed the result if it finished meanwhile) instead of starting over.
+// Only one writer per worktree: before any other write to that worktree, an agent still running there is waited for.
+
+export const survivableAgentsEnabled = (env = process.env) => env.FACTORY_SURVIVABLE_AGENTS === "true";
+
+/** Container name, worktree label and prompt file for a survivable run of `key` (the role) in a worktree. */
+export function survivableNames(worktreePath, key) {
+  const worktreeHash = crypto.createHash("sha1").update(path.resolve(worktreePath)).digest("hex").slice(0, 12);
+  const name = `vf-agent-${worktreeHash}-${String(key).replace(/[^a-z0-9_-]/gi, "").slice(0, 24) || "run"}`;
+  return { name, worktreeHash, stdinPath: `/data/.vf-agent-stdin/${name}.txt` };
+}
+
+/** `{ running, exitCode, finishedAt }` for a container, or null when there is none of that name. */
+async function inspectContainer(name) {
+  const res = await runCmd("docker", ["inspect", "-f", "{{.State.Running}} {{.State.ExitCode}} {{.State.FinishedAt}}", name], { timeoutMs: 15_000 }).catch(() => null);
+  if (!res || res.code !== 0) return null;
+  const [running, exitCode, finishedAt] = String(res.stdout || "").trim().split(/\s+/);
+  return { running: running === "true", exitCode: Number(exitCode), finishedAt: finishedAt || "" };
+}
+
+const removeContainer = (name) => runCmd("docker", ["rm", "-f", name], { timeoutMs: 15_000 }).catch(() => null);
+
+/** Wait for survivable agents still running in a worktree (other than `exceptName`) to finish, then remove them. */
+export async function settleSurvivableAgents(worktreeHash, exceptName = null, timeoutMs = 4 * 3_600_000) {
+  const list = await runCmd("docker", ["ps", "-a", "--filter", `label=vf.worktree=${worktreeHash}`, "--format", "{{.Names}}"], { timeoutMs: 15_000 }).catch(() => null);
+  const names = String(list?.stdout || "").split(/\r?\n/).map((s) => s.trim()).filter((n) => n && n !== exceptName);
+  for (const name of names) {
+    const state = await inspectContainer(name);
+    if (state?.running) await runCmd("docker", ["wait", name], { timeoutMs: Math.max(60_000, timeoutMs) }).catch(() => null);
+    await removeContainer(name);
+  }
+  return names.length;
+}
+
+/**
+ * Start a survivable run, or attach to the one already there for this worktree and role, and wait for it.
+ * The result has the same shape as a normal run, plus `reattached: true` when no new container was started.
+ */
+async function runSurvivableContainer({ survive, dockerArgs, stdin, timeoutMs, onStdoutLine, signal, env }) {
+  const startedAt = Date.now();
+  const cleanup = async () => {
+    await removeContainer(survive.name);
+    fs.rmSync(survive.stdinPath, { force: true });
+  };
+  await settleSurvivableAgents(survive.worktreeHash, survive.name, timeoutMs);
+  let existing = await inspectContainer(survive.name);
+  // A finished run nobody collected for over 30 minutes belongs to an older attempt: start fresh.
+  if (existing && !existing.running && Date.now() - (Date.parse(existing.finishedAt) || 0) > 30 * 60_000) {
+    await removeContainer(survive.name);
+    existing = null;
+  }
+  if (!existing) {
+    fs.mkdirSync(path.dirname(survive.stdinPath), { recursive: true, mode: 0o755 });
+    fs.writeFileSync(survive.stdinPath, stdin ?? "", { mode: 0o644 });
+    const started = await runCmd("docker", dockerArgs, { env, timeoutMs: 120_000 });
+    if (started.code !== 0) {
+      await cleanup();
+      return { ...started, durationMs: Date.now() - startedAt };
+    }
+  }
+  // Output from the start of the run (a re-attach replays it), until the container exits.
+  const logs = await runCmd("docker", ["logs", "-f", survive.name], { timeoutMs, onStdoutLine, signal });
+  if (logs.timedOut || logs.aborted) {
+    await cleanup();
+    return { ...logs, durationMs: Date.now() - startedAt };
+  }
+  const done = await inspectContainer(survive.name);
+  await cleanup();
+  return { ...logs, code: done && !done.running && Number.isFinite(done.exitCode) ? done.exitCode : 1, reattached: Boolean(existing), durationMs: Date.now() - startedAt };
+}
+
+/**
+ * Remove survivable agent containers older than `maxAgeHours` (nothing came back for them).
+ * @param {number} [maxAgeHours]
+ * @param {any} [logger]
+ */
+export async function reapStaleAgentContainers(maxAgeHours = Number(process.env.FACTORY_SURVIVABLE_MAX_HOURS) || 6, logger = null) {
+  const list = await runCmd("docker", ["ps", "-a", "--filter", "label=vf.survivable=1", "--format", "{{.Names}}"], { timeoutMs: 15_000 }).catch(() => null);
+  let reaped = 0;
+  for (const name of String(list?.stdout || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) {
+    const res = await runCmd("docker", ["inspect", "-f", "{{.Created}}", name], { timeoutMs: 15_000 }).catch(() => null);
+    const created = Date.parse(String(res?.stdout || "").trim()) || 0;
+    if (created && Date.now() - created > maxAgeHours * 3_600_000) {
+      await removeContainer(name);
+      reaped += 1;
+    }
+  }
+  if (reaped) logger?.warn?.("survivable_agents_reaped", { count: reaped });
+  return reaped;
+}
+
+/** @param {any} [logger] */
 export async function cleanupOrphanWorkerContainers(logger = null) {
+  // Survivable agents are not orphans: they are left running for the resumed steps to re-attach to. Only ones that
+  // have been around far longer than any run are removed.
+  await reapStaleAgentContainers(undefined, logger).catch(() => 0);
   const listRes = await runCmd("docker", ["ps", "-aq", "--filter", "name=vf-worker-"], {
     timeoutMs: 15_000,
   }).catch(() => null);
@@ -135,6 +236,7 @@ export async function runInSandbox({
   shellCmd = null,
   onStdoutLine = null,
   signal = null,
+  survivable = null,
 }) {
   await ensureAwsMcpAccessToken();
   if (runtime.executionMode === "sbx") {
@@ -216,13 +318,15 @@ export async function runInSandbox({
       ];
 
   const workerAuth = buildWorkerAuthEnv(process.env, { allowGithubCli });
-  const containerName = `vf-worker-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
+  // A survivable run (opt-in, see runSurvivableContainer): the container is detached and named after its worktree and
+  // role, so it keeps working while the factory restarts and the next start re-attaches to it instead of starting over.
+  const survive = survivable?.key && !shellCmd && !readOnly && usesNamedReposVolume ? survivableNames(resolvedWorktree, survivable.key) : null;
+  const containerName = survive ? survive.name : `vf-worker-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
   const dockerArgs = [
     "run",
-    "--rm",
+    ...(survive ? ["-d", "--label", "vf.survivable=1", "--label", `vf.worktree=${survive.worktreeHash}`, "-e", `VF_STDIN=${survive.stdinPath}`] : ["--rm", "-i"]),
     "--name",
     containerName,
-    "-i",
     "--init",
     "--cpus",
     String(runtime.workerCpus),
@@ -305,6 +409,9 @@ export async function runInSandbox({
 
   if (shellCmd) {
     dockerArgs.push("bash", "-euo", "pipefail", "-c", shellCmd);
+  } else if (survive) {
+    // A detached container has no stdin pipe: the prompt is read from a file on the shared volume.
+    dockerArgs.push("bash", "-c", 'if [ -r "$VF_STDIN" ]; then exec "$@" < "$VF_STDIN"; else exec "$@" < /dev/null; fi', "vf-agent", command, ...args);
   } else {
     dockerArgs.push(command, ...args);
   }
@@ -329,6 +436,11 @@ export async function runInSandbox({
   }
 
   try {
+    if (survive) {
+      return await runSurvivableContainer({ survive, dockerArgs, stdin, timeoutMs, onStdoutLine, signal, env: { ...process.env, ...workerAuth.env } });
+    }
+    // With survivable agents on, a write to this worktree first lets an agent the last process left there finish.
+    if (survivableAgentsEnabled() && !readOnly && usesNamedReposVolume) await settleSurvivableAgents(survivableNames(resolvedWorktree, "x").worktreeHash, null, timeoutMs);
     const res = await runCmd("docker", dockerArgs, {
       env: { ...process.env, ...workerAuth.env },
       input: stdin,

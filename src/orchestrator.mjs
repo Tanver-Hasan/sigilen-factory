@@ -77,7 +77,7 @@ import { checkIssueReadiness, clarifyUnclearIssue } from "./planner.mjs";
 import { BRIEF_MARKER, briefPaths, buildTaskBrief, scoreBrief, taskBriefEnabled, withTaskBrief } from "./task-brief.mjs";
 import { remediationSection } from "./remediation.mjs";
 import { researchBlockedIssues, unblockResearchEnabled } from "./unblock-research.mjs";
-import { buildResearchRuntimeConfig, getProjectKnowledge, takeResearchBudget } from "./project-knowledge.mjs";
+import { buildResearchRuntimeConfig, getProjectKnowledge, refreshCuratedKnowledge, takeResearchBudget } from "./project-knowledge.mjs";
 import { blockCause } from "./ops.mjs";
 import { recordPapercuts } from "./papercuts.mjs";
 import { rerunFailedRuns } from "./github.mjs";
@@ -673,6 +673,8 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
           logger: log,
           basePath: wt.basePath,
           projectKnowledge: await getProjectKnowledge({ config, repoConfig, basePath: wt.basePath }).catch(() => ""),
+          // Parallel sub-agents only where they pay: a large issue, and only when switched on (each one is a research run).
+          fanout: process.env.FACTORY_RESEARCH_FANOUT === "true" && size.large ? { max: Number(process.env.FACTORY_RESEARCH_FANOUT_MAX) || 3, takeBudget: () => takeResearchBudget(config.runtime.stateFile, "sub_agent") } : null,
           invoke: invokeAgent,
           extractJson: extractFinalJson,
         }).catch((err) => ({ brief: null, error: err instanceof Error ? err.message : String(err) }));
@@ -1804,7 +1806,11 @@ export function startUnblockResearch({ config, repoConfig, state, logger = null,
   const live = new Set((getLiveAgentsSnapshot().pipelines || []).filter((p) => p.repo === repoFull).map((p) => p.issueNumber));
   unblockResearchRunning = true;
   const basePath = path.join(config.runtime.reposDir, repoConfig.name);
-  void getProjectKnowledge({ config, repoConfig, basePath })
+  // First, at most every two weeks: the research agent writes the cross-cutting facts about the repository (kept on
+  // the state volume, each checked against the file it cites). They become part of the cached project map.
+  void refreshCuratedKnowledge({ config: buildResearchRuntimeConfig(config), repoConfig, basePath, invoke, extractJson: extractFinalJson, state, logger, takeBudget: () => takeResearchBudget(config.runtime.stateFile, "knowledge") })
+    .catch(() => null)
+    .then(() => getProjectKnowledge({ config, repoConfig, basePath }))
     .catch(() => "")
     .then((projectKnowledge) => researchBlockedIssues({
     config: buildResearchRuntimeConfig(config),

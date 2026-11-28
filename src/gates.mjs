@@ -1,4 +1,5 @@
 import { captureUiScreenshots, screenshotsSection } from "./ui-screenshots.mjs";
+import { appCheckSection, runAppCheck } from "./app-check.mjs";
 import { categorizeFinding, checkFindings, citedSnippets, recordFindingStats } from "./finding-check.mjs";
 import { findUnwiredExports } from "./wiring-check.mjs";
 import { projectRules, semgrepRuleCount } from "./project-rules.mjs";
@@ -786,8 +787,12 @@ export async function runGateB({
   // Screenshots of the changed screens for a UI change (opt-in per repo: repoConfig.uiScreenshots).
   const shots = await captureUiScreenshots({ config, repoConfig, worktreePath, baseRepoPath, changedFiles: diffSummary?.changedFiles || [] }).catch(() => ({ ran: false, files: [] }));
   if (shots.ran) logger?.info("ui_screenshots_captured", { issue: issue.number, count: shots.files.length, ok: shots.ok });
+  // App check (opt-in per repo: repoConfig.appCheck): the change is started and exercised, and the reviewer gets what
+  // was observed. Its output must be git-ignored: it runs on the worktree under review.
+  const appCheck = await runAppCheck({ config, repoConfig, worktreePath, baseRepoPath, changedFiles: diffSummary?.changedFiles || [], issueNumber: issue.number }).catch(() => ({ ran: false }));
+  if (appCheck.ran) logger?.info("app_check_done", { issue: issue.number, ok: appCheck.ok, code: appCheck.code, ms: appCheck.durationMs });
   const prompt = renderPrompt("verifier", {
-    UI_SCREENSHOTS: screenshotsSection(shots),
+    UI_SCREENSHOTS: [screenshotsSection(shots), appCheckSection(appCheck)].filter(Boolean).join("\n\n"),
     ISSUE_NUMBER: issue.number,
     ISSUE_TITLE: issue.title,
     ISSUE_LABELS: (issue.labels ?? []).join(", "),

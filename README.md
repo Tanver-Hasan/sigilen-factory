@@ -720,6 +720,29 @@ loop. Every diagnosis is posted on the issue and its lesson is kept. `FACTORY_UN
   are checked for paths that no longer exist (patterns, build output and git-ignored files excluded). A stale
   reference is recorded as a papercut and reaches Needs you once seen on two versions of the branch.
 
+## Agents that survive a redeploy, an app check, curated knowledge, parallel research
+
+- **Agents survive a redeploy** (`FACTORY_SURVIVABLE_AGENTS=true`, docker mode, off by default): an implementer or
+  fixer container is started detached and named after its worktree and role; its prompt comes from a file on the
+  shared volume and its output is read with `docker logs -f`. When the factory restarts, the container keeps working.
+  The resumed pipeline step asks for the same worktree and role and is attached to the running container, or handed
+  its result if it finished meanwhile, instead of starting over. One writer per worktree: before anything else writes
+  there, an agent still running in it is waited for. Containers nobody came back for are removed after
+  `FACTORY_SURVIVABLE_MAX_HOURS` (6). Read-only runs (verifier, research) stay ordinary containers.
+- **App check** (opt-in per repo): `"appCheck": { "command": "...", "timeoutMin": 10, "paths": ["packages/server/"] }`
+  in `config/repos.json`. Before Gate B the command runs on the worktree with the change; it should start the app,
+  exercise it, print what it saw and exit non-zero when it does not behave. Gate B gets the result as evidence, and a
+  failing check is a blocker unless the reviewer shows it is unrelated. Its output must be git-ignored.
+  `FACTORY_APP_CHECK=false` turns it off.
+- **Curated project knowledge:** when a repository has no `.factory/project-knowledge.md`, the research agent writes
+  the cross-cutting facts once (at most 25, each citing a file; facts whose file does not exist are dropped). They are
+  kept in `<state>/project-knowledge/<repo>.curated.json`, become part of the cached project map, and are refreshed
+  after `FACTORY_KNOWLEDGE_REFRESH_DAYS` (14). One research run per refresh, counted in the daily budget.
+- **Parallel research sub-agents** (`FACTORY_RESEARCH_FANOUT=true`, off by default): for a large issue that names two
+  or more packages, one read-only sub-agent per package (at most `FACTORY_RESEARCH_FANOUT_MAX`, 3) researches it in
+  parallel with a fixed output and a boundary, and the lead agent writes the task brief from their findings. Each
+  sub-agent is one research run and counts against the daily budget.
+
 ## Research & Plan
 
 - The planner is read-only on GitHub (optional `FACTORY_PLANNER_GH_TOKEN`), issue text is treated as untrusted,

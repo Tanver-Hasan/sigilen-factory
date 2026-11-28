@@ -525,6 +525,8 @@ async function invokeAgentInner(params) {
         stdin: inv.stdin,
         readOnly,
         allowGithubCli,
+        // Opt-in: an implementer or fixer run survives a restart of the factory and is re-attached afterwards.
+        survivable: process.env.FACTORY_SURVIVABLE_AGENTS === "true" && !readOnly && (role === "implementer" || role === "fixer") ? { key: role } : null,
         timeoutMs: stepTimeoutMs,
         onStdoutLine: useStreamJson
           ? (line) => {

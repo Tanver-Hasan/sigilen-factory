@@ -130,13 +130,72 @@ export function withTaskBrief(issue, item) {
 
 export const taskBriefEnabled = (env = process.env) => env.FACTORY_TASK_BRIEF !== "false";
 
+/** The areas an issue spans: the packages its text names that exist in the checkout (sorted, at most `max`). */
+export function researchAreas(issue, checkoutPath, max = 3) {
+  const named = new Set();
+  for (const m of `${issue?.title || ""}\n${issue?.body || ""}`.matchAll(/\b((?:packages|apps|services)\/[a-z0-9_-]+)/gi)) named.add(m[1]);
+  return [...named].filter((a) => !checkoutPath || fs.existsSync(path.join(checkoutPath, a))).sort().slice(0, Math.max(0, max));
+}
+
+/**
+ * Run one read-only sub-agent per area in parallel. Each has a single objective, a fixed output format and a boundary
+ * (its own area), and returns a condensed finding. Fewer than two areas means there is nothing to fan out.
+ * @returns {Promise<Array<{ area: string, text: string }>>}
+ */
+export async function gatherAreaFindings({ config, repoConfig, issue, state = null, logger = null, basePath, invoke, extractJson, projectKnowledge = "", fanout }) {
+  const areas = researchAreas(issue, basePath, Number(fanout?.max) || 3);
+  if (areas.length < 2) return [];
+  const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+  const takeBudget = fanout?.takeBudget || (() => true);
+  logger?.info?.("task_brief_fanout", { issue: issue.number, areas });
+  const results = await Promise.all(
+    areas.map(async (area) => {
+      if (!takeBudget()) return null;
+      const prompt = [
+        `${knowledgePrefix(projectKnowledge)}# Role: Research sub-agent (read-only) for ${repoFull}`,
+        "",
+        `Objective: for issue #${issue.number}, report what in \`${area}\` matters for implementing it. A lead agent combines your finding with those of other areas.`,
+        `Boundary: read only \`${area}\` (and files it imports when you must). Do not design the change and do not edit anything.`,
+        "Stop as soon as you can answer. Cite only files you opened; leave a field empty rather than guess.",
+        "",
+        `## Issue #${issue.number}: ${issue.title || ""}`,
+        String(issue.body || "(no description)").slice(0, 6000),
+        "",
+        "## Output",
+        "End with one fenced JSON block, under 200 words in total:",
+        "```json",
+        '{ "files": [{ "path": "", "symbol": "", "why": "" }], "tests": ["path of an existing test file to extend"], "constraints": ["a rule or invariant of this area that applies"], "notes": "anything the lead must know, one sentence" }',
+        "```",
+      ].join("\n");
+      const res = await Promise.resolve(invoke({ config, state, logger, role: "verifier", tier: "high", prompt, worktreePath: basePath, baseRepoPath: basePath, readOnly: true, allowGithubCli: false })).catch(() => null);
+      const json = res?.ok ? extractJson(String(res.stdout || "")) : null;
+      if (!json || typeof json !== "object") return null;
+      const files = (Array.isArray(json.files) ? json.files : []).map((f) => ({ path: line(f?.path, 200), symbol: line(f?.symbol, 120), why: line(f?.why, 200) })).filter((f) => f.path).slice(0, 6);
+      const parts = [
+        ...files.map((f) => `- \`${f.path}\`${f.symbol ? ` · \`${f.symbol}\`` : ""}${f.why ? `: ${f.why}` : ""}`),
+        ...list(json.tests, 4, 200).map((t) => `- Test: \`${t}\``),
+        ...list(json.constraints, 4, 240).map((c) => `- Constraint: ${c}`),
+        line(json.notes, 300) ? `- Note: ${line(json.notes, 300)}` : "",
+      ].filter(Boolean);
+      return parts.length ? { area, text: parts.join("\n").slice(0, 1600) } : null;
+    })
+  );
+  return results.filter(Boolean);
+}
+
 /**
  * Run the research agent for one issue. Returns `{ brief, markdown, needsDecision, driver, model }`, or
  * `{ brief: null, error }` when the run failed or returned nothing usable (the issue is then built without a brief).
- * @param {{ config: any, repoConfig: any, issue: any, state?: any, logger?: any, basePath: string, invoke: Function, extractJson: Function, projectKnowledge?: string }} params
+ * @param {{ config: any, repoConfig: any, issue: any, state?: any, logger?: any, basePath: string, invoke: Function, extractJson: Function, projectKnowledge?: string, fanout?: { max?: number, takeBudget?: () => boolean } | null }} params
  */
-export async function buildTaskBrief({ config, repoConfig, issue, state = null, logger = null, basePath, invoke, extractJson, projectKnowledge = "" }) {
+export async function buildTaskBrief({ config, repoConfig, issue, state = null, logger = null, basePath, invoke, extractJson, projectKnowledge = "", fanout = null }) {
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+  // Lead and sub-agents (opt-in, for issues that span several packages): one read-only sub-agent per area researches
+  // it in parallel and returns a short finding; the lead writes the brief from those instead of reading every area itself.
+  const findings = fanout ? await gatherAreaFindings({ config, repoConfig, issue, state, logger, basePath, invoke, extractJson, projectKnowledge, fanout }) : [];
+  const findingsSection = findings.length
+    ? `\n\n## Findings from research sub-agents (one per area; open the files they name before relying on them)\n${findings.map((f) => `### ${f.area}\n${f.text}`).join("\n\n")}`
+    : "";
   const prompt = renderPrompt("task-brief", {
     PROJECT_KNOWLEDGE: knowledgePrefix(projectKnowledge),
     REPO: repoFull,
@@ -144,9 +203,9 @@ export async function buildTaskBrief({ config, repoConfig, issue, state = null, 
     ISSUE_NUMBER: issue.number,
     ISSUE_TITLE: issue.title,
     ISSUE_LABELS: (issue.labels || []).join(", "),
-    ISSUE_BODY: String(issue.body || "(no description)").slice(0, 12_000),
+    ISSUE_BODY: `${String(issue.body || "(no description)").slice(0, 12_000)}${findingsSection}`,
   });
-  logger?.info?.("task_brief_start", { repo: repoFull, issue: issue.number });
+  logger?.info?.("task_brief_start", { repo: repoFull, issue: issue.number, subAgents: findings.length });
   const res = await invoke({ config, state, logger, role: "verifier", tier: "high", prompt, worktreePath: basePath, baseRepoPath: basePath, readOnly: true, allowGithubCli: false });
   if (!res?.ok) return { brief: null, error: String(res?.stderr || res?.stdout || "research run failed").slice(0, 300) };
   const brief = groundBrief(normalizeBrief(extractJson(String(res.stdout || ""))), basePath);

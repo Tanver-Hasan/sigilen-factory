@@ -10,6 +10,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { readJsonFile, writeJsonAtomic } from "./atomic-file.mjs";
+import { renderPrompt } from "./config.mjs";
 import { runCmd } from "./exec.mjs";
 import { recordPapercuts } from "./papercuts.mjs";
 
@@ -43,13 +44,15 @@ function firstParagraph(text, max = 220) {
 /**
  * The project map as markdown: deterministic for a given checkout (sorted, no dates, no commit ids), so the same
  * repository structure always gives the same text.
- * @param {{ checkoutPath: string, repoConfig?: any }} params
+ * @param {{ checkoutPath: string, repoConfig?: any, curatedFallback?: string }} params
  */
-export function buildProjectMap({ checkoutPath, repoConfig = {} }) {
+export function buildProjectMap({ checkoutPath, repoConfig = {}, curatedFallback = "" }) {
   const out = [`# Project map: ${repoConfig.owner || ""}${repoConfig.owner ? "/" : ""}${repoConfig.name || path.basename(checkoutPath)}`, "", "Built by the factory from the repository itself. Start from this map instead of exploring the layout again; open the files it names for detail."];
 
   const curated = read(path.join(checkoutPath, ".factory", "project-knowledge.md"), 4000).trim();
   if (curated) out.push("", "## Facts the repository keeps for the factory", curated);
+  // No curated file in the repository: the facts the research agent wrote and plain code checked (refreshCuratedKnowledge).
+  else if (curatedFallback) out.push("", "## How the system fits together (written by the research agent, each fact checked against its file)", String(curatedFallback).slice(0, 4500));
 
   const rootGuide = read(path.join(checkoutPath, "AGENTS.md"), 2200).trim();
   if (rootGuide) out.push("", "## Repository rules (`AGENTS.md`, start)", rootGuide);
@@ -148,19 +151,22 @@ export async function getProjectKnowledge({ config, repoConfig, basePath, run = 
   const rev = await run("git", ["-C", basePath, "rev-parse", "--verify", "-q", ref], { timeoutMs: 15_000 }).catch(() => null);
   const sha = rev?.code === 0 ? String(rev.stdout || "").trim() : "";
   const key = `${path.resolve(basePath)}`;
+  // The research agent's curated facts are part of the map: a new set of facts rebuilds it.
+  const curated = config?.runtime?.stateFile ? readCuratedKnowledge(config.runtime.stateFile, repoConfig) : null;
+  const curatedAt = curated?.at || null;
   const hit = memory.get(key);
-  if (hit && sha && hit.sha === sha) return hit.markdown;
+  if (hit && sha && hit.sha === sha && (hit.curatedAt || null) === curatedAt) return hit.markdown;
   const file = config?.runtime?.stateFile ? cacheFile(config.runtime.stateFile, repoConfig) : null;
   const stored = file ? readJsonFile(file, null) : null;
-  if (stored && sha && stored.sha === sha && typeof stored.markdown === "string") {
+  if (stored && sha && stored.sha === sha && (stored.curatedAt || null) === curatedAt && typeof stored.markdown === "string") {
     memory.set(key, stored);
     return stored.markdown;
   }
-  const markdown = buildProjectMap({ checkoutPath: basePath, repoConfig });
+  const markdown = buildProjectMap({ checkoutPath: basePath, repoConfig, curatedFallback: curated?.markdown || "" });
   // Doc gardening, without a model: each rebuild also checks the agent guides for paths that no longer exist. A stale
   // reference is reported as a papercut, so it reaches Needs you once it has been seen on two versions of the branch.
   const staleDocs = findStaleDocReferences(basePath);
-  const entry = { sha, builtAt: new Date().toISOString(), chars: markdown.length, staleDocs, markdown };
+  const entry = { sha, curatedAt, builtAt: new Date().toISOString(), chars: markdown.length, staleDocs, markdown };
   if (staleDocs.length && config?.runtime?.stateFile && sha) {
     try {
       recordPapercuts(config.runtime.stateFile, {
@@ -181,6 +187,64 @@ export async function getProjectKnowledge({ config, repoConfig, basePath, run = 
     }
   }
   return markdown;
+}
+
+// ---- curated knowledge: written by the research agent, checked by plain code, refreshed rarely ----
+
+const curatedFile = (stateFile, repoConfig) => path.join(path.dirname(stateFile), "project-knowledge", `${repoConfig.owner}-${repoConfig.name}.curated.json`);
+
+/** The stored curated facts for a repository: `{ at, sha, facts, markdown }`, or null. */
+export function readCuratedKnowledge(stateFile, repoConfig) {
+  const data = readJsonFile(curatedFile(stateFile, repoConfig), null);
+  return data && typeof data.markdown === "string" && data.markdown ? data : null;
+}
+
+/** Facts from the agent's JSON, each kept only when the file it cites exists in the checkout. */
+export function verifyFacts(json, checkoutPath) {
+  const kept = [];
+  const dropped = [];
+  for (const f of Array.isArray(json?.facts) ? json.facts.slice(0, 40) : []) {
+    const fact = oneLine(f?.fact, 360);
+    const source = String(f?.source || "").trim().replace(/^\.?\//, "").split(/[:#]/)[0];
+    if (!fact || !source || source.includes("..") || path.isAbsolute(source)) continue;
+    if (fs.existsSync(path.join(checkoutPath, source))) kept.push({ fact, source });
+    else dropped.push({ fact, source });
+  }
+  return { kept: kept.slice(0, 25), dropped };
+}
+
+/**
+ * Have the research agent write the cross-cutting facts about a repository, and keep them on the state volume.
+ * Skipped when the repository keeps its own `.factory/project-knowledge.md`, when the stored facts are younger than
+ * FACTORY_KNOWLEDGE_REFRESH_DAYS (14), or when the research budget is used up. One strong-model run per refresh.
+ * @param {{ config: any, repoConfig: any, basePath: string, invoke: Function, extractJson: Function, state?: any, logger?: any, now?: number, takeBudget?: () => boolean, run?: Function }} params
+ */
+export async function refreshCuratedKnowledge({ config, repoConfig, basePath, invoke, extractJson, state = null, logger = null, now = Date.now(), takeBudget = () => true, run = runCmd }) {
+  const stateFile = config?.runtime?.stateFile;
+  if (process.env.FACTORY_PROJECT_KNOWLEDGE === "false" || process.env.FACTORY_KNOWLEDGE_REFRESH === "false" || !stateFile || !basePath || !fs.existsSync(basePath)) return { refreshed: false, reason: "off" };
+  if (fs.existsSync(path.join(basePath, ".factory", "project-knowledge.md"))) return { refreshed: false, reason: "the repository keeps its own" };
+  const days = Number(process.env.FACTORY_KNOWLEDGE_REFRESH_DAYS) || 14;
+  const stored = readJsonFile(curatedFile(stateFile, repoConfig), null);
+  // A failed attempt is not repeated for a day; a good set of facts is kept for the refresh period.
+  const last = Date.parse(stored?.markdown ? stored.at : stored?.triedAt || "") || 0;
+  if (last && now - last < (stored?.markdown ? days : 1) * 86_400_000) return { refreshed: false, reason: "fresh" };
+  if (!takeBudget()) return { refreshed: false, reason: "budget" };
+  const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+  const map = buildProjectMap({ checkoutPath: basePath, repoConfig });
+  const rev = await run("git", ["-C", basePath, "rev-parse", "--verify", "-q", `origin/${repoConfig.defaultBranch || "main"}`], { timeoutMs: 15_000 }).catch(() => null);
+  logger?.info?.("project_knowledge_refresh_start", { repo: repoFull });
+  const prompt = renderPrompt("project-knowledge", { PROJECT_MAP: knowledgePrefix(map), REPO: repoFull, BRANCH: repoConfig.defaultBranch || "main" });
+  const res = await Promise.resolve(invoke({ config, state, logger, role: "verifier", tier: "high", prompt, worktreePath: basePath, baseRepoPath: basePath, readOnly: true, allowGithubCli: false })).catch((err) => ({ ok: false, stderr: String(err?.message || err) }));
+  const { kept, dropped } = res?.ok ? verifyFacts(extractJson(String(res.stdout || "")), basePath) : { kept: [], dropped: [] };
+  if (kept.length < 3) {
+    writeJsonAtomic(curatedFile(stateFile, repoConfig), { ...(stored || {}), triedAt: new Date(now).toISOString() });
+    logger?.warn?.("project_knowledge_refresh_failed", { kept: kept.length, dropped: dropped.length, error: res?.ok ? "too few verifiable facts" : String(res?.stderr || "").slice(0, 200) });
+    return { refreshed: false, reason: "no usable facts" };
+  }
+  const markdown = kept.map((f) => `- ${f.fact} (\`${f.source}\`)`).join("\n");
+  writeJsonAtomic(curatedFile(stateFile, repoConfig), { at: new Date(now).toISOString(), sha: rev?.code === 0 ? String(rev.stdout || "").trim() : "", driver: res.driver || null, model: res.model || null, facts: kept, dropped: dropped.length, markdown });
+  logger?.info?.("project_knowledge_refreshed", { facts: kept.length, dropped: dropped.length, driver: res.driver || null });
+  return { refreshed: true, facts: kept.length, dropped: dropped.length };
 }
 
 /** The map as the first section of a research prompt (empty when there is none). */
