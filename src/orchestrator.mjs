@@ -80,6 +80,7 @@ import { BRIEF_MARKER, briefPaths, briefReviewStats, buildTaskBrief, inBriefHold
 import { remediationSection } from "./remediation.mjs";
 import { researchContextFor } from "./past-work.mjs";
 import { failureBeyondReach, mainBrokenIssue, mainBrokenMarker } from "./gate-a-reach.mjs";
+import { systemicFailures } from "./bottlenecks.mjs";
 import { researchBlockedIssues, unblockResearchEnabled } from "./unblock-research.mjs";
 import { buildResearchRuntimeConfig, getProjectKnowledge, refreshCuratedKnowledge, takeResearchBudget } from "./project-knowledge.mjs";
 import { blockCause } from "./ops.mjs";
@@ -2179,6 +2180,9 @@ export async function runFactoryPass({
   await tendWaitingIssues({ config, repoConfig, state, logger }).catch((err) =>
     logger.warn("waiting_issues_tend_failed", { error: err instanceof Error ? err.message : String(err) })
   );
+  await recoverForeignBlocks({ config, repoConfig, state, logger }).catch((err) =>
+    logger.warn("foreign_blocks_recover_failed", { error: err instanceof Error ? err.message : String(err) })
+  );
   // Blocked issues get a research run (diagnosis, then one next step) instead of waiting for the owner by default.
   // It runs beside the pass, one at a time, so claiming work never waits for it.
   try {
@@ -2668,13 +2672,45 @@ export async function tendWaitingIssues({ config, repoConfig, state, logger = nu
   const waiting = (state.listItems?.() || []).filter((it) => it.repo === repoFull && it.stage === "waiting_dependency");
   const numbers = [...new Set(waiting.flatMap((it) => (it.waitingOn || []).map(Number).filter(Boolean)))];
   const waitingSet = new Set(waiting.map((it) => it.issueNumber));
-  const queued = await queuePrerequisites({ config, repoConfig, numbers: numbers.filter((n) => !waitingSet.has(n)), log: logger, fetchIssue, editLabels });
+  // A failed deploy waits on its fix issue in the same way: that issue must be in the queue.
+  const deployFixes = (state.listItems?.() || []).filter((it) => it.repo === repoFull && it.stage === "deploy_failed" && it.deployFixIssueNumber).map((it) => Number(it.deployFixIssueNumber));
+  const queued = await queuePrerequisites({ config, repoConfig, numbers: [...numbers.filter((n) => !waitingSet.has(n)), ...deployFixes], log: logger, fetchIssue, editLabels });
   const cycles = findDependencyCycles(waiting, repoFull);
   for (const cycle of cycles) {
     recordPapercuts(config.runtime.stateFile, { repo: repoFull, issue: cycle[0], role: "scheduler", papercuts: [{ kind: "other", detail: `Dependency cycle: issues ${cycle.map((n) => `#${n}`).join(" -> ")} wait on each other and will never start`, suggestion: "Remove one Depends on line so one of them can be built first" }] });
   }
   if (cycles.length) logger?.warn?.("dependency_cycles", { cycles });
-  return { queued, cycles };
+  // The same failure on several issues is the factory's problem, not theirs: one papercut instead of N blocked issues.
+  const systemic = systemicFailures((state.listItems?.() || []).filter((it) => it.repo === repoFull));
+  for (const s of systemic.slice(0, 3)) {
+    recordPapercuts(config.runtime.stateFile, { repo: repoFull, issue: s.issues[0], role: "monitor", papercuts: [{ kind: "flaky_setup", detail: `The same failure stopped issues ${s.issues.map((n) => `#${n}`).join(", ")}: ${s.sample.slice(0, 200)}`, suggestion: "Fix the cause once (the default branch, a dependency or the worker image); the issues are not at fault" }] });
+  }
+  return { queued, cycles, systemic };
+}
+
+/**
+ * Release issues that are blocked by a Gate A failure outside their reach (blocked before the factory could tell, or
+ * by an older version): they wait on the one issue that asks for the default branch to be fixed and resume by
+ * themselves. Plain code, no model; each block is looked at once.
+ */
+export async function recoverForeignBlocks({ config, repoConfig, state, logger = null, limit = 4, ensureIssue = ensureMainBrokenIssue, defer = deferForPrerequisites }) {
+  if (process.env.FACTORY_GATE_A_REACH === "false" || !config?.runtime?.reposDir) return [];
+  const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+  const checkoutPath = path.join(config.runtime.reposDir, repoConfig.name);
+  const released = [];
+  const candidates = (state.listItems?.() || []).filter((it) => it.repo === repoFull && it.stage === "blocked" && !it.prNumber && /^Gate A failed \(/.test(String(it.reason || "")) && it.reachChecked !== String(it.reason).slice(0, 120));
+  for (const it of candidates.slice(0, limit)) {
+    state.upsertItem(repoFull, it.issueNumber, { reachChecked: String(it.reason).slice(0, 120) });
+    const check = (String(it.reason).match(/^Gate A failed \(([^)]+)\)/) || [])[1];
+    const verdict = failureBeyondReach({ output: it.reason, changedFiles: it.changedFiles || [], checkoutPath });
+    if (!check || !verdict.foreign) continue;
+    const fixIssue = await ensureIssue({ config, repoConfig, check, verdict, output: it.reason, foundOn: it.issueNumber }).catch(() => null);
+    if (!fixIssue) continue;
+    const waitingOn = await defer({ config, repoConfig, issue: { number: it.issueNumber, title: it.title || "", labels: it.labels || [] }, state, reason: `Gate A's ${check} fails in ${verdict.packages.join(", ")}, which this change does not touch and cannot affect. The saved work continues once #${fixIssue} lands.`, existing: [fixIssue], log: logger }).catch(() => []);
+    if (waitingOn.length) released.push({ issue: it.issueNumber, waitingOn: fixIssue, packages: verdict.packages });
+  }
+  if (released.length) logger?.info?.("foreign_blocks_released", { released });
+  return released;
 }
 
 const DEPENDENCY_PHRASE =/\b(requires?|depends? on|blocked (?:on|by)|prerequisite|needs? #|not (?:yet )?(?:implemented|merged|on (?:origin\/)?main|in (?:origin\/)?main)|cannot be implemented|does not exist (?:yet|on main))\b/i;

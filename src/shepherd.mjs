@@ -1835,7 +1835,9 @@ export async function followUpAfterMerge({ config, repoConfig, state, logger, op
             const createdFix = await createIssue(repoConfig.owner, repoConfig.name, {
               title: `[Deploy Fix] Repair failed deploy after PR #${item.prNumber}`,
               body: fixBody,
-              labels: ["priority:P0", "bug"],
+              // Queued, so it is built even when the pass that opened it does not get to start it itself (#1208 sat
+              // unqueued for two days while #1136 stayed in deploy_failed).
+              labels: ["priority:P0", "bug", config.labels.queued],
             }).catch(() => null);
             if (createdFix?.number) {
               fixIssueNumber = createdFix.number;

@@ -1203,7 +1203,13 @@ export function uiCoverageGap({ issueBody = "", changedFiles = [], uiPackages = 
   const body = String(issueBody || "");
   const criteria = (body.match(/#+\s*acceptance criteria[\s\S]*?(?=\n#+\s|$)/i) || [body])[0];
   const wantsUi = /\b(console|nav(?:igation)? entry|navigation|screen|settings page|in the dashboard)\b/i.test(criteria);
-  return wantsUi && !(changedFiles || []).some((f) => uiPackages.some((p) => String(f).startsWith(`${p}/`)));
+  const files = (changedFiles || []).map(String);
+  // A change that only adds or edits tests (browser end-to-end tests name screens because they test them) is not
+  // asked to build those screens (#1040 was rejected three times for this).
+  const isTest = (f) => /\.(test|spec|e2e)\.[cm]?[jt]sx?$|(^|\/)(e2e|tests?|__tests__|playwright)\//.test(f);
+  const code = files.filter((f) => /\.[cm]?[jt]sx?$/.test(f));
+  if (code.length > 0 && code.every(isTest)) return false;
+  return wantsUi && !files.some((f) => uiPackages.some((p) => f.startsWith(`${p}/`)));
 }
 
 /** Criteria exist, code changed, and no test file was added or edited. */

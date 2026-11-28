@@ -37,6 +37,7 @@ import { createCoalescingRunner } from "./coalesce.mjs";
 import { FACTORY_ROOT, getRepoConfig, loadConfig } from "./config.mjs";
 import { listAttempts, listTranscripts, planQuality, readTranscript, summarizeAttempts, transcriptsDir } from "./evals.mjs";
 import { computeScorecard } from "./scorecard.mjs";
+import { bottleneckReport } from "./bottlenecks.mjs";
 import { recordWastePapercuts, wasteReport } from "./waste-report.mjs";
 import { readFindingStats } from "./finding-check.mjs";
 import { computeLeadTimeStats } from "./lead-time.mjs";
@@ -2208,6 +2209,24 @@ app.get("/api/metrics/scorecard", (c) => {
       attempts: listAttempts(state, { repo: `${rc.owner}/${rc.name}`, limit: 500 }),
       items: state.listItems().filter((it: Record<string, any>) => it.repo === `${rc.owner}/${rc.name}`),
       findingStats: readFindingStats(config.runtime.stateFile),
+    })
+  );
+});
+// Where time goes and which failures are the factory's own: hours per stage (including waiting for a slot), started
+// issues standing idle, the same failure on several issues, and how many CLIs are usable.
+app.get("/api/metrics/bottlenecks", (c) => {
+  const config = loadConfig();
+  const rc = getRepoConfig(config, getFocusTarget().repo);
+  const state = getSharedStateStore();
+  const repoFull = `${rc.owner}/${rc.name}`;
+  return c.json(
+    bottleneckReport({
+      items: state.listItems().filter((it: Record<string, any>) => it.repo === repoFull),
+      eventsFor: (it: Record<string, any>) => state.listEvents(repoFull, it.issueNumber, 300),
+      running: new Set((getLiveAgentsSnapshot().pipelines || []).filter((p: Record<string, any>) => p.repo === repoFull).map((p: Record<string, any>) => Number(p.issueNumber))),
+      drivers: state.data.driverHealth || {},
+      slots: config.runtime.concurrency || 2,
+      days: Number(c.req.query("days")) || 7,
     })
   );
 });
