@@ -74,7 +74,7 @@ import {
 } from "./github.mjs";
 import { extractLessonMetadata, LessonsAndEvalsStore } from "./lessons.mjs";
 import { checkIssueReadiness, clarifyUnclearIssue } from "./planner.mjs";
-import { buildTaskBrief, taskBriefEnabled, withTaskBrief } from "./task-brief.mjs";
+import { BRIEF_MARKER, buildTaskBrief, taskBriefEnabled, withTaskBrief } from "./task-brief.mjs";
 import { researchBlockedIssues, unblockResearchEnabled } from "./unblock-research.mjs";
 import { buildResearchRuntimeConfig, getProjectKnowledge, takeResearchBudget } from "./project-knowledge.mjs";
 import { blockCause } from "./ops.mjs";
@@ -86,6 +86,8 @@ import { raceAttempts } from "./race.mjs";
 import { scanDiffSecurity } from "./security-gate.mjs";
 import { recordReplayCandidate, summarizeTrajectory } from "./replay-candidates.mjs";
 import { failureContext } from "./failure-context.mjs";
+import { runMechanicalFix } from "./mechanical-fix.mjs";
+import { isBugIssue, triageBug } from "./bug-triage.mjs";
 import { readAgentOutputs } from "./logger.mjs";
 import { shepherdOpenPrs } from "./shepherd.mjs";
 import { isTrustedAuthor, sanitizeUntrustedText } from "./untrusted-text.mjs";
@@ -169,6 +171,17 @@ export function issueSize(body) {
   const maxCriteria = Number(process.env.FACTORY_LARGE_ISSUE_CRITERIA) || 8;
   const maxPackages = Number(process.env.FACTORY_LARGE_ISSUE_PACKAGES) || 3;
   return { criteria, packages, large: criteria > maxCriteria || packages > maxPackages };
+}
+
+/**
+ * Effort by stage: mechanical Gate A failures (lint, format, typecheck, migration numbering) go to the fast tier; test,
+ * threat-model and audit failures need judgment and get the issue's tier (at least standard). #1129's fast-tier fixer
+ * rewrote a guard test into an assertion that could never pass.
+ */
+export function fixerTierFor(failedStep, issueTier = "standard") {
+  const name = String(failedStep?.name || "");
+  if (/lint|format|fmt|typecheck|migration-numbers/i.test(name)) return "fast";
+  return issueTier === "high" ? "high" : "standard";
 }
 
 /** True when every CLI in the verifier chain is in a cooldown right now. */
@@ -769,7 +782,25 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
         worktreePath: wt.worktreePath,
         issueBody: issue.body || "",
         epicBody: epic?.body || "",
+        issueTitle: issue.title || "",
+        stateFile: config.runtime.stateFile,
+        repoFull,
       }).catch(() => ({ markdown: "(Context pack unavailable.)", packages: [], files: [] }));
+
+      // Bug triage before implementing: repro steps, suspected files, likely cause and the test to add first, posted on
+      // the issue and handed to the implementer. Once per issue (FACTORY_BUG_TRIAGE=false turns it off). An issue that
+      // already has a task brief is not triaged as well: the brief covers the files, the tests to write first and the
+      // open questions, on the strongest model, and a second research run would only add cost.
+      if (process.env.FACTORY_BUG_TRIAGE !== "false" && isBugIssue(issue) && !priorState?.bugTriaged && !String(issue.body || "").includes(BRIEF_MARKER) && !/### Factory triage/.test(issue.body || "")) {
+        updateIssuePipeline(repoFull, issue.number, { phase: "implementing", currentStep: "Triaging the bug (repro steps, suspected files)" });
+        const triaged = await triageBug({ config, state, logger: log, issue, contextPack: contextPack.markdown, worktreePath: wt.worktreePath, baseRepoPath: wt.basePath }).catch(() => null);
+        state.upsertItem(repoFull, issue.number, { bugTriaged: true });
+        if (triaged) {
+          await commentOnIssue(repoConfig.owner, repoConfig.name, issue.number, triaged.markdown).catch(() => {});
+          issue = { ...issue, body: `${issue.body || ""}\n\n${triaged.markdown}` };
+          log.info("bug_triaged", { severity: triaged.triage.severity || null, files: (triaged.triage.suspected_files || []).length });
+        }
+      }
 
       const issueMeta = extractLessonMetadata(
         `${issue.title || ""}\n${issue.body || ""}`,
@@ -1018,6 +1049,7 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
       let gateAPassed = reuseCachedGateA;
       let retryCheck = null;
 
+      const mechanicalTried = new Set();
       for (let fixAttempt = 0; !reuseCachedGateA && fixAttempt <= config.budgets.maxFixRetries; fixAttempt++) {
         diffSummary = await getDiffSummary(wt.worktreePath, repoConfig.defaultBranch);
         const gateAArgs = {
@@ -1057,6 +1089,12 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
         const failedStep = gateA.results.find((r) => !r.passed);
         retryCheck = (repoConfig.gateACommands ?? []).some((c) => c.name === failedStep?.name) ? failedStep.name : null;
         gateARetriesUsed += 1;
+        // Mechanical fixes first: formatting or lint autofix by the repo's own command, no agent; then Gate A again.
+        const mech = await runMechanicalFix({ config, repoConfig, failedStep, worktreePath: wt.worktreePath, baseRepoPath: wt.basePath, changedFiles: diffSummary.changedFiles, tried: mechanicalTried });
+        if (mech.applied) {
+          log.info("gate_a_mechanical_fix", { check: failedStep?.name, command: String(mech.command).slice(0, 200) });
+          continue;
+        }
         if (failedStep?.name) {
           lessonsStore.addLesson(repoFull, {
             source: `gate_a:${failedStep.name}`,
@@ -1093,7 +1131,7 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
           state,
           logger: log,
           role: "fixer",
-          tier: "fast",
+          tier: fixerTierFor(failedStep, tier),
           prompt: fixPrompt,
           resumeSessionId: state.getItem(repoFull, issue.number)?.claudeSessionId || null,
           worktreePath: wt.worktreePath,

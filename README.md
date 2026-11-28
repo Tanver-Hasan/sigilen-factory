@@ -259,6 +259,23 @@ The factory applies the parts that fit a single-owner factory:
 | **Less is sometimes more** | `npm run eval:ablate` replays the same issues with the full prompt, without the learned lessons (`FACTORY_DISABLE_LESSONS`) and without the project rules (`FACTORY_DISABLE_PROJECT_RULES`), and compares success rates. |
 | **Code over models** | Failing tests, type errors and file:line locations are extracted from check output with plain code and given to the Gate A and CI fixers as "Where to look". |
 
+## Running the factory efficiently (learned from Uber's software factory)
+
+From [Running a Software Factory Efficiently at Uber Scale](https://www.uber.com/us/en/blog/efficient-software-factory/),
+[uReview](https://www.uber.com/us/en/blog/ureview/) and [AutoClean](https://www.uber.com/us/en/blog/ai-code-cleanup/):
+
+| Practice | Here |
+|---|---|
+| **Ground the agent first** | The context pack finds likely files from the issue's own terms (git grep, ranked), their tests, each touched package's AGENTS.md, recent commits, and past blocks on similar work, before the implementer starts. |
+| **Mechanical fixes first** | A failed Gate A check whose name matches a repo `autoFix` rule (VerifyX: `format-check` -> `pnpm exec vp fmt`, `lint` -> `pnpm exec vp lint --fix`) is fixed on the changed files without an agent, once, then Gate A runs again. |
+| **Trustworthy review** | Gate B drops findings that cite files that do not exist (and passes if nothing serious is left and every criterion passed); `FACTORY_GATE_B_VALIDATE=true` adds a cheap second pass that checks each serious finding against the cited code. Kept/dropped counts per category feed the scorecard. |
+| **Benchmark-driven choices** | `npm run eval:benchmark -- --drivers claude,cursor,antigravity` (implementers on the replay set) and `npm run eval:review-benchmark -- --drivers cursor,claude` (reviewers on `evals/review-set.json`: changes with known bugs; precision, recall, F1, noise). |
+| **Measure by outcome** | `GET /api/metrics/scorecard`: attempts and fixer runs per shipped issue, first pass, Gate B rejections and misses, finding precision by category, CI first pass, change failure and revert rates, blocks by class. |
+| **Find the waste** | `GET /api/metrics/waste?days=7`: loops, full test-suite runs, generated files read, huge outputs, error storms, each with a fix; recurring ones become papercuts. |
+| **Visual validation** | Opt-in `uiScreenshots.command` per repo: for UI changes its PNGs go to Gate B, which checks the screens against the criteria. |
+| **Cache-friendly prompts, effort by stage** | Prompts put the stable parts first and the issue last; Gate A fixes for lint, format, typecheck and migration numbering use the fast tier, test and threat-model failures the issue's tier. |
+| **Bug triage** | Bug issues get repro steps, suspected files, the likely cause and the test to add first (read-only, posted on the issue) before implementing (`FACTORY_BUG_TRIAGE=false` turns it off). |
+
 ## Logs and debugging
 
 Everything needed to find and fix a factory bug is kept on the state volume, so it survives restarts and rebuilds:

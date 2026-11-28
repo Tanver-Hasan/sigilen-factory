@@ -205,6 +205,16 @@
         "packages/dashboard",
         "packages/super-admin",
         "packages/ui"
+      ],
+      "autoFix": [
+        {
+          "match": "\\b(fmt|format|oxfmt)\\b",
+          "cmd": "pnpm exec vp fmt"
+        },
+        {
+          "match": "\\b(lint|oxlint)\\b",
+          "cmd": "pnpm exec vp lint --fix"
+        }
       ]
     },
     "verifyx-agentd": {

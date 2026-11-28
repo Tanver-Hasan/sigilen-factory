@@ -19,18 +19,6 @@ You are an autonomous software engineer implementing **one** GitHub issue inside
 ## Learned Repo Lessons (From Past Gate A / Gate B Runs)
 {{REPO_LESSONS}}
 
-## Pre-Loaded Package Context (0-Token ContextOps)
-{{CONTEXT_PACK}}
-
-## Parent Epic Context
-{{EPIC_CONTEXT}}
-
-## Target Issue (#{{ISSUE_NUMBER}})
-**Title:** {{ISSUE_TITLE}}
-**Labels:** {{ISSUE_LABELS}}
-
-{{ISSUE_BODY}}
-
 ## Instructions
 1. Before each major phase (inspecting code, planning edits, implementing, running tests), write a concise 1-sentence progress highlight explaining what you found and what you are doing next so the live log stream is easy to follow.
 2. Inspect relevant code, callers, tests, and any affected console/UI screens (`packages/dashboard`, `packages/super-admin`, `packages/ui`) first.
@@ -75,3 +63,18 @@ list the open issues that provide it in `blocked_by`, and describe any missing w
 faster and rarely conflict. If the issue genuinely needs more, implement the first coherent, shippable part (with its
 tests) and list the rest in `split_off`; the factory opens each entry as a new issue linked to this one.
 Use `status: "already_completed"` (with no file edits) when all in-repository code, tests, docs, and threat-model deliverables for this issue are already merged on `origin/main` and verified passing.
+
+<!-- Everything above is the same for every issue in this repo (cache-friendly); everything below is this issue's. -->
+## Pre-Loaded Package Context (0-Token ContextOps)
+{{CONTEXT_PACK}}
+
+## Parent Epic Context
+{{EPIC_CONTEXT}}
+
+## Target Issue (#{{ISSUE_NUMBER}})
+**Title:** {{ISSUE_TITLE}}
+**Labels:** {{ISSUE_LABELS}}
+
+{{ISSUE_BODY}}
+
+End with the JSON block described in "Required Final Output" above.

@@ -1,3 +1,5 @@
+import { captureUiScreenshots, screenshotsSection } from "./ui-screenshots.mjs";
+import { categorizeFinding, checkFindings, citedSnippets, recordFindingStats } from "./finding-check.mjs";
 import { findUnwiredExports } from "./wiring-check.mjs";
 import { projectRules, semgrepRuleCount } from "./project-rules.mjs";
 import { recordRuleActivity, retiredSemgrepIds, semgrepRuleIdsFromOutput, suppressedRuleIds } from "./rule-store.mjs";
@@ -781,7 +783,11 @@ export async function runGateB({
     };
   }
 
+  // Screenshots of the changed screens for a UI change (opt-in per repo: repoConfig.uiScreenshots).
+  const shots = await captureUiScreenshots({ config, repoConfig, worktreePath, baseRepoPath, changedFiles: diffSummary?.changedFiles || [] }).catch(() => ({ ran: false, files: [] }));
+  if (shots.ran) logger?.info("ui_screenshots_captured", { issue: issue.number, count: shots.files.length, ok: shots.ok });
   const prompt = renderPrompt("verifier", {
+    UI_SCREENSHOTS: screenshotsSection(shots),
     ISSUE_NUMBER: issue.number,
     ISSUE_TITLE: issue.title,
     ISSUE_LABELS: (issue.labels ?? []).join(", "),
@@ -994,7 +1000,20 @@ export async function runGateB({
     };
   }
 
-  const verdict = validateVerifierVerdict(parsed);
+  let verdict = validateVerifierVerdict(parsed);
+  // Gate B checks its own findings before they can block: drop findings that cite files that do not exist.
+  if (parsed && worktreePath) {
+    const checked = checkFindings({ verdict, worktreePath, changedFiles: diffSummary?.changedFiles || [] });
+    recordFindingStats(config?.runtime?.stateFile, checked.stats);
+    if (checked.dropped.length > 0) {
+      logger?.warn("gate_b_findings_dropped", { issue: issue.number, dropped: checked.dropped.map((d) => d.droppedBecause).slice(0, 5), flippedToPass: checked.flippedToPass });
+      verdict = checked.verdict;
+    }
+    // Optional second pass: a cheap model confirms each remaining serious finding against the cited code.
+    if (process.env.FACTORY_GATE_B_VALIDATE === "true" && verdict.verdict !== "PASS") {
+      verdict = await validateFindingsWithModel({ config, state, logger, verdict, worktreePath, baseRepoPath, issue });
+    }
+  }
   const citedRules = (verdict.defects || []).map((d) => String(d?.rule || "").trim()).filter(Boolean);
   recordRuleActivity(config?.runtime?.stateFile, repoFull, "gate_b", citedRules);
   updateIssuePipeline(repoFull, issue.number, { rulesChecked: true, rulesCited: [...new Set(citedRules)].slice(0, 4) });
@@ -1188,4 +1207,27 @@ export function testsFirstGap({ issueBody = "", changedFiles = [] }) {
   const source = files.filter((f) => !isTest(f) && /\.([cm]?[jt]sx?|py|go|rs|rb|java|kt|swift|cs|php)$/i.test(f) && !/(^|\/)\.github\//.test(f));
   if (source.length === 0) return false;
   return !files.some(isTest);
+}
+
+/**
+ * Optional second pass (FACTORY_GATE_B_VALIDATE=true): a fast, read-only model is shown each serious finding with the
+ * cited code and answers whether it is real. Findings it rejects are dropped; if no serious finding is left and every
+ * criterion passed, the verdict becomes PASS. Any failure of this pass keeps the original verdict.
+ */
+async function validateFindingsWithModel({ config, state, logger, verdict, worktreePath, baseRepoPath, issue }) {
+  const allSerious = (verdict.defects || []).map((d, i) => ({ d, i })).filter(({ d }) => ["blocker", "major"].includes(String(d?.severity).toLowerCase()));
+  // Fail closed: a security finding is never put to this check, so a cheap model cannot wave one away.
+  const serious = allSerious.filter(({ d }) => categorizeFinding(d) !== "security");
+  if (serious.length === 0 || serious.length > 8) return verdict;
+  const snippets = citedSnippets(worktreePath, serious.map(({ d }) => d));
+  const prompt = `You check code review findings. For each finding, look at the cited code and decide whether the finding is real (the code really has that problem) or not (it misreads the code, cites the wrong place, or the problem is handled elsewhere in the snippet). Read the files if the snippet is not enough. Do not edit anything.\n\nFindings:\n${JSON.stringify(snippets, null, 2)}\n\nEnd with one JSON block: {"results": [{"index": 0, "real": true, "reason": "one sentence"}]}`;
+  const res = await invokeAgent({ config, state, logger, role: "verifier", tier: "fast", prompt, worktreePath, baseRepoPath, readOnly: true }).catch(() => null);
+  const out = res?.ok ? extractFinalJson(res.stdout) : null;
+  const rejected = new Set((Array.isArray(out?.results) ? out.results : []).filter((r) => r && r.real === false).map((r) => serious[Number(r.index)]?.i).filter((i) => i !== undefined));
+  if (rejected.size === 0) return verdict;
+  const defects = verdict.defects.filter((_, i) => !rejected.has(i));
+  const criteriaOk = (verdict.criteria || []).every((c) => ["PASS", "DEFERRED"].includes(String(c?.status || "").toUpperCase()));
+  const keptSerious = defects.some((d) => ["blocker", "major"].includes(String(d?.severity).toLowerCase()));
+  logger?.warn("gate_b_findings_rejected_by_check", { issue: issue.number, rejected: rejected.size, driver: res?.driver });
+  return { ...verdict, defects, verdict: criteriaOk && !keptSerious ? "PASS" : verdict.verdict, summary: `${verdict.summary || ""} (${rejected.size} finding(s) rejected by the second-pass check)` };
 }

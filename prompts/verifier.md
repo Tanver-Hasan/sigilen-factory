@@ -21,6 +21,8 @@ Your job is to **fail closed**: approve ONLY if every acceptance criterion is ge
 {{GIT_DIFF}}
 ```
 
+{{UI_SCREENSHOTS}}
+
 ## Project Rules (Learned From This Repo's Reviews)
 Treat a change that breaks one of these rules as a defect:
 {{PROJECT_RULES}}
