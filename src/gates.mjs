@@ -387,10 +387,15 @@ export async function runGateA({
 
   if (repoConfig.installCmd) {
     const isGoInstall = /\bgo\s+mod\b/.test(repoConfig.installCmd);
+    // Install when there is no node_modules, when the change touched a manifest, and when the lock file is not the one
+    // the installed packages came from. A worktree that is reused after the default branch's lock file moved (a rebase,
+    // a pre-warmed checkout) otherwise keeps stale packages, and checks fail in code the change never touched: on
+    // VerifyX four issues were stopped by dashboard type errors that a clean checkout of main does not have.
     const installCheck = isGoInstall || manifestChanged
       ? "true"
-      : "[ ! -d node_modules ]";
+      : '[ ! -d node_modules ] || [ "$(_vf_lock_hash)" != "$(cat node_modules/.vf-lock-hash 2>/dev/null)" ]';
     scriptLines.push(
+      `_vf_lock_hash() { cat pnpm-lock.yaml package-lock.json yarn.lock 2>/dev/null | sha256sum | cut -d' ' -f1; }`,
       `if ${installCheck}; then`,
       `  echo "@@GATE_START:install@@"`,
       `  _t0=$(_vf_now_ms)`,
@@ -399,6 +404,7 @@ export async function runGateA({
       `  _t1=$(_vf_now_ms)`,
       `  echo "@@GATE_DONE:install:$_rc:$((_t1-_t0))@@"`,
       `  if [ "$_rc" -ne 0 ]; then exit "$_rc"; fi`,
+      `  if [ -d node_modules ]; then _vf_lock_hash > node_modules/.vf-lock-hash 2>/dev/null || true; fi`,
       `fi`
     );
   }

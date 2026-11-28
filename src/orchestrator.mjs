@@ -2604,10 +2604,15 @@ export async function deferForPrerequisites({ config, repoConfig, issue, state, 
 export async function ensureMainBrokenIssue({ config, repoConfig, check, verdict, output, foundOn, find = findIssuesByMarker, create = createIssue, fetchIssue = fetchSingleIssue }) {
   const { owner, name } = repoConfig;
   const existing = await Promise.resolve(find(owner, name, mainBrokenMarker(check, verdict.packages))).catch(() => []);
+  let closedBefore = false;
   for (const candidate of existing) {
     const current = await Promise.resolve(fetchIssue(owner, name, candidate.number)).catch(() => null);
     if (current?.state === "OPEN") return candidate.number;
+    if (current?.state === "CLOSED") closedBefore = true;
   }
+  // The same failure after its fix issue was closed is not the default branch (it was fixed, or was never broken):
+  // no second issue is opened, so a wrong diagnosis cannot become a loop. The caller handles the failure as usual.
+  if (closedBefore) return null;
   const spec = mainBrokenIssue({ check, verdict, output, branch: repoConfig.defaultBranch || "main", foundOn });
   const made = await Promise.resolve(create(owner, name, { ...spec, labels: ["bug", "priority:P0", config.labels.queued] })).catch(() => null);
   return made?.number || null;

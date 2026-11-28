@@ -71,6 +71,9 @@ test("one open issue asks for main to be fixed: found by its marker, or opened a
   // A second issue hitting the same failure waits on the same fix issue.
   assert.equal(await ensureMainBrokenIssue({ ...args, find: async () => [{ number: 800 }, { number: 900 }], fetchIssue: async (o, n, num) => ({ state: num === 800 ? "CLOSED" : "OPEN" }) }), 900);
   assert.equal(created.length, 1, "no duplicate was opened");
+  // The failure comes back after its fix issue was closed: no second issue, so a wrong diagnosis cannot loop.
+  assert.equal(await ensureMainBrokenIssue({ ...args, find: async () => [{ number: 800 }], fetchIssue: async () => ({ state: "CLOSED" }) }), null);
+  assert.equal(created.length, 1);
 });
 
 test("approved work never waits on work nobody will start: open, untouched prerequisites are queued", async () => {
