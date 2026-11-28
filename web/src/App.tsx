@@ -2361,7 +2361,7 @@ export function App() {
                                 <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />
                                 Details
                               </div>
-                              <ReadableDetails text={it.reason} />
+                              <ReadableDetails text={it.reason ?? ""} />
                             </div>
                           )}
 
