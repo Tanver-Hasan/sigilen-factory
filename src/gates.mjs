@@ -1,3 +1,4 @@
+import { captureUiScreenshots, screenshotsSection } from "./ui-screenshots.mjs";
 import { checkFindings, citedSnippets, recordFindingStats } from "./finding-check.mjs";
 import { findUnwiredExports } from "./wiring-check.mjs";
 import { projectRules, semgrepRuleCount } from "./project-rules.mjs";
@@ -782,7 +783,11 @@ export async function runGateB({
     };
   }
 
+  // Screenshots of the changed screens for a UI change (opt-in per repo: repoConfig.uiScreenshots).
+  const shots = await captureUiScreenshots({ config, repoConfig, worktreePath, baseRepoPath, changedFiles: diffSummary?.changedFiles || [] }).catch(() => ({ ran: false, files: [] }));
+  if (shots.ran) logger?.info("ui_screenshots_captured", { issue: issue.number, count: shots.files.length, ok: shots.ok });
   const prompt = renderPrompt("verifier", {
+    UI_SCREENSHOTS: screenshotsSection(shots),
     ISSUE_NUMBER: issue.number,
     ISSUE_TITLE: issue.title,
     ISSUE_LABELS: (issue.labels ?? []).join(", "),
