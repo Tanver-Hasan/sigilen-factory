@@ -66,3 +66,14 @@ test("input guardrail: an issue containing a secret is blocked before any agent 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("CI diagnosis: runner and network failures are re-run, code failures are not", async () => {
+  const { CI_INFRA_FAILURE } = await import("../src/shepherd.mjs");
+  for (const log of ["##[error]The runner has received a shutdown signal.", "Error: No space left on device", "npm ERR! code ECONNRESET", "##[error]Process completed with exit code 143."]) assert.equal(CI_INFRA_FAILURE.test(log), true, log);
+  for (const log of ["AssertionError: expected 2 to equal 3", "error TS2322: Type 'string' is not assignable", "FAIL src/meter.test.ts"]) assert.equal(CI_INFRA_FAILURE.test(log), false, log);
+});
+
+test("verifier handoff: a verdict without PASS/FAIL and a criteria list is treated as malformed (next verifier), not as a failed review", () => {
+  const src = fs.readFileSync(new URL("../src/gates.mjs", import.meta.url), "utf8");
+  assert.match(src, /const wellFormed = \(p\) => \(p && \/\^\(PASS\|FAIL\)\$\/i\.test\(String\(p\.verdict \|\| ""\)\) && Array\.isArray\(p\.criteria\) \? p : null\);/);
+});

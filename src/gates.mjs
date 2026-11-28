@@ -902,7 +902,10 @@ export async function runGateB({
     return { rateLimited: true, passed: false, verdict: null };
   }
 
-  let parsed = agentRes.ok ? extractFinalJson(agentRes.stdout) : null;
+  // Handoff schema (Foreman / Pydantic AI): a verdict must be PASS or FAIL with a criteria list; anything else counts as
+  // malformed and goes to the next verifier instead of being read as a failed review of the code.
+  const wellFormed = (p) => (p && /^(PASS|FAIL)$/i.test(String(p.verdict || "")) && Array.isArray(p.criteria) ? p : null);
+  let parsed = agentRes.ok ? wellFormed(extractFinalJson(agentRes.stdout)) : null;
 
   // If the primary verifier crashed or returned malformed non-JSON, immediately fail over
   // to the remaining verifier driver chain instead of blaming the code & re-running Gate A.
@@ -921,7 +924,7 @@ export async function runGateB({
         return { rateLimited: true, passed: false, verdict: null };
       }
       agentRes = retryRes;
-      parsed = agentRes.ok ? extractFinalJson(agentRes.stdout) : null;
+      parsed = agentRes.ok ? wellFormed(extractFinalJson(agentRes.stdout)) : null;
     }
   }
 

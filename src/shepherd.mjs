@@ -1037,6 +1037,16 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
             }
           }
           // Reproduce first: run the failing test files named in the CI log, in this worktree.
+          // Diagnose before fixing (Foreman): a runner or network failure is not a code problem. Re-run the failed jobs
+          // once for this commit instead of reproducing locally or asking an agent to "fix" it.
+          if (CI_INFRA_FAILURE.test(ciLogs) && saved?.ciRerunHead !== pr.headRefOid) {
+            const reran = await rerunFailedRuns(repoConfig.owner, repoConfig.name, pr.headRefOid).catch(() => 0);
+            state.upsertItem(repoFull, issueNumber, { ciRerunHead: pr.headRefOid });
+            if (reran > 0) {
+              outcomes.push({ pr: pr.number, issue: issueNumber, action: "ci_rerun_infra" });
+              continue;
+            }
+          }
           const repro = await reproduceCiFailure({ config, repoConfig, wt, ciLogs });
           if (repro.reproduced) {
             // Does the same test fail on the latest main? Then this change did not cause it.
@@ -1559,6 +1569,9 @@ export async function openPostDeployCheck({ config, repoConfig, state, item, log
   logger?.info?.("post_deploy_check_opened", { issue: item.issueNumber, followUp: created.number });
   return created;
 }
+
+/** CI log signs of a runner or network failure rather than a code failure. */
+export const CI_INFRA_FAILURE = /runner has received a shutdown signal|lost communication with the server|No space left on device|The operation was canceled|exit code 143|ECONNRESET|ETIMEDOUT|EAI_AGAIN|Could not resolve host|503 Service Unavailable|502 Bad Gateway|API rate limit exceeded/i;
 
 /** Suspected flaky tests (CI failed, local re-run passed), kept next to the state for review. */
 function recordFlaky(config, repoFull, entry) {
