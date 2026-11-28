@@ -1,4 +1,6 @@
 import { runCmd as runGitCmd } from "../exec.mjs";
+
+const AUTH_FAILURE = /not logged in|please (?:log ?in|sign in|authenticate)|login required|authentication (?:required|failed)|unauthori[sz]ed|invalid api key|session expired/i;
 import { recordAgentRun, saveTranscript, transcriptsDir } from "../evals.mjs";
 import { buildAntigravityInvocation } from "./antigravity.mjs";
 import { buildClaudeInvocation } from "./claude.mjs";
@@ -242,9 +244,12 @@ export async function invokeAgent(params) {
     ...String(failover || "").split(","),
   ].map(normalizeDriverName);
 
-  const candidates = rawCandidates.filter(
-    (name, idx, arr) => Boolean(name) && arr.indexOf(name) === idx
-  );
+  const unique = rawCandidates.filter((name, idx, arr) => Boolean(name) && arr.indexOf(name) === idx);
+  // CLIs known to be unhealthy (failed login, errors, missing) go last: a healthy CLI gets the work first instead
+  // of waiting behind one that hangs at a login prompt until a timeout.
+  const isUnhealthy = (d) => ["auth_error", "error", "cli_missing"].includes(state?.data?.driverHealth?.[d]?.status);
+  const candidates = [...unique.filter((d) => !isUnhealthy(d)), ...unique.filter(isUnhealthy)];
+  if (candidates.join() !== unique.join()) logger?.info?.("driver_unhealthy_last", { role, order: candidates.join(","), unhealthy: unique.filter(isUnhealthy).join(",") });
 
   let rateLimitedAll = true;
   let lastResult = null;
@@ -399,6 +404,11 @@ export async function invokeAgent(params) {
                 resetIdleTimer();
               }
               noteProgressLine(line);
+              if (!stopReason && AUTH_FAILURE.test(line)) {
+                stopReason = "auth";
+                logger?.warn?.("driver_auth_failure", { driver: driverName, role });
+                abortController.abort();
+              }
               tracker.handleLine(line);
               if (capturedLines.length < 20_000) capturedLines.push(line);
             }
@@ -440,11 +450,20 @@ export async function invokeAgent(params) {
       ? tracker.extractFinalText(result.stdout)
       : result.stdout;
     if (result.timedOut) stopReason ||= "ceiling";
+    if (!stopReason && !result.ok && AUTH_FAILURE.test(`${String(result.stderr || "").slice(-3000)}\n${String(result.stdout || "").slice(-1500)}`)) stopReason = "auth";
+    if (stopReason === "auth") {
+      state?.setDriverCooldown?.(driverName, new Date(Date.now() + 60 * 60 * 1000).toISOString(), "auth_error");
+      if (state?.data) {
+        state.data.driverHealth ||= {};
+        state.data.driverHealth[driverName] = { ...(state.data.driverHealth[driverName] || {}), status: "auth_error", checkedAt: new Date().toISOString() };
+      }
+    }
     const stopDetail = {
       loop: "the same tool call kept repeating (a loop)",
       silent: `there was no output for ${Math.round(idleTimeoutSec / 60)} minutes`,
       no_progress: `there were no new changes or activity for ${Math.round(noProgressMs / 60_000)} minutes`,
       ceiling: `the ${ceilingMin}-minute safety limit was reached`,
+      auth: "the CLI is not logged in (it is skipped for an hour; sign it in again)",
     }[stopReason] || "";
     lastResult = {
       ...result,
@@ -507,7 +526,7 @@ export async function invokeAgent(params) {
       continue;
     }
 
-    if (idleTimedOut || result.timedOut || stopReason === "no_progress") {
+    if (idleTimedOut || result.timedOut || stopReason === "no_progress" || stopReason === "auth") {
       logger?.warn(idleTimedOut ? "driver_idle_timeout_failover" : "driver_timeout_failover", {
         driver: driverName,
         role,
