@@ -1214,14 +1214,14 @@ export function App() {
 
   // One navigation list for the desktop sidebar and the mobile menu, so the two can't drift apart.
   const navItems = [
-    { id: "overview", label: "SDLC Design", icon: GitBranch, count: 7 },
+    { id: "overview", label: "How it works", icon: GitBranch, count: 0 },
     { id: "planner", label: "Research & Plan", icon: Sparkles, count: plannerDraft?.subtasks?.length ?? plannerMessages.length },
     { id: "backlog", label: "Build", icon: Layers, count: plan?.eligible?.length ?? 0 },
-    { id: "agents", label: "Live Agents & Logs", icon: Activity, count: liveWorkers.length + totalActiveSubagents },
-    { id: "sdlc", label: "Deploys & Maintain", icon: Workflow, count: evalsData?.lessons?.length ?? 0 },
+    { id: "agents", label: "Live agents & logs", icon: Activity, count: liveWorkers.length + totalActiveSubagents },
+    { id: "sdlc", label: "Deploys & evals", icon: Workflow, count: evalsData?.lessons?.length ?? 0 },
     { id: "security", label: "Security", icon: ShieldAlert, count: securityAudit?.totalEvents ?? 0 },
     { id: "subscriptions", label: "Subscriptions", icon: Cpu, count: Object.keys(status?.models || {}).length || 4 },
-    { id: "shell", label: "Agent Shell", icon: Terminal, count: shellMessages.length },
+    { id: "shell", label: "Agent shell", icon: Terminal, count: shellMessages.length },
     { id: "capabilities", label: "Skills & MCP", icon: Wrench, count: (status?.skills?.length ?? 0) + (status?.mcp?.length ?? 0) },
     { id: "rules", label: "Rules", icon: BookCheck, count: status?.rulesPending ?? 0 },
     {
@@ -1239,6 +1239,18 @@ export function App() {
       hint: "Issues the factory stopped on and that need a retry, instructions or a decision",
     },
   ] as const;
+  // Grouped by what you do: the work first, then watching it, then setting it up. A count is shown only where it is
+  // something to act on.
+  const NAV_LAYOUT: Array<{ title: string; ids: string[] }> = [
+    { title: "Work", ids: ["inbox", "backlog", "blocked", "planner"] },
+    { title: "Monitor", ids: ["agents", "sdlc", "overview"] },
+    { title: "Configure", ids: ["rules", "security", "subscriptions", "capabilities", "shell"] },
+  ];
+  const NAV_COUNTED = new Set<string>(["inbox", "blocked", "backlog", "agents", "rules"]);
+  const navGroups = NAV_LAYOUT.map((group) => ({
+    title: group.title,
+    items: group.ids.map((id) => navItems.find((item) => item.id === id)).filter((item): item is (typeof navItems)[number] => Boolean(item)),
+  }));
   const logIssues = Array.from(
     new Set(logs.map((l) => (l.issue != null ? String(l.issue) : null)).filter((x): x is string => Boolean(x)))
   );
@@ -1332,9 +1344,7 @@ export function App() {
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <h1 className="truncate text-sm font-bold tracking-tight text-white sm:text-[15px]">VerifyX Factory</h1>
-                <span className="hidden rounded-md border border-blue-400/25 bg-blue-500/10 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-blue-300 sm:inline-block">
-                  Flue 2.3
-                </span>
+                
               </div>
               <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-slate-400 sm:text-xs">
                 <span
@@ -1512,7 +1522,10 @@ export function App() {
         {/* Sidebar Navigation (desktop; mobile uses slide-over drawer + bottom bar) */}
         <aside className="hidden min-w-0 flex-col gap-4 lg:flex">
           <nav aria-label="Primary" className="panel-surface squircle flex flex-col gap-1 rounded-2xl p-2">
-            {navItems.map((item) => {
+            {navGroups.map((group) => (
+              <div key={group.title} className="flex flex-col gap-1">
+                <div className="px-3 pb-0.5 pt-2 text-[10px] font-bold uppercase tracking-wider text-slate-500">{group.title}</div>
+                {group.items.map((item) => {
               const Icon = item.icon;
               const active = view === item.id;
               return (
@@ -1538,7 +1551,7 @@ export function App() {
                     <span className="whitespace-nowrap">{item.label}</span>
                   </span>
                   <span
-                    className={`rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold tabular-nums ${active ? "bg-blue-500/25 text-blue-200" : "bg-white/[0.06] text-slate-400"
+                    className={`${NAV_COUNTED.has(item.id) && Number(item.count) > 0 ? "" : "hidden "}rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold tabular-nums ${active ? "bg-blue-500/25 text-blue-200" : "bg-white/[0.06] text-slate-400"
                       }`}
                   >
                     {item.count}
@@ -1546,6 +1559,8 @@ export function App() {
                 </button>
               );
             })}
+              </div>
+            ))}
           </nav>
 
           {/* Compact Runtime Summary Card */}
@@ -1583,7 +1598,7 @@ export function App() {
         </aside>
 
         {/* Main Workspace */}
-        <main id="main-content" tabIndex={-1} className="flex flex-col gap-5 outline-none">
+        <main id="main-content" tabIndex={-1} className="flex min-w-0 flex-col gap-5 outline-none [&>*]:min-w-0">
           {!showRightRail && (
             <div className="hidden xl:block">
               <McpLoginPrompt items={expiredMcp} busy={mcpSignInBusy} onSignIn={startMcpSignIn} />
@@ -1616,6 +1631,11 @@ export function App() {
             />
           )}
           {view === "overview" && (
+            <details className="panel-surface squircle rounded-2xl p-4">
+              <summary className="cursor-pointer text-sm font-semibold text-white">
+                Reference: the seven stages in detail, durable workflows, security layers and rules
+              </summary>
+              <div className="mt-4">
             <SdlcLiveDiagram
               rules={status?.rules ?? null}
               onOpenRules={() => changeView("rules")}
@@ -1681,6 +1701,8 @@ export function App() {
                 }, 60);
               }}
             />
+              </div>
+            </details>
           )}
 
           {/* Top KPI Strip + Active Execution Pipelines (Build view only) */}
@@ -1749,7 +1771,7 @@ export function App() {
               {status?.coordinator && (
                 <CoordinatorBar coordinator={status.coordinator} onRun={() => void fetch("/api/coordinator/run", { method: "POST" }).then(() => flash("Coordinator started"))} />
               )}
-              <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
+              <div className="grid grid-cols-1 gap-3.5">
                 {/* Multi-Epic Progress Card */}
                 <div className="panel-surface-interactive squircle rounded-2xl p-4">
                   <div className="flex items-center justify-between gap-2">
@@ -1807,30 +1829,6 @@ export function App() {
                     );
                   })()}
                 </div>
-
-                <div className="panel-surface-interactive squircle rounded-2xl p-4">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Live Pipelines</span>
-                    <Activity className={`h-3.5 w-3.5 ${livePipelines.length > 0 ? "text-emerald-400" : "text-slate-500"}`} aria-hidden="true" />
-                  </div>
-                  <div className="mt-2 flex items-baseline gap-2 tabular-nums">
-                    <span className="font-mono text-xl font-bold tracking-tight text-white">
-                      {livePipelines.length}/{plan?.concurrency || 4}
-                    </span>
-                    <span className="text-[11px] text-slate-400">slots ·</span>
-                    <span className="font-mono text-base font-bold text-violet-300">{liveWorkers.length}</span>
-                    <span className="text-[11px] text-slate-400">LLMs ·</span>
-                    <span className="font-mono text-base font-bold text-cyan-300">{totalActiveSubagents}</span>
-                    <span className="text-[11px] text-slate-400">sub</span>
-                  </div>
-                  <div className="mt-2 truncate text-xs text-slate-400">
-                    {livePipelines[0]
-                      ? `#${livePipelines[0].issueNumber}: ${livePipelines[0].currentStep}`
-                      : liveWorkers[0]
-                        ? `${liveWorkers[0].driver}/${liveWorkers[0].model} · ${liveWorkers[0].currentAction}`
-                        : `Idle — ready for up to ${plan?.concurrency || 4} parallel issues`}
-                  </div>
-                </div>
               </div>
 
               {/* LIVE PIPELINE STEPPER BANNER (visible whenever any issue is actively executing) */}
@@ -1874,7 +1872,7 @@ export function App() {
                         Click any pipeline card to view its dedicated logs &amp; live worker output
                       </span>
                     </div>
-                    <div ref={pipelinesListRef} className="grid grid-cols-1 gap-3.5 lg:grid-cols-2">
+                    <div ref={pipelinesListRef} className="grid grid-cols-1 gap-3.5 lg:grid-cols-2 [&>*]:min-w-0">
                       {livePipelines.map((p) => {
                         const showPrGateAB =
                           p.phase === "pr_gate_b" ||
@@ -4600,7 +4598,10 @@ export function App() {
             </div>
 
             <nav aria-label="Mobile full navigation" className="factory-scroll flex-1 space-y-1 overflow-y-auto p-3">
-              {navItems.map((item) => {
+              {navGroups.map((group) => (
+                <div key={group.title} className="flex flex-col gap-1">
+                  <div className="px-3 pb-0.5 pt-2 text-[10px] font-bold uppercase tracking-wider text-slate-500">{group.title}</div>
+                  {group.items.map((item) => {
                 const Icon = item.icon;
                 const active = view === item.id;
                 return (
@@ -4623,7 +4624,7 @@ export function App() {
                       <span>{item.label}</span>
                     </span>
                     <span
-                      className={`rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold tabular-nums ${active ? "bg-blue-500/25 text-blue-200" : "bg-white/[0.06] text-slate-400"
+                      className={`${NAV_COUNTED.has(item.id) && Number(item.count) > 0 ? "" : "hidden "}rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold tabular-nums ${active ? "bg-blue-500/25 text-blue-200" : "bg-white/[0.06] text-slate-400"
                         }`}
                     >
                       {item.count}
@@ -4631,6 +4632,8 @@ export function App() {
                   </button>
                 );
               })}
+                </div>
+              ))}
             </nav>
 
             <div className="mobile-bottom-nav border-t border-white/[0.08] bg-surface-0/90 px-4 pt-3 text-[11px] text-slate-400">
@@ -4661,11 +4664,11 @@ export function App() {
         <div className="mx-auto grid max-w-lg grid-cols-5 gap-1">
           {(
             [
-              { id: "planner", label: "Plan", icon: Sparkles },
+              { id: "inbox", label: "Needs you", icon: BookCheck },
               { id: "backlog", label: "Build", icon: Layers },
+              { id: "blocked", label: "Blocked", icon: Ban },
               { id: "agents", label: "Agents", icon: Activity },
-              { id: "security", label: "Security", icon: ShieldAlert },
-              { id: "overview", label: "SDLC", icon: GitBranch },
+              { id: "planner", label: "Plan", icon: Sparkles },
             ] as const
           ).map((tab) => {
             const Icon = tab.icon;
@@ -4684,7 +4687,15 @@ export function App() {
                     : "text-slate-400 hover:bg-white/[0.04] hover:text-slate-200"
                   }`}
               >
-                <Icon className={`h-4 w-4 ${active ? "text-blue-300" : "text-slate-500"}`} aria-hidden="true" />
+                <span className="relative">
+                  <Icon className={`h-4 w-4 ${active ? "text-blue-300" : "text-slate-500"}`} aria-hidden="true" />
+                  {(() => {
+                    const n = Number(navItems.find((item) => item.id === tab.id)?.count ?? 0);
+                    return (tab.id === "inbox" || tab.id === "blocked") && n > 0 ? (
+                      <span className="absolute -right-3 -top-1.5 min-w-4 rounded-full bg-amber-400 px-1 text-center font-mono text-[10px] font-bold leading-4 text-slate-950">{n}</span>
+                    ) : null;
+                  })()}
+                </span>
                 <span>{tab.label}</span>
               </button>
             );
