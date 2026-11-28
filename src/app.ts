@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { dispatch, observe, setProvider } from "@flue/runtime";
 import { createAgentRouter } from "@flue/runtime/routing";
@@ -3175,6 +3176,10 @@ if (process.env.FACTORY_AUTO_PROBE !== "false") {
         }
 
         if (process.env.FACTORY_AUTO_RESUME_ON_BOOT !== "false") {
+          // Leases survive process death for up to 2h; without clearing, resumes hit issue_leased_elsewhere
+          // and durable pipelines exit immediately (active cards flash then disappear).
+          const clearedLeases = state.clearOrphanLeases?.(`${os.hostname()}:`) ?? 0;
+          if (clearedLeases > 0) logger.info("orphan_issue_leases_cleared", { count: clearedLeases });
           const maxSlots = config.runtime.concurrency || 2;
           const freeSlots = Math.max(0, maxSlots - activeRuns.length);
           const interrupted = selectBootResumeItems(state.listItems(), freeSlots);

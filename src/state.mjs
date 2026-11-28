@@ -257,6 +257,27 @@ export class StateStore {
     this.db.prepare("DELETE FROM issue_leases WHERE key = ? AND holder = ?").run(this.itemKey(repoFull, issueNumber), holder);
   }
 
+  /**
+   * Drop issue leases left by a previous process (container rebuild/restart never runs releaseLease).
+   * Without this, acquireLease fails for up to ttlMs (2h) and durable pipelines exit as already_running —
+   * the UI card flashes then disappears.
+   */
+  clearOrphanLeases(currentHolderPrefix = "") {
+    if (currentHolderPrefix) {
+      const rows = this.db.prepare("SELECT key, holder FROM issue_leases").all();
+      let cleared = 0;
+      for (const row of rows) {
+        if (!String(row.holder || "").startsWith(currentHolderPrefix)) {
+          this.db.prepare("DELETE FROM issue_leases WHERE key = ?").run(row.key);
+          cleared++;
+        }
+      }
+      return cleared;
+    }
+    const info = this.db.prepare("DELETE FROM issue_leases").run();
+    return Number(info.changes || 0);
+  }
+
   /** Append one event to an issue's durable log (stage changes are recorded automatically). */
   recordEvent(repoFull, issueNumber, type, data = {}) {
     try {
