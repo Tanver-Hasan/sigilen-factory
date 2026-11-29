@@ -1051,6 +1051,8 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
           return { status: "requeued_loop", issue: issue.number };
         }
       }
+      // Cut off by a shutdown: leave the issue exactly as it is. It is resumed, in its session, after the restart.
+      if (implRes.interrupted) throw new Error("the factory is shutting down: the implementer run was interrupted");
       if (!implRes.ok || implJson?.status === "blocked") {
         const failure = implRes.ok
           ? ""
@@ -2347,17 +2349,19 @@ export async function runFactoryPass({
       labelsConfig: config.labels,
     }).filter((i) => !isClaimedElsewhere(i.number));
 
-    if (interrupted.length > 0) {
-      return { loaded, issue: interrupted[0], resumedInterrupted: true };
+    // The epic in focus comes first. Started work outside it used to be resumed before anything in the epic, so a
+    // focus on one epic still spent its slots on another epic's unfinished issues.
+    const pick = pickNextClaim({
+      interrupted,
+      eligible: loaded.plan.eligible.map((e) => e.issue).filter((i) => !isClaimedElsewhere(i.number)),
+      epicNumbers: new Set((loaded.issues || []).map((i) => i.number)),
+      items: (state.listItems?.() || []).filter((it) => it.repo === repoFull),
+    });
+    if (pick.issue && pick.why !== lastPickWhy.get(pick.issue.number)) {
+      lastPickWhy.set(pick.issue.number, pick.why);
+      logger.info("claim_order", { repo: repoFull, issue: pick.issue.number, why: pick.why, epic: targetEpicNum });
     }
-
-    const eligible = loaded.plan.eligible.find(
-      (e) => !isClaimedElsewhere(e.issue.number)
-    );
-    if (eligible) {
-      return { loaded, issue: eligible.issue, resumedInterrupted: false };
-    }
-    return { loaded, issue: null, resumedInterrupted: false };
+    return { loaded, issue: pick.issue, resumedInterrupted: pick.resumed };
   };
 
   const { results, hitRateLimit } = await runRollingWorkerPool({
@@ -2861,7 +2865,7 @@ function resetHealed(state, repoFull, it) {
 }
 
 // Errors that say nothing about the issue: the process is being stopped, or the network blinked.
-const NOT_THE_ISSUES_FAULT = /abort|SIGTERM|SIGKILL|shutting down|exit(?:ed with)? (?:code )?(?:137|143)\b|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up|fetch failed|rate limit/i;
+const NOT_THE_ISSUES_FAULT = /abort|SIGTERM|SIGKILL|shutting down|interrupted|exit(?:ed with)? (?:code )?(?:137|143)\b|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up|fetch failed|rate limit/i;
 
 /**
  * A pipeline that throws (a worktree that cannot be added, a rejected push) leaves the issue in a resumable stage,
@@ -2974,6 +2978,40 @@ export function attemptHistoryNote(item) {
   if (item?.unblock?.rootCause) lines.push(`The research agent's diagnosis: ${String(item.unblock.rootCause).slice(0, 700)}`);
   lines.push("Do not repeat an approach that already failed this way. In your summary, say what you did differently this time.");
   return lines.join("\n");
+}
+
+const lastPickWhy = new Map();
+/**
+ * Which issue a free slot takes, in this order:
+ *  1. started work inside the epic (finish what is started);
+ *  2. started work outside the epic that an issue of the epic is waiting for (its groundwork);
+ *  3. new work inside the epic;
+ *  4. other started work outside the epic, only when the epic has nothing to start
+ *     (never, with FACTORY_FOCUS_STRICT=true).
+ * @param {{ interrupted: any[], eligible: any[], epicNumbers: Set<number>, items?: any[], strict?: boolean }} input
+ * @returns {{ issue: any | null, resumed: boolean, why: string }}
+ */
+export function pickNextClaim({ interrupted = [], eligible = [], epicNumbers = new Set(), items = [], strict = process.env.FACTORY_FOCUS_STRICT === "true" }) {
+  const inside = interrupted.find((i) => epicNumbers.has(i.number));
+  if (inside) return { issue: inside, resumed: true, why: "started work in the focus epic" };
+  // Everything the epic's issues wait for, through any number of steps.
+  const byNumber = new Map(items.map((it) => [it.issueNumber, it]));
+  const needed = new Set();
+  const stack = [...epicNumbers];
+  while (stack.length) {
+    const n = stack.pop();
+    for (const d of (byNumber.get(n)?.waitingOn || []).map(Number).filter(Boolean)) {
+      if (needed.has(d)) continue;
+      needed.add(d);
+      stack.push(d);
+    }
+  }
+  const groundwork = interrupted.find((i) => needed.has(i.number));
+  if (groundwork) return { issue: groundwork, resumed: true, why: "started work the focus epic is waiting for" };
+  if (eligible[0]) return { issue: eligible[0], resumed: false, why: "next issue in the focus epic" };
+  const outside = strict ? null : interrupted[0] || null;
+  if (outside) return { issue: outside, resumed: true, why: "the focus epic has nothing to start; finishing started work outside it" };
+  return { issue: null, resumed: false, why: interrupted.length ? "only work outside the focus epic is left, and the focus is strict" : "nothing to start" };
 }
 
 const notStartedSeen = new Map();

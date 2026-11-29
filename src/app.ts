@@ -45,7 +45,7 @@ import { readFindingStats } from "./finding-check.mjs";
 import { computeLeadTimeStats } from "./lead-time.mjs";
 import { regressionReport } from "./regression-suite.mjs";
 import { validateDeployedService } from "./deploy-check.mjs";
-import { earliestImplementerReadyAt, invokeAgent, probeDrivers, selectDistributedDrivers } from "./drivers/index.mjs";
+import { earliestImplementerReadyAt, invokeAgent, markFactoryStopping, probeDrivers, selectDistributedDrivers } from "./drivers/index.mjs";
 import { cleanupOrphanWorkerContainers, getSandboxConcurrencyStats } from "./drivers/sandbox.mjs";
 import { createQuotaReopenScheduler } from "./drivers/quota-reopen.mjs";
 import { laterQuotaReset } from "./drivers/quota-reset.mjs";
@@ -56,7 +56,7 @@ import {
   submitDriverOAuthCode,
 } from "./drivers/oauth-login.mjs";
 import { drainLoad, finishIssuePipeline, getLiveAgentsSnapshot, syncPipelinesWithTrackedItems, usedBuildSlots } from "./drivers/stream-tracker.mjs";
-import { closeIssue, closePullRequest, commentOnIssue, editIssueLabels, fetchOpenEpics } from "./github.mjs";
+import { closeIssue, closePullRequest, commentOnIssue, editIssueLabels, fetchEpicWithSubIssues, fetchOpenEpics } from "./github.mjs";
 import { LessonsAndEvalsStore } from "./lessons.mjs";
 import { rulesSummary } from "./project-rules.mjs";
 import { coordinateQueue, coordinatorStatus, hasResearchProposal, readyToQueue } from "./coordinator.mjs";
@@ -3429,6 +3429,7 @@ process.exit = ((code?: number) => {
 function shutdown(signal: string, exitCode = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
+  markFactoryStopping();
   logger.warn("factory_shutdown", { signal, activeRuns: activeRuns.length });
   shutdownWork = (async () => {
     // 1. Keep every active agent's work: checkpoint its worktree and mark the issue interrupted, so the restart
@@ -3530,7 +3531,17 @@ if (process.env.FACTORY_AUTO_PROBE !== "false") {
             state.upsertItem(it.repo, it.issueNumber, { durableIssueRun: false });
             return true;
           });
-          const interrupted = selectBootResumeItems(resumable, freeSlots);
+          // With an epic in focus, only its own interrupted issues are restarted directly here. Other interrupted work
+          // goes through the normal claim order (focus first) on the pass that follows; restarting it directly put
+          // another epic's issue back in a slot after every restart.
+          let focusNumbers: Set<number> | null = null;
+          if (focus.epic) {
+            const fr = getRepoConfig(config, focus.repo);
+            const epic = await fetchEpicWithSubIssues(fr.owner, fr.name, Number(focus.epic)).catch(() => null);
+            const subs = (epic as { subIssues?: Array<{ number: number }> } | null)?.subIssues;
+            if (Array.isArray(subs)) focusNumbers = new Set(subs.map((s) => Number(s.number)));
+          }
+          const interrupted = selectBootResumeItems(focusNumbers ? resumable.filter((it: Record<string, any>) => focusNumbers!.has(Number(it.issueNumber))) : resumable, freeSlots);
 
           if (interrupted.length > 0) {
             const { assignments } = selectDistributedDrivers({

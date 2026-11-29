@@ -140,6 +140,15 @@ function turnCapContinues(env = process.env) {
   return Number.isFinite(n) && n >= 0 ? n : 3;
 }
 
+let factoryStopping = false;
+/** Called once when the factory starts shutting down: agent containers are about to be removed under their runs. */
+export function markFactoryStopping() {
+  factoryStopping = true;
+}
+export function isFactoryStopping() {
+  return factoryStopping;
+}
+
 export function isDriverMissingError(result) {
   if (!result || result.code === 0) return false;
   if (result.code === 127) return true;
@@ -726,6 +735,14 @@ async function invokeAgentInner(params) {
         if (repair?.ok && extractFinalJson(repair.stdout)) lastResult = { ...lastResult, stdout: `${lastResult.stdout}\n\n${repair.stdout}`, jsonRepaired: true };
       }
       return { ok: true, rateLimited: false, ...lastResult };
+    }
+
+    // The factory is shutting down and has removed (or is removing) the worker container: exit 137 or 143 here says
+    // nothing about the CLI or the issue. Stop at once, without trying the next CLI and without any cooldown. Each
+    // redeploy used to turn this into "Every implementer CLI failed (exit 137)" and block the issue.
+    if (factoryStopping && result.code !== 0) {
+      logger?.info?.("agent_interrupted_by_shutdown", { driver: driverName, role, code: result.code });
+      return { ok: false, rateLimited: false, interrupted: true, ...lastResult };
     }
 
     if (stopReason && !readOnly) {
