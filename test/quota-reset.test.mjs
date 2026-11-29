@@ -44,3 +44,11 @@ test("a compact duration is read, so a long quota is not probed every twenty min
   assert.equal(parseQuotaReset("retry in 45m", now), now + 45 * 60_000);
   assert.equal(parseQuotaReset("try again in 2 hours", now), now + 2 * 3_600_000);
 });
+
+test("a relative reset counts from when the message was seen, so re-reading it later does not move the reset", () => {
+  const seen = Date.parse("2026-11-28T23:44:00.000Z");
+  const text = "Individual quota reached. Resets in 107h55m50s.";
+  const first = laterQuotaReset(text, null, seen);
+  const later = laterQuotaReset(text, first, seen);
+  assert.equal(later, null, "the same message read again gives no later time");
+});

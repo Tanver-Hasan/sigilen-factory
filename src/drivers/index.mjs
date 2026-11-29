@@ -82,6 +82,9 @@ export function streamLineIsCliAuthFailure(line) {
   if (type === "system" && !/error|auth|login/i.test(String(evt.subtype || evt.message || ""))) {
     return false;
   }
+  // A result that is not an error carries the agent's final answer. That is prose about the task: "gh is not
+  // logged in to any GitHub hosts" in a fixer's summary once benched Claude for an hour and discarded the run.
+  if (type === "result" && evt.is_error !== true && !/^error/i.test(String(evt.subtype || ""))) return false;
   const isErrorish =
     type === "error" ||
     type === "result" ||

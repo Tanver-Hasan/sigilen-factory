@@ -112,7 +112,10 @@ function applyKnownQuotaResets() {
   const health = state.data.driverHealth || {};
   for (const [driver, entry] of Object.entries(health)) {
     if (entry?.status !== "rate_limited") continue;
-    const until = laterQuotaReset(entry.detail, state.data.driverCooldowns?.[driver]?.until);
+    // "Resets in 107h" counts from when the message was seen. Read against the current time it moved the reset
+    // later on every call, so a quota never came back while this was being called regularly.
+    const seenAt = Date.parse(String((entry as { checkedAt?: string }).checkedAt || ""));
+    const until = laterQuotaReset(entry.detail, state.data.driverCooldowns?.[driver]?.until, Number.isFinite(seenAt) ? seenAt : Date.now());
     if (!until) continue;
     entry.cooldownUntil = until;
     state.setDriverCooldown(driver, until, "subscription_rate_limit");

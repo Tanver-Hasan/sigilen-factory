@@ -318,6 +318,15 @@ test("selectDistributedDrivers prioritizes Claude Opus first and distributes par
   assert.equal(res3.assignments[0].primary, "cursor");
 });
 
+test("a final answer that mentions a login problem is not the CLI losing its login", async () => {
+  const { streamLineIsCliAuthFailure } = await import("../src/drivers/index.mjs");
+  const answer = JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "I could not open the PR: gh returns \"You are not logged into any GitHub hosts\". Session expired copy is now shown on 401." });
+  assert.equal(streamLineIsCliAuthFailure(answer), false);
+  const failed = JSON.stringify({ type: "result", subtype: "error_during_execution", is_error: true, result: "Invalid API key · Please run /login" });
+  assert.equal(streamLineIsCliAuthFailure(failed), true);
+  assert.equal(streamLineIsCliAuthFailure("Not logged in. Please run claude login"), true, "plain CLI output still counts");
+});
+
 test("isDriverMissingError matches a worker entrypoint exec failure", () => {
   assert.equal(
     isDriverMissingError({ code: 127, stdout: "", stderr: "/usr/local/bin/worker-entrypoint.sh: line 61: exec: devin: not found" }),
