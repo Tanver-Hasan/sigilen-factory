@@ -49,6 +49,7 @@ test("one pipeline: time by stage with downtime taken out, and what the building
   assert.deepEqual(t.agents, { implementer: { runs: 1, min: 12 }, fixer: { runs: 1, min: 5 } });
   assert.deepEqual(t.checks["ci-test"], { runs: 2, failed: 1, min: 8 });
   assert.equal(t.betweenStepsMin, 44 - 17 - 8, "building time with neither an agent nor a check running");
+  assert.equal(t.lostAgentMin, 0);
   assert.deepEqual(t.counts, { claims: 1, gateAFixers: 0, reviewRejections: 1, interrupted: 0, turnCapContinues: 0, agentFailures: 0, rebuilds: 0 });
   assert.deepEqual(t.biggest, { what: "pull request", min: 30, share: 38 });
 });
@@ -84,4 +85,30 @@ test("the log is read once for a window, per issue, with a timestamp per active 
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("an agent run that never reported a result is counted as time that produced nothing", () => {
+  const windows = [{ from: T("04:13"), to: T("22:09") }];
+  const t = issueTime({
+    issue: 5,
+    stage: "implementing",
+    windows,
+    now: T("22:30"),
+    events: [stage("03:00", "approved", "implementing")],
+    logs: [
+      log("03:00", "agent_invoke_start", { role: "implementer" }),
+      log("03:20", "agent_invoke_failed", { role: "implementer" }), // 20 minutes, no result
+      log("03:21", "agent_invoke_start", { role: "implementer" }),
+      log("03:30", "agent_invoke_start", { role: "implementer" }), // replaced by a new start: 9 minutes lost
+      log("03:45", "agent_invoke_complete", { role: "implementer", durationMs: 15 * 60_000 }),
+      log("04:00", "agent_invoke_start", { role: "fixer" }), // cut off when the machine went off at 04:13
+      log("22:10", "agent_invoke_start", { role: "fixer" }), // still running: neither lost nor finished
+    ],
+  });
+  assert.equal(t.lostAgentRuns, 3);
+  assert.equal(t.lostAgentMin, 20 + 9 + 13);
+  assert.equal(t.agents.implementer.min, 15);
+  assert.equal(t.counts.agentFailures, 1);
+  const s = summarizeTime([t], { windows, from: T("00:00"), to: T("22:30") });
+  assert.match(s.findings.join("\n"), /3 agent run\(s\) ended without a result[^\n]*about 42 min of agent time that produced nothing, against 15 min that did/);
 });

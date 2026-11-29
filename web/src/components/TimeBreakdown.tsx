@@ -25,6 +25,7 @@ interface TimeReport {
     agentMin: number;
     checkMin: number;
     betweenStepsMin: number;
+    lostAgentMin?: number;
     agents: Record<string, { runs: number; min: number }>;
     checks: Record<string, { runs: number; failed: number; min: number }>;
     counts: Record<string, number>;
@@ -68,6 +69,7 @@ export function TimeBreakdown() {
         { what: "building: agents working", min: s.agentMin },
         { what: "building: checks running", min: s.checkMin },
         { what: "building: between steps", min: s.betweenStepsMin },
+        { what: "building: agent runs with no result", min: s.lostAgentMin || 0 },
       ]
         .filter((r) => r.min > 0)
         .sort((a, b) => b.min - a.min)

@@ -82,14 +82,36 @@ export function issueTime({ issue, title = "", stage = "", events = [], logs = [
   const agents = {};
   const checks = {};
   const counts = { claims: 0, gateAFixers: 0, reviewRejections: 0, interrupted: 0, turnCapContinues: 0, agentFailures: 0, rebuilds: 0 };
-  for (const r of logs) {
+  // Agent runs that started and never reported a result (failed, cut off by a restart, or replaced by another start):
+  // their time is real agent time that produced nothing. Only a completed run logs its duration, so these are timed
+  // from their start to whatever ended them, capped at four hours, with downtime taken out.
+  const open = new Map();
+  let lostMs = 0;
+  let lostRuns = 0;
+  const lose = (role, endedAt) => {
+    const startedAt = open.get(role);
+    open.delete(role);
+    if (!startedAt) return;
+    const end = Math.min(endedAt, startedAt + 4 * 3_600_000);
+    lostMs += Math.max(0, end - startedAt - overlap(startedAt, end, windows));
+    lostRuns++;
+  };
+  const ordered = [...logs].sort((a, b) => String(a.ts || "").localeCompare(String(b.ts || "")));
+  for (const r of ordered) {
     const t = Date.parse(r.ts || "");
     if (Number.isFinite(t) && t < since) continue;
     switch (r.event) {
+      case "agent_invoke_start": {
+        const role = r.role || "agent";
+        if (open.has(role)) lose(role, t);
+        open.set(role, t);
+        break;
+      }
       case "agent_invoke_complete": {
         const a = (agents[r.role || "agent"] ||= { runs: 0, ms: 0 });
         a.runs++;
         a.ms += Number(r.durationMs) || 0;
+        open.delete(r.role || "agent");
         break;
       }
       case "gate_a_check_done": {
@@ -109,6 +131,9 @@ export function issueTime({ issue, title = "", stage = "", events = [], logs = [
         counts.reviewRejections++;
         break;
       case "agent_interrupted_by_shutdown":
+        lose(r.role || "agent", t);
+        counts.interrupted++;
+        break;
       case "run_next_prioritized_interrupted":
         counts.interrupted++;
         break;
@@ -116,6 +141,7 @@ export function issueTime({ issue, title = "", stage = "", events = [], logs = [
         counts.turnCapContinues++;
         break;
       case "agent_invoke_failed":
+        lose(r.role || "agent", t);
         counts.agentFailures++;
         break;
       case "shepherd_rebuild_on_main":
@@ -124,16 +150,23 @@ export function issueTime({ issue, title = "", stage = "", events = [], logs = [
       default:
     }
   }
+  // A run still open at the end: when a downtime began after it started, that is where it ended.
+  for (const [role, startedAt] of [...open]) {
+    const cut = windows.find((w) => w.from >= startedAt);
+    if (cut) lose(role, cut.from);
+    else open.delete(role); // still running now: not lost, and not yet finished
+  }
   const agentMs = Object.values(agents).reduce((a, b) => a + b.ms, 0);
   const checkMs = Object.values(checks).reduce((a, b) => a + b.ms, 0);
   const building = kinds.building || 0;
   // Building time that was neither an agent nor a check: waiting for a container, start-up, restarts, orchestration.
-  const between = Math.max(0, building - agentMs - checkMs);
+  const between = Math.max(0, building - agentMs - checkMs - lostMs);
   const total = Object.values(kinds).reduce((a, b) => a + b, 0);
   const parts = [
     ...Object.entries(kinds).filter(([k]) => k !== "building").map(([k, ms]) => ({ what: k, ms })),
     { what: "agents working", ms: Math.min(agentMs, building || agentMs) },
     { what: "checks running", ms: Math.min(checkMs, building || checkMs) },
+    { what: "agent runs that ended without a result", ms: lostMs },
     { what: "between steps (waiting for a container, restarts)", ms: between },
   ].filter((p) => p.ms > 0).sort((a, b) => b.ms - a.ms);
   return {
@@ -149,6 +182,8 @@ export function issueTime({ issue, title = "", stage = "", events = [], logs = [
     checks: Object.fromEntries(Object.entries(checks).sort((a, b) => b[1].ms - a[1].ms).slice(0, 6).map(([k, v]) => [k, { runs: v.runs, failed: v.failed, min: round(v.ms) }])),
     counts,
     betweenStepsMin: round(between),
+    lostAgentMin: round(lostMs),
+    lostAgentRuns: lostRuns,
     biggest: parts[0] ? { what: parts[0].what, min: round(parts[0].ms), share: total > 0 ? Math.round((100 * parts[0].ms) / total) : 0 } : null,
     parts: parts.slice(0, 5).map((p) => ({ what: p.what, min: round(p.ms) })),
   };
@@ -165,7 +200,11 @@ export function summarizeTime(list, { windows = [], from = 0, to = Date.now() } 
   const check = {};
   const counts = { claims: 0, gateAFixers: 0, reviewRejections: 0, interrupted: 0, turnCapContinues: 0, agentFailures: 0, rebuilds: 0 };
   let between = 0;
+  let lostMin = 0;
+  let lostRuns = 0;
   for (const p of list) {
+    lostMin += p.lostAgentMin || 0;
+    lostRuns += p.lostAgentRuns || 0;
     for (const [k, min] of Object.entries(p.byKind)) totals[k] = (totals[k] || 0) + min;
     for (const [k, v] of Object.entries(p.agents)) {
       const a = (agent[k] ||= { runs: 0, min: 0 });
@@ -197,9 +236,9 @@ export function summarizeTime(list, { windows = [], from = 0, to = Date.now() } 
   if (counts.reviewRejections > 0 && counts.reviewRejections >= (agent.verifier?.runs || 0) / 3) findings.push(`The reviewer rejected ${counts.reviewRejections} time(s) in ${agent.verifier?.runs || 0} reviews.`);
   const slow = Object.entries(check).sort((a, b) => b[1].min - a[1].min)[0];
   if (slow && checkMin > 0 && slow[1].min / checkMin > 0.5) findings.push(`The check "${slow[0]}" is ${Math.round((100 * slow[1].min) / checkMin)}% of all check time (${slow[1].runs} runs, ${slow[1].min} min).`);
+  if (lostRuns > 0 && lostMin >= Math.max(15, agentMin * 0.15)) findings.push(`${lostRuns} agent run(s) ended without a result (failed, or cut off by a restart): about ${Math.round(lostMin)} min of agent time that produced nothing, against ${agentMin} min that did.`);
   if (counts.interrupted >= 3) findings.push(`${counts.interrupted} runs were interrupted by a restart.`);
   if (counts.rebuilds > 0) findings.push(`${counts.rebuilds} pull request(s) were closed and rebuilt on the latest default branch.`);
-  if (counts.claims > 0 && list.length > 0 && counts.claims / list.length >= 4) findings.push(`Issues were claimed ${counts.claims} times for ${list.length} pipelines: the same work is being picked up again and again.`);
   return {
     windowMin,
     downMin,
@@ -208,6 +247,8 @@ export function summarizeTime(list, { windows = [], from = 0, to = Date.now() } 
     agentMin,
     checkMin,
     betweenStepsMin: between,
+    lostAgentMin: lostMin,
+    lostAgentRuns: lostRuns,
     agents: agent,
     checks: Object.fromEntries(Object.entries(check).sort((a, b) => b[1].min - a[1].min).slice(0, 8)),
     counts,
@@ -222,7 +263,7 @@ export function summarizeTime(list, { windows = [], from = 0, to = Date.now() } 
 export function readWindow({ logDir, since, now = Date.now() }) {
   const byIssue = new Map();
   const minutes = new Set();
-  const wanted = /"event":"(agent_invoke_complete|agent_invoke_failed|gate_a_check_done|issue_claim|gate_a_retry_fixer|gate_b_rejected_rework|agent_interrupted_by_shutdown|run_next_prioritized_interrupted|driver_turn_cap_continue|shepherd_rebuild_on_main)"/;
+  const wanted = /"event":"(agent_invoke_start|agent_invoke_complete|agent_invoke_failed|gate_a_check_done|issue_claim|gate_a_retry_fixer|gate_b_rejected_rework|agent_interrupted_by_shutdown|run_next_prioritized_interrupted|driver_turn_cap_continue|shepherd_rebuild_on_main)"/;
   if (!logDir || !fs.existsSync(logDir)) return { byIssue, times: [] };
   const days = Math.min(14, Math.ceil((now - since) / 86_400_000) + 1);
   for (let d = days; d >= 0; d--) {
