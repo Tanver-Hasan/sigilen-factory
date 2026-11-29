@@ -63,3 +63,17 @@ test("groundwork outside the epic that nobody has started is claimed for it", as
   const pick = pickNextClaim({ interrupted: [issue(1041)], eligible: [issue(1130)], groundworkEligible: found, epicNumbers: epic, items });
   assert.deepEqual([pick.issue.number, pick.why], [1336, "work the focus epic is waiting for"], "before new work in the epic, and before another epic's started work");
 });
+
+test("a CLI with no record keeps the place the scheduler gave it; CLIs with a record trade places among themselves", async () => {
+  const { rankDriversByEvidence } = await import("../src/evals.mjs");
+  const run = (driver, outcome) => ({ outcome, tier: "standard", roles: { implementer: { driver } } });
+  const attempts = [
+    ...Array.from({ length: 6 }, () => run("claude", "merged")),
+    ...Array.from({ length: 6 }, () => run("cursor", "blocked")),
+  ];
+  // Devin was assigned the slot and has never run: it stays first.
+  assert.deepEqual(rankDriversByEvidence(attempts, { candidates: ["devin", "claude", "cursor"], tier: "standard" }), ["devin", "claude", "cursor"]);
+  // Between the two with a record, the better one moves ahead; the untried one keeps its position.
+  assert.deepEqual(rankDriversByEvidence(attempts, { candidates: ["cursor", "devin", "claude"], tier: "standard" }), ["claude", "devin", "cursor"]);
+  assert.deepEqual(rankDriversByEvidence([], { candidates: ["devin", "claude"], tier: "standard" }), ["devin", "claude"]);
+});

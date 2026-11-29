@@ -334,9 +334,12 @@ function rankByScore(attempts, { candidates, tier = null, minRuns = 5 }) {
   };
   const scored = candidates.map((driver, idx) => ({ driver, idx, lo: score(driver) }));
   if (!scored.some((s) => s.lo !== null)) return [...candidates];
-  return scored
-    .sort((a, b) => (b.lo ?? -1) - (a.lo ?? -1) || a.idx - b.idx)
-    .map((s) => s.driver);
+  // A CLI with no record keeps the place it was given. Ranking it below every CLI that has a record meant a CLI
+  // the scheduler had assigned to a slot (Devin, back from a quota limit) was always swapped for the one with a
+  // history, and so could never get a history of its own. Only CLIs that have a record trade places with each other.
+  const ranked = scored.filter((s) => s.lo !== null).sort((a, b) => b.lo - a.lo || a.idx - b.idx);
+  let next = 0;
+  return scored.map((s) => (s.lo === null ? s.driver : ranked[next++].driver));
 }
 
 // ---------------------------------------------------------------------------------------------
