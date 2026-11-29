@@ -826,6 +826,28 @@ export async function editPullRequestBody(owner, name, prNumber, body) {
   });
 }
 
+/** Branch that keeps the work of a closed factory pull request. */
+export const archiveBranchName = (issueNumber, prNumber) => `factory-archive/issue-${issueNumber}-pr-${prNumber}`;
+
+/**
+ * Point a branch at a commit GitHub already has (a pull request's head stays fetchable after its branch is deleted).
+ * Creating it again, or moving it, is fine: the result is the same branch at that commit.
+ * @param {string} owner
+ * @param {string} name
+ * @param {string} branch
+ * @param {string} sha
+ */
+export async function keepCommitOnBranch(owner, name, branch, sha) {
+  if (!/^[0-9a-f]{40}$/.test(String(sha || ""))) throw new Error(`not a commit id: ${sha}`);
+  try {
+    await ghRun("gh", ["api", "-X", "POST", `repos/${owner}/${name}/git/refs`, "-f", `ref=refs/heads/${branch}`, "-f", `sha=${sha}`], { timeoutMs: 30_000 });
+  } catch (err) {
+    if (!/already exists|422/i.test(String(err?.message || err))) throw err;
+    await ghRun("gh", ["api", "-X", "PATCH", `repos/${owner}/${name}/git/refs/heads/${branch}`, "-f", `sha=${sha}`, "-F", "force=true"], { timeoutMs: 30_000 });
+  }
+  return { branch, sha, url: `https://github.com/${owner}/${name}/tree/${branch}` };
+}
+
 export async function closePullRequest(owner, name, prNumber, comment = "", { deleteBranch = false } = {}) {
   const args = ["pr", "close", String(prNumber), "-R", `${owner}/${name}`];
   if (comment) args.push("--comment", comment);

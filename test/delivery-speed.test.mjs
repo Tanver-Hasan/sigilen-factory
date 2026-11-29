@@ -35,7 +35,7 @@ test("a PR whose only problem is merge conflicts is rebuilt on the latest main a
     prs: {
       21: {
         number: 21, url: "https://github.com/o/r/pull/21", state: "OPEN", mergeable: "CONFLICTING", mergeStateStatus: "DIRTY",
-        headRefName: "factory/issue-201-thing", headRefOid: "sha21", mergedAt: null, additions: 3, deletions: 1, changedFiles: 1,
+        headRefName: "factory/issue-201-thing", headRefOid: "2222222222222222222222222222222222222221", mergedAt: null, additions: 3, deletions: 1, changedFiles: 1,
         files: { nodes: [{ path: "src/a.ts" }] },
         commits: { nodes: [{ commit: { statusCheckRollup: { state: "SUCCESS", contexts: { nodes: [] } } } }] },
         reviewThreads: { nodes: [] }, reviews: { nodes: [] }, comments: { nodes: [] },
@@ -46,7 +46,7 @@ test("a PR whose only problem is merge conflicts is rebuilt on the latest main a
   try {
     state.upsertItem("o/r", 201, {
       repo: "o/r", stage: "pr_open", prNumber: 21, conflictAttempts: 1, title: "Add thing",
-      verifierPassed: true, branch: "factory/issue-201-thing", changedFiles: ["src/a.ts"], labels: [], devinReview: { headOid: "sha21", cleared: true },
+      verifierPassed: true, branch: "factory/issue-201-thing", changedFiles: ["src/a.ts"], labels: [], devinReview: { headOid: "2222222222222222222222222222222222222221", cleared: true },
     });
     const outcomes = await shepherdOpenPrs({
       config: {
@@ -62,6 +62,8 @@ test("a PR whose only problem is merge conflicts is rebuilt on the latest main a
     assert.ok(outcomes.some((o) => o.pr === 21 && o.action === "rebuilt_on_main"), JSON.stringify(outcomes));
     const calls = fake.calls();
     assert.ok(calls.some((c) => c[0] === "pr" && c[1] === "close" && c[2] === "21" && c.includes("--delete-branch")), "old PR closed, branch deleted");
+    assert.ok(calls.some((c) => c[0] === "api" && c.includes("ref=refs/heads/factory-archive/issue-201-pr-21") && c.includes("sha=2222222222222222222222222222222222222221")), "its work is kept on a branch of its own first");
+    assert.deepEqual(state.getItem("o/r", 201).previousWork, { branch: "factory-archive/issue-201-pr-21", sha: "2222222222222222222222222222222222222221", pr: 21 });
     assert.ok(calls.some((c) => c[0] === "issue" && c[1] === "edit" && c.includes("factory:queued")), "issue queued again");
     assert.equal(state.getItem("o/r", 201).stage, "queued");
     assert.equal(state.getItem("o/r", 201).rebuiltFromPr, 21);

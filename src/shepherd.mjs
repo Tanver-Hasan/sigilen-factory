@@ -22,6 +22,8 @@ import { runInSandbox } from "./drivers/sandbox.mjs";
 import { LessonsAndEvalsStore } from "./lessons.mjs";
 import {
   closePullRequest,
+  archiveBranchName,
+  keepCommitOnBranch,
   commentOnIssue,
   closeIssue,
   fetchOpenIssues,
@@ -1626,8 +1628,20 @@ export async function reproduceCiFailure({ config, repoConfig, wt, ciLogs, files
 /** Close a conflicted PR (deleting its branch) and queue the issue to be rebuilt on the latest main. */
 async function rebuildPrOnFreshMain({ config, repoConfig, state, repoFull, issueNumber, pr, logger }) {
   const base = repoConfig.defaultBranch || "main";
-  const note = `Closing PR #${pr.number}: it conflicts with \`${base}\` and patching the conflicts did not work. The factory is rebuilding issue #${issueNumber} on the latest \`${base}\` and will open a fresh PR.`;
-  await closePullRequest(repoConfig.owner, repoConfig.name, pr.number, note, { deleteBranch: true }).catch((err) =>
+  // The pull request's branch is deleted so the rebuild can start clean under the same name. Its work is kept first,
+  // under a branch of its own: it passed the checks and the review, and the rebuild ports it instead of writing it
+  // again. Deleting it used to throw that work away.
+  const kept = pr.headRefOid
+    ? await keepCommitOnBranch(repoConfig.owner, repoConfig.name, archiveBranchName(issueNumber, pr.number), pr.headRefOid).catch((err) => {
+        logger?.warn("rebuild_archive_failed", { pr: pr.number, error: err instanceof Error ? err.message : String(err) });
+        return null;
+      })
+    : null;
+  const note = `Closing PR #${pr.number}: it conflicts with \`${base}\` and patching the conflicts did not work. The factory is rebuilding issue #${issueNumber} on the latest \`${base}\` and will open a fresh PR.${
+    kept ? `\n\nThe work from PR #${pr.number} is kept on branch [\`${kept.branch}\`](${kept.url}) and the rebuild starts from it.` : ""
+  }`;
+  // Without a kept copy the branch stays: a conflicting branch is better than no work.
+  await closePullRequest(repoConfig.owner, repoConfig.name, pr.number, note, { deleteBranch: Boolean(kept) }).catch((err) =>
     logger?.warn("rebuild_close_pr_failed", { pr: pr.number, error: err instanceof Error ? err.message : String(err) })
   );
   const saved = state.getItem(repoFull, issueNumber);
@@ -1635,7 +1649,15 @@ async function rebuildPrOnFreshMain({ config, repoConfig, state, repoFull, issue
     await removeIssueWorktree(path.join(config.runtime.reposDir, repoConfig.name), saved.worktreePath, { force: true }).catch(() => {});
   }
   state.resetItem(repoFull, issueNumber);
-  state.upsertItem(repoFull, issueNumber, { repo: repoFull, issueNumber, stage: "queued", rebuiltFromPr: pr.number, title: saved?.title || "" });
+  state.upsertItem(repoFull, issueNumber, {
+    repo: repoFull,
+    issueNumber,
+    stage: "queued",
+    rebuiltFromPr: pr.number,
+    title: saved?.title || "",
+    ...(kept ? { previousWork: { branch: kept.branch, sha: kept.sha, pr: pr.number } } : {}),
+    ...(saved?.failures ? { failures: saved.failures } : {}),
+  });
   await editIssueLabels(repoConfig.owner, repoConfig.name, issueNumber, {
     add: [config.labels.queued],
     remove: [config.labels.inProgress, config.labels.blocked],

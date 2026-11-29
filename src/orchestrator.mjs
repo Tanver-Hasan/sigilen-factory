@@ -3,7 +3,7 @@ import os from "node:os";
 import { ensureWarmWorktrees } from "./worktree.mjs";
 import { failureSummary, recordFailure, shouldStop } from "./fingerprints.mjs";
 import { parkedLabelsFor } from "./parking.mjs";
-import { deleteCheckpoint, restoreCheckpoint, saveCheckpoint } from "./checkpoint.mjs";
+import { checkpointRef, deleteCheckpoint, restoreCheckpoint, saveCheckpoint } from "./checkpoint.mjs";
 import { LEASE_HOLDER } from "./state.mjs";
 import { runCmdOrThrow } from "./exec.mjs";
 import { countRules, postBugbotStatus, projectRules, semgrepRuleCount } from "./project-rules.mjs";
@@ -86,7 +86,7 @@ import { factoryBuildId, researchBlockedIssues, retryFactoryFaults, unblockResea
 import { buildResearchRuntimeConfig, getProjectKnowledge, refreshCuratedKnowledge, takeResearchBudget } from "./project-knowledge.mjs";
 import { blockCause } from "./ops.mjs";
 import { recordPapercuts } from "./papercuts.mjs";
-import { rerunFailedRuns } from "./github.mjs";
+import { archiveBranchName, fetchPrDetails, keepCommitOnBranch, rerunFailedRuns } from "./github.mjs";
 import { parseDependencies, planBacklog, selectModelTier } from "./scheduler.mjs";
 import { beginAttempt, listAttempts, rankDriversByEvidence, setOutcome, updateAttempt } from "./evals.mjs";
 import { raceAttempts } from "./race.mjs";
@@ -104,6 +104,7 @@ import {
   ensureWorkerOwnership,
   mergeDefaultBranchIfBehind,
   getDiffSummary,
+  gitAuthArgs,
   releaseIssueWorktree,
   removeIssueWorktree,
 } from "./worktree.mjs";
@@ -688,7 +689,10 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
     }
     checkpointTimer = setInterval(() => {
       void saveCheckpoint({ worktreePath: wt.worktreePath, issueNumber: issue.number })
-        .then((r) => r.saved && state.upsertItem(repoFull, issue.number, { checkpointSha: r.sha, checkpointAt: new Date().toISOString() }))
+        .then(async (r) => {
+          if (r.saved) state.upsertItem(repoFull, issue.number, { checkpointSha: r.sha, checkpointAt: new Date().toISOString(), checkpointOnGithub: Boolean(r.pushed) });
+          await linkCheckpointOnIssue({ state, repoConfig, repoFull, issueNumber: issue.number, result: r, log });
+        })
         .catch(() => {});
     }, Math.max(1, Number(process.env.FACTORY_CHECKPOINT_MIN) || 5) * 60_000);
     checkpointTimer.unref?.();
@@ -901,7 +905,8 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
         }
       } else {
         const history = attemptHistoryNote(state.getItem(repoFull, issue.number));
-        const fullPrompt = [implPrompt, restoredNote, history].filter(Boolean).join("\n\n");
+        const previous = await previousWorkNote({ state, repoConfig, repoFull, issueNumber: issue.number, worktreePath: wt.worktreePath, log });
+        const fullPrompt = [implPrompt, restoredNote, previous, history].filter(Boolean).join("\n\n");
         const cutOff = interruptedImplementerSession(state.getItem(repoFull, issue.number));
         if (cutOff) log.info("implementer_session_resumed", { session: cutOff.id, startedAt: cutOff.at });
         implRes = await invokeAgent({
@@ -912,7 +917,7 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
           tier,
           // The session already holds the task and everything it read. Another CLI, or a session that is gone,
           // gets the full task instead (freshPrompt).
-          prompt: cutOff ? RESUME_AFTER_INTERRUPT : fullPrompt,
+          prompt: cutOff ? [RESUME_AFTER_INTERRUPT, previous].filter(Boolean).join("\n\n") : fullPrompt,
           freshPrompt: fullPrompt,
           resumeSessionId: cutOff?.id || null,
           onSessionId: ({ id, driver }) => {
@@ -1064,6 +1069,7 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
 
       // Checkpoint first, then record the stage: a crash between the two never leaves "implemented" without saved work.
       const implCkpt = await saveCheckpoint({ worktreePath: wt.worktreePath, issueNumber: issue.number }).catch(() => null);
+      await linkCheckpointOnIssue({ state, repoConfig, repoFull, issueNumber: issue.number, result: implCkpt, log }).catch(() => {});
       state.upsertItem(repoFull, issue.number, {
         implCompleted: true,
         implSummary: implJson?.summary || "",
@@ -2817,6 +2823,73 @@ export async function stopRepeatingPipelineError({ config, repoConfig, state, is
   logger?.warn?.("pipeline_error_repeating_blocked", { issue: issueNumber, repeats: seen.repeats });
   await block(config, repoConfig, issueNumber, state, `The factory's own pipeline failed ${seen.repeats} times with the same error before any check ran:\n\n> ${text.slice(0, 600)}\n\nThis is a factory problem, not a problem in the change.`);
   return { counted: true, repeats: seen.repeats, blocked: true };
+}
+
+/**
+ * Work from a pull request the factory closed to rebuild on the latest default branch. It is fetched into the
+ * worktree's repository (the worker has no network access to GitHub) and the implementer is told to port it.
+ * An item rebuilt before this existed has only the pull request's number: the commit is still on GitHub, so it is
+ * given a branch now.
+ * @param {{ state: any, repoConfig: any, repoFull: string, issueNumber: number, worktreePath: string, log?: any, keep?: Function, prHead?: Function, run?: Function }} input
+ */
+export async function previousWorkNote({ state, repoConfig, repoFull, issueNumber, worktreePath, log = null, keep = keepCommitOnBranch, prHead = closedPrHead, run = runCmd }) {
+  const item = state.getItem(repoFull, issueNumber) || {};
+  let work = item.previousWork;
+  if (!work && item.rebuiltFromPr) {
+    const sha = await prHead(repoConfig.owner, repoConfig.name, item.rebuiltFromPr).catch(() => "");
+    const kept = sha ? await keep(repoConfig.owner, repoConfig.name, archiveBranchName(issueNumber, item.rebuiltFromPr), sha).catch(() => null) : null;
+    if (kept) {
+      work = { branch: kept.branch, sha: kept.sha, pr: item.rebuiltFromPr };
+      state.upsertItem(repoFull, issueNumber, { previousWork: work });
+      log?.info?.("previous_work_recovered", { pr: work.pr, branch: work.branch });
+    }
+  }
+  if (!work?.branch) return "";
+  const fetched = await run("git", [...gitAuthArgs(), "-C", worktreePath, "fetch", "--quiet", "origin", `+refs/heads/${work.branch}:refs/remotes/origin/${work.branch}`], { timeoutMs: 120_000 }).catch(() => ({ code: 1 }));
+  if (fetched.code !== 0) {
+    log?.warn?.("previous_work_fetch_failed", { branch: work.branch });
+    return "";
+  }
+  const ref = `origin/${work.branch}`;
+  return [
+    "## A Finished Implementation Of This Issue Already Exists",
+    `PR #${work.pr} implemented this issue and passed the checks and the review. It was closed only because it conflicted with the default branch. Its commits are in this repository as \`${ref}\`.`,
+    "Port that work onto this worktree instead of writing it again:",
+    `1. Look at it: \`git log --oneline $(git merge-base HEAD ${ref})..${ref}\` and \`git diff $(git merge-base HEAD ${ref}) ${ref} --stat\`.`,
+    `2. Apply it: \`git diff $(git merge-base HEAD ${ref}) ${ref} | git apply --3way\`, then resolve the conflicts against the code as it is now (keep what the default branch changed; re-apply this issue's change on top).`,
+    "3. Regenerate generated files rather than merging them, then run the checks for the packages you touched.",
+    "Change the design only where the default branch made the old approach wrong, and say so in your summary.",
+  ].join("\n");
+}
+
+/** Head commit of a pull request (still fetchable after it was closed and its branch deleted). */
+async function closedPrHead(owner, name, prNumber) {
+  const pr = await fetchPrDetails(owner, name, prNumber);
+  return String(pr?.headRefOid || "");
+}
+
+/**
+ * Tell the issue, once, where its work in progress is saved. The checkpoint branch existed already but nothing on
+ * the issue pointed at it, so the work could only be found by knowing the naming rule.
+ * @param {{ state: any, repoConfig: any, repoFull: string, issueNumber: number, result: any, log?: any, comment?: Function }} input
+ */
+export async function linkCheckpointOnIssue({ state, repoConfig, repoFull, issueNumber, result, log = null, comment = commentOnIssue }) {
+  if (!result?.saved) return false;
+  if (!result.pushed) {
+    if (process.env.FACTORY_DRY_RUN !== "true") log?.warn?.("checkpoint_not_on_github", { issue: issueNumber, reason: result.blocked || "push failed", local: Boolean(result.local) });
+    return false;
+  }
+  if (state.getItem(repoFull, issueNumber)?.checkpointLinked) return false;
+  state.upsertItem(repoFull, issueNumber, { checkpointLinked: true });
+  const branch = checkpointRef(issueNumber);
+  const base = repoConfig.defaultBranch || "main";
+  await comment(
+    repoConfig.owner,
+    repoConfig.name,
+    issueNumber,
+    `### Work in progress is saved\n\nThe factory saves this issue's unfinished work on branch [\`${branch}\`](https://github.com/${repoFull}/tree/${branch}) ([compare with \`${base}\`](https://github.com/${repoFull}/compare/${base}...${branch})) and updates it every few minutes while an agent is working. It is restored when the work resumes and removed once a pull request is open.`
+  ).catch(() => state.upsertItem(repoFull, issueNumber, { checkpointLinked: false }));
+  return true;
 }
 
 /** @param {unknown} list */
