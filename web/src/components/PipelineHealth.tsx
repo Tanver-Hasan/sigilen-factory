@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { TimeBreakdown } from "./TimeBreakdown";
 
 interface Diagnosis {
   issue: number;
@@ -165,6 +166,7 @@ export function PipelineHealth({ repoFull }: { repoFull: string }) {
         )}
       </div>
       <p className="mt-1 text-[12px] text-slate-400">What each issue is doing and, if nothing, why. Worst first. Open one for everything recorded about it.</p>
+      <TimeBreakdown />
       {data && data.pipelines.length > 0 && (
         <div className="mt-3 flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter by state">
           <button type="button" aria-pressed={filter === "all"} onClick={() => setFilter("all")} className={`rounded-full border px-3 py-1 text-[12px] font-semibold ${filter === "all" ? "border-blue-400/60 bg-blue-500/20 text-blue-100" : "border-white/10 text-slate-300 hover:bg-white/5"}`}>

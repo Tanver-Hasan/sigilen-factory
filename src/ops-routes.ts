@@ -13,7 +13,8 @@ import { closeIssue, closePullRequest, commentOnIssue, editIssueLabels, fetchIss
 import { reconcileAll } from "./reconcile.mjs";
 import { groundworkPlan } from "./groundwork.mjs";
 import { diagnoseIssue, summarizeHealth } from "./diagnose.mjs";
-import { readLogs } from "./logger.mjs";
+import { getLogDirectory, readLogs } from "./logger.mjs";
+import { downtimeWindows, issueTime, readWindow, summarizeTime } from "./time-report.mjs";
 import { usedBuildSlots } from "./drivers/stream-tracker.mjs";
 import { SWITCHES, isOn, readSwitches, setSwitch } from "./switches.mjs";
 import { listPapercuts, resolvePapercut } from "./papercuts.mjs";
@@ -368,6 +369,40 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
     const items = (state.listItems?.() || []).filter((it: Record<string, any>) => it.repo === repoFull && it.issueNumber);
     return c.json({ repo: repoFull, at: new Date().toISOString(), slots, ...summarizeHealth(items.map((it: Record<string, any>) => one(it))) });
   });
+  // Where time went: per pipeline and in total, with the time the factory itself was not running taken out.
+  let timeCache: { at: number; key: string; body: Record<string, any> | null } = { at: 0, key: "", body: null };
+  function timeReport(hours: number) {
+    const config = loadConfig();
+    const repoConfig = getRepoConfig(config, getFocusTarget().repo);
+    const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+    const key = `${repoFull}|${hours}`;
+    if (timeCache.key === key && timeCache.body && Date.now() - timeCache.at < 60_000) return timeCache.body;
+    const now = Date.now();
+    const since = now - hours * 3_600_000;
+    const state = getSharedStateStore();
+    const { byIssue, times } = readWindow({ logDir: getLogDirectory() || "", since, now });
+    const windows = downtimeWindows(times);
+    const items = (state.listItems?.() || []).filter((it: Record<string, any>) => it.repo === repoFull && it.issueNumber);
+    const list = items
+      .map((it: Record<string, any>) => issueTime({ issue: it.issueNumber, title: it.title || "", stage: it.stage || "", events: state.listEvents(repoFull, it.issueNumber, 2000), logs: byIssue.get(it.issueNumber) || [], windows, since, now }))
+      .filter((t: Record<string, any>) => t.totalMin > 0 || Object.keys(t.agents).length > 0)
+      .sort((a: Record<string, any>, b: Record<string, any>) => (b.byKind.building || 0) - (a.byKind.building || 0) || b.totalMin - a.totalMin);
+    const body = {
+      repo: repoFull,
+      at: new Date(now).toISOString(),
+      hours,
+      downtime: windows.map((w) => ({ from: new Date(w.from).toISOString(), to: new Date(w.to).toISOString(), min: Math.round((w.to - w.from) / 60_000) })),
+      summary: summarizeTime(list, { windows, from: since, to: now }),
+      pipelines: list,
+    };
+    timeCache = { at: now, key, body };
+    return body;
+  }
+  app.get("/api/pipelines/time", (c) => {
+    const hours = Math.max(1, Math.min(Number(c.req.query("hours")) || 24, 14 * 24));
+    return c.json(timeReport(hours));
+  });
+
   // One issue, everything needed to investigate it: the diagnosis, its record, its event log and its log lines.
   app.get("/api/issues/:issue/trace", async (c) => {
     const n = Number.parseInt(c.req.param("issue"), 10);
