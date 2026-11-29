@@ -19,7 +19,7 @@ const clip = (s, n = 220) => String(s || "").replace(/\s+/g, " ").trim().slice(0
  * @param {{ item: any, events?: any[], live?: { pipeline?: any, workers?: any[] }, drivers?: Record<string, { until?: string, reason?: string }>,
  *           groundwork?: { roots?: number[], rootStatus?: Record<string, string>, holdsUp?: number[] }, slots?: { used: number, max: number },
  *           claimsOn?: boolean, quietMin?: number, now?: number }} input
- *   `events`: the issue's event log, newest first (as state.listEvents returns it).
+ *   `events`: the issue's event log, in any order (state.listEvents returns it oldest first; it is sorted here).
  * @returns {{ issue: number, title: string, stage: string, state: "running" | "waiting" | "stuck" | "blocked" | "needs_owner" | "done",
  *             headline: string, waitingFor: string | null, next: string | null, lastActivityAt: string | null, idleMin: number | null,
  *             lastProblem: { at: string, event: string, detail: string } | null, facts: string[], severity: number }}
@@ -27,6 +27,8 @@ const clip = (s, n = 220) => String(s || "").replace(/\s+/g, " ").trim().slice(0
 export function diagnoseIssue({ item, events = [], live = {}, drivers = {}, groundwork = {}, slots = null, claimsOn = true, quietMin = 20, now = Date.now() }) {
   const stage = String(item?.stage || "unknown");
   const facts = [];
+  // Newest first, whatever order the caller had: "the last problem" must be the latest one, not the first ever.
+  events = [...events].sort((a, b) => String(b?.at || "").localeCompare(String(a?.at || "")));
   const lastEvent = events[0] || null;
   const lastActivityAt = [lastEvent?.at, item?.updatedAt, live.pipeline?.updatedAt].filter(Boolean).sort().pop() || null;
   const idleMin = minutesSince(lastActivityAt, now);

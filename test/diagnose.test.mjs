@@ -54,7 +54,11 @@ test("pull requests show PR Pilot's last decision, and a stop shows as needing t
 test("blocked issues carry the reason, the research verdict and the last problem", () => {
   const b = d({
     item: { issueNumber: 7, stage: "blocked", reason: "Gate A failed (change-size): 1980 lines", unblock: { action: "needs_owner", rootCause: "two slices in one change" }, failures: [{ text: "Gate A failed (change-size)" }] },
-    events: [{ at: at(9), type: "log", data: { level: "warn", event: "gate_a_retry_fixer", reason: "change-size" } }],
+    // Oldest first, as the event log returns it: the latest problem is the one reported.
+    events: [
+      { at: at(900), type: "log", data: { level: "warn", event: "issue_readiness_warning" } },
+      { at: at(9), type: "log", data: { level: "warn", event: "gate_a_retry_fixer", reason: "change-size" } },
+    ],
     groundwork: { holdsUp: [8, 9] },
   });
   assert.equal(b.state, "needs_owner");

@@ -79,8 +79,8 @@ function TracePanel({ issue }: { issue: number }) {
   }, [issue]);
   if (error) return <p className="mt-2 text-[12px] text-rose-300">Could not load the trace: {error}</p>;
   if (!trace) return <p className="mt-2 text-[12px] text-slate-400">Loading the trace…</p>;
-  // The event log is newest first; the persisted log is oldest first. Show both newest first.
-  const rows = (source === "events" ? trace.events : [...trace.logs].reverse()).slice(0, 200).map(traceLine);
+  // Both come oldest first; show the newest first.
+  const rows = [...(source === "events" ? trace.events : trace.logs)].reverse().slice(0, 200).map(traceLine);
   const d = trace.diagnosis;
   return (
     <div className="mt-3 space-y-2">
