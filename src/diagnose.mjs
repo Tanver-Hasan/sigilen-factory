@@ -2,7 +2,7 @@
 // what is running right now, the CLIs' cooldowns and the groundwork map. No model call; every statement names the
 // fact it comes from, so a wrong diagnosis can be traced to a wrong record.
 
-const DONE = new Set(["deployed", "completed", "deploy_skipped", "deploy_unverified"]);
+const DONE = new Set(["deployed", "completed", "deploy_skipped", "deploy_unverified", "closed"]);
 const CODING = new Set(["implementing", "gate_a", "gate_a_passed", "gate_b", "gate_b_rework", "creating_pr"]);
 const PR = new Set(["pr_open", "ready_for_review"]);
 const AFTER_MERGE = new Set(["merged", "monitoring_deploy"]);
@@ -65,7 +65,8 @@ export function diagnoseIssue({ item, events = [], live = {}, drivers = {}, grou
     if (CODING.has(stage) && !working && idleMin !== null && idleMin >= quietMin) {
       return out("stuck", `Marked as running${who}, but no agent or check is running and nothing has happened for ${idleMin} min: ${step}`, null, "It is picked up on the next pass; if it stays like this, the step threw or is waiting for a container slot.");
     }
-    return out("running", `${step}${who}`, null, null);
+    // The step text usually names the agent already.
+    return out("running", p.activeDriver && step.includes(p.activeDriver) ? step : `${step}${who}`, null, null);
   }
 
   if (stage === "blocked") {
@@ -81,6 +82,11 @@ export function diagnoseIssue({ item, events = [], live = {}, drivers = {}, grou
   if (stage === "waiting_dependency") {
     const roots = groundwork.roots || [];
     const list = roots.map((n) => `#${n}${groundwork.rootStatus?.[n] ? ` (${groundwork.rootStatus[n].replace(/_/g, " ")})` : ""}`).join(", ");
+    // Nothing open is left under it: the prerequisites have landed and it is simply next in line.
+    if (roots.length === 0 && groundwork.roots) {
+      const full = slots && slots.used >= slots.max;
+      return out("waiting", "Its prerequisites have landed; it is back in line to start.", full ? `a free slot (${slots.used} of ${slots.max} in use)` : "its turn", !claimsOn ? "Claims are switched off." : null);
+    }
     const blockedRoot = roots.some((n) => ["blocked", "needs_owner"].includes(groundwork.rootStatus?.[n]));
     return out(blockedRoot ? "blocked" : "waiting", `Waits for other work to land first${list ? `: ${list}` : ""}.`, list || `#${(item?.waitingOn || []).join(", #")}`, blockedRoot ? "A prerequisite is itself stopped: that is where to look." : "Starts by itself when the prerequisites are deployed.");
   }
@@ -108,6 +114,7 @@ export function diagnoseIssue({ item, events = [], live = {}, drivers = {}, grou
     const full = slots && slots.used >= slots.max;
     return out("waiting", `In the queue${reason ? `; not started because: ${reason}` : ""}.`, reason || (full ? `a free slot (${slots.used} of ${slots.max} in use)` : "its turn"), !claimsOn ? "Claims are switched off." : null);
   }
+  if (stage === "new" || stage === "unknown" || stage === "untracked") return out("waiting", "Known to the factory but not in its queue: it has no queued label and nothing has started.", "the queued label", null);
   return out("waiting", `Stage "${stage}": no rule describes it.`, null, null);
 }
 

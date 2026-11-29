@@ -357,7 +357,7 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
           workers: (snap.workers || []).filter((w: Record<string, any>) => Number(w.issue ?? w.issueNumber) === item.issueNumber),
         },
         drivers: state.data?.driverCooldowns || {},
-        groundwork: { roots: rootsOf.get(item.issueNumber) || [], rootStatus, holdsUp: holdsUp.get(item.issueNumber) || [] },
+        groundwork: { roots: rootsOf.get(item.issueNumber), rootStatus, holdsUp: holdsUp.get(item.issueNumber) || [] },
         slots,
         claimsOn: isOn(config.runtime.stateFile, "claims"),
       });
