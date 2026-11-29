@@ -634,7 +634,9 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
   if (process.env.FACTORY_MERGE_MAIN_ON_RESUME !== "false") {
     const sync = await mergeDefaultBranchIfBehind({ worktreePath: wt.worktreePath, defaultBranch: repoConfig.defaultBranch }).catch((err) => ({ merged: false, behind: 0, reason: String(err?.message || err).slice(0, 160) }));
     if (sync.merged || sync.reason) log.info("branch_synced_with_default", sync);
-    if (sync.merged) await ensureWorkerOwnership(wt.worktreePath, { force: true }).catch(() => {});
+    // Also when the merge was undone: setting work aside and putting it back rewrites files as this process's user
+    // (root in Docker), and the worker then cannot edit them (EACCES in Gate A codegen on #1041).
+    if (sync.merged || sync.reason) await ensureWorkerOwnership(wt.worktreePath, { force: true }).catch(() => {});
   }
   try {
     // Progress is never lost: restore the checkpoint when the worktree has no local changes

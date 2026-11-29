@@ -81,6 +81,27 @@ export function livePrChangeSet(pr, saved = null) {
   };
 }
 
+/**
+ * Whether a "stopped: the same failure keeps coming back" mark still applies to a pull request as it is now.
+ * It is lifted when there is nothing left to fix, when the failures that caused it were CI failures and CI no longer
+ * fails, or when the pull request differs from the one the stop was recorded against (new commit, CI result,
+ * mergeability or review items). While CI is running or GitHub has not computed mergeability, nothing is decided.
+ * @param {{ saved: any, head?: string, ciState?: string, mergeable?: string, feedback?: number }} input
+ */
+export function stopVerdict({ saved, head = "", ciState = "", mergeable = "", feedback = 0 }) {
+  if (ciState === "PENDING" || mergeable === "UNKNOWN" || !mergeable) return { lift: false, situation: null };
+  const situation = `${head}|${ciState}|${mergeable}|${feedback}`;
+  if (ciState !== "FAILURE" && feedback === 0 && mergeable !== "CONFLICTING") return { lift: true, why: "its checks pass and nothing is left to fix", situation };
+  const causes = (saved?.failures || []).filter((f) => f.stage === "pr_pilot").map((f) => String(f.check || ""));
+  if (causes.length > 0 && causes.every((c) => c.startsWith("ci_")) && ciState !== "FAILURE") {
+    return { lift: true, why: "it was stopped for a CI failure and CI no longer fails", situation };
+  }
+  if (saved?.stopSituation && saved.stopSituation !== situation) {
+    return { lift: true, why: "the pull request has changed since the stop (a new commit, CI result, conflict state or review item)", situation };
+  }
+  return { lift: false, situation };
+}
+
 export function summarizeCiRollup(pr, requiredChecks = []) {
   const lastCommit = pr?.commits?.nodes?.[0]?.commit;
   const rollup = lastCommit?.statusCheckRollup;
@@ -490,10 +511,27 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
       { allowedBots: [...(config.reviewBots || []), ...devinReviewerLogins()] }
     );
     const totalUnresolvedFeedback = unresolvedThreads.length + actionableComments.length;
-    // Stopped after repeating the same failure: wait for the owner instead of trying again.
+    // Stopped after repeating the same failure: wait for the owner instead of trying again. The stop belongs to the
+    // situation it was made in. It used to stay for good, so a pull request whose CI went green afterwards, or that
+    // fell behind main, was never merged, rebased or looked at again until the owner clicked retry.
     if (prBound && issueNumber && saved?.stopRepeating && !saved?.retriedByOwner) {
-      outcomes.push({ pr: pr.number, issue: issueNumber, action: "stopped_repeating" });
-      continue;
+      const verdict = stopVerdict({ saved, head: pr.headRefOid, ciState: ci.state, mergeable: pr.mergeable, feedback: totalUnresolvedFeedback });
+      if (verdict.lift) {
+        state.upsertItem(repoFull, issueNumber, {
+          stopRepeating: false,
+          stopSituation: null,
+          shepherdRetries: 0,
+          failures: (saved.failures || []).filter((f) => f.stage !== "pr_pilot"),
+        });
+        saved = state.getItem(repoFull, issueNumber);
+        logger.info("pr_pilot_stop_lifted", { repo: repoFull, pr: pr.number, issue: issueNumber, why: verdict.why });
+        await editIssueLabels(repoConfig.owner, repoConfig.name, issueNumber, { remove: [config.labels.needsApproval] }).catch(() => {});
+        await commentOnIssue(repoConfig.owner, repoConfig.name, issueNumber, `### Resuming PR #${pr.number}\n\nThe factory had stopped on this pull request. It is continuing because ${verdict.why}.`).catch(() => {});
+      } else {
+        if (verdict.situation && saved.stopSituation !== verdict.situation) state.upsertItem(repoFull, issueNumber, { stopSituation: verdict.situation });
+        outcomes.push({ pr: pr.number, issue: issueNumber, action: "stopped_repeating" });
+        continue;
+      }
     }
     // Serious design findings on a design document need the owner's decision, not fixer retries.
     const docsOnly = (pr.files?.nodes || []).length > 0 && (pr.files?.nodes || []).every((f) => /\.mdx?$/i.test(f.path || ""));

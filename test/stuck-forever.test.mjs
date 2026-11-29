@@ -58,3 +58,24 @@ test("an ownership mark is released only when its durable run is known to be gon
   for (const gone of ["none", "completed", "failed", "cancelled"]) assert.equal(ownerRunIsGone(gone), true, gone);
   for (const alive of ["running", "pending", null, undefined]) assert.equal(ownerRunIsGone(alive), false, String(alive));
 });
+
+test("a stop on a pull request is lifted when the situation it was made in is gone", async () => {
+  const { stopVerdict } = await import("../src/shepherd.mjs");
+  const ciStop = { stopRepeating: true, failures: [{ stage: "pr_pilot", check: "ci_unreproducible" }, { stage: "pr_pilot", check: "ci_unreproducible" }] };
+  // CI went green afterwards and nothing is left to fix: go on (to the merge).
+  assert.equal(stopVerdict({ saved: ciStop, head: "a", ciState: "SUCCESS", mergeable: "MERGEABLE", feedback: 0 }).lift, true);
+  // Stopped for CI, CI is fine now, but the branch fell behind main: go on (to the conflict fix).
+  assert.match(stopVerdict({ saved: ciStop, head: "a", ciState: "SUCCESS", mergeable: "CONFLICTING" }).why, /CI no longer fails/);
+  // Still the same failing CI on the same commit: stay stopped, and remember the situation.
+  const same = stopVerdict({ saved: ciStop, head: "a", ciState: "FAILURE", mergeable: "MERGEABLE" });
+  assert.deepEqual([same.lift, same.situation], [false, "a|FAILURE|MERGEABLE|0"]);
+  assert.equal(stopVerdict({ saved: { ...ciStop, stopSituation: same.situation }, head: "a", ciState: "FAILURE", mergeable: "MERGEABLE" }).lift, false);
+  // A new commit, or new review items, is a new situation.
+  assert.equal(stopVerdict({ saved: { ...ciStop, stopSituation: same.situation }, head: "b", ciState: "FAILURE", mergeable: "MERGEABLE" }).lift, true);
+  // Stopped because the reviewer kept rejecting the fix: green CI alone does not lift it while review items remain.
+  const reviewStop = { stopRepeating: true, failures: [{ stage: "pr_pilot", check: "shepherd_gate_b_failed" }], stopSituation: "a|SUCCESS|MERGEABLE|2" };
+  assert.equal(stopVerdict({ saved: reviewStop, head: "a", ciState: "SUCCESS", mergeable: "MERGEABLE", feedback: 2 }).lift, false);
+  // Nothing is decided while CI runs or GitHub has not computed mergeability.
+  assert.deepEqual(stopVerdict({ saved: ciStop, head: "a", ciState: "PENDING", mergeable: "MERGEABLE" }), { lift: false, situation: null });
+  assert.deepEqual(stopVerdict({ saved: ciStop, head: "a", ciState: "SUCCESS", mergeable: "UNKNOWN" }), { lift: false, situation: null });
+});
