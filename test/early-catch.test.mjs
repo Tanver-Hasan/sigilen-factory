@@ -145,7 +145,9 @@ test("a resumed branch that is behind the default branch gets its fixes before t
     git(origin, "commit", "-q", "-m", "main adds b");
     fs.writeFileSync(path.join(work, "feature.txt"), "work in progress\n");
     fs.writeFileSync(path.join(work, "draft.txt"), "untracked\n");
+    git(work, "add", "-N", "draft.txt"); // agents do this; a plain stash refuses it
     assert.deepEqual(await mergeDefaultBranchIfBehind({ worktreePath: work }), { merged: true, behind: 1, carriedUncommitted: true });
+    assert.equal(git(work, "stash", "list").trim(), "", "the shared stash list is not used");
     assert.equal(fs.readFileSync(path.join(work, "b.txt"), "utf8"), "from main\n");
     assert.equal(fs.readFileSync(path.join(work, "feature.txt"), "utf8"), "work in progress\n");
     assert.equal(fs.readFileSync(path.join(work, "draft.txt"), "utf8"), "untracked\n");

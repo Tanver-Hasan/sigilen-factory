@@ -297,22 +297,38 @@ export async function mergeDefaultBranchIfBehind({ worktreePath, defaultBranch =
   const gitName = process.env.FACTORY_GIT_NAME || "VerifyX Factory";
   const gitEmail = process.env.FACTORY_GIT_EMAIL || "verifyx-factory@users.noreply.github.com";
   const ident = ["-c", `user.name=${gitName}`, "-c", `user.email=${gitEmail}`, "-C", worktreePath];
-  const stashed = dirty !== "";
-  if (stashed && (await run("git", [...ident, "stash", "push", "--include-untracked", "--quiet"], { timeoutMs: 120_000 })).code !== 0) {
-    return { merged: false, behind, reason: "could not set uncommitted work aside" };
+  // The stash list is shared by every worktree of the repository and issues run in parallel, so the work is kept
+  // as an unlisted stash commit (`stash create`) and applied by id. Staging everything first makes new files part
+  // of it, and avoids "not uptodate" for files an agent added with `git add -N`.
+  let saved = "";
+  if (dirty !== "") {
+    await git(["add", "-A"]);
+    const made = await run("git", [...ident, "stash", "create"], { timeoutMs: 120_000 });
+    saved = made.code === 0 ? String(made.stdout || "").trim() : "";
+    if (!saved) {
+      await git(["reset", "--quiet"]);
+      return { merged: false, behind, reason: "could not set uncommitted work aside" };
+    }
+    await git(["reset", "--hard", "--quiet", before]);
   }
+  const putBack = async () => {
+    const applied = await git(["stash", "apply", "--quiet", saved]);
+    await git(["reset", "--quiet"]);
+    return applied.code === 0;
+  };
+  const stashed = saved !== "";
   const res = await run("git", [...ident, "merge", "--no-edit", "--no-verify", `origin/${defaultBranch}`], { timeoutMs: 120_000 });
   if (res.code !== 0) {
     await git(["merge", "--abort"]);
-    if (stashed) await git(["stash", "pop", "--quiet"]);
+    if (stashed) await putBack();
     return { merged: false, behind, reason: "conflict" };
   }
-  if (stashed && (await git(["stash", "pop", "--quiet"])).code !== 0) {
-    // The uncommitted work does not fit on the new base. A failed pop keeps the stash, so go back and reapply it.
+  if (stashed && !(await putBack())) {
+    // The uncommitted work does not fit on the new base: go back to the old one and reapply it there.
     await git(["reset", "--hard", "--quiet", before]);
     await git(["clean", "-fd", "--quiet"]);
-    const back = await git(["stash", "pop", "--quiet"]);
-    return { merged: false, behind, reason: back.code === 0 ? "conflict with uncommitted work" : "conflict with uncommitted work; it is kept in git stash" };
+    const back = await putBack();
+    return { merged: false, behind, reason: back ? "conflict with uncommitted work" : `conflict with uncommitted work; it is kept in commit ${saved}` };
   }
   return { merged: true, behind, ...(stashed ? { carriedUncommitted: true } : {}) };
 }
