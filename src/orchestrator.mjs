@@ -3,6 +3,7 @@ import os from "node:os";
 import { ensureWarmWorktrees } from "./worktree.mjs";
 import { failureSummary, recordFailure, shouldStop } from "./fingerprints.mjs";
 import { groundworkActions, groundworkPlan } from "./groundwork.mjs";
+import { ensureMainWorktree } from "./main-worktree.mjs";
 import { parkedLabelsFor } from "./parking.mjs";
 import { checkpointRef, deleteCheckpoint, restoreCheckpoint, saveCheckpoint } from "./checkpoint.mjs";
 import { LEASE_HOLDER } from "./state.mjs";
@@ -738,17 +739,23 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
       // Effort scales with the task: a simple (fast-tier, e.g. docs) issue that already has criteria gets no research run.
       if (taskBriefEnabled() && !briefBuilt && !briefHeldOut && (priorState?.taskBriefTries || 0) < 2 && !(tier === "fast" && readiness.ready) && takeResearchBudget(config.runtime.stateFile, "task_brief")) {
         updateIssuePipeline(repoFull, issue.number, { phase: "implementing", currentStep: "Research agent writing the task brief (criteria, files, tests, example)" });
+        // The research agent reads the default branch as it is now. It used to read the base clone's own working
+        // tree, which is only ever fetched, never moved: on #1350 it was 45 commits behind and the agent had to
+        // work out what had landed through `git show origin/main`.
+        const mainNow = await ensureMainWorktree(config, repoConfig).catch(() => null);
+        const researchPath = mainNow?.path || wt.basePath;
         const briefed = await buildTaskBrief({
           config: buildResearchRuntimeConfig(config),
           repoConfig,
           issue,
           state,
           logger: log,
-          basePath: wt.basePath,
-          projectKnowledge: await getProjectKnowledge({ config, repoConfig, basePath: wt.basePath }).catch(() => ""),
+          basePath: researchPath,
+          repoBasePath: wt.basePath,
+          projectKnowledge: await getProjectKnowledge({ config, repoConfig, basePath: researchPath }).catch(() => ""),
           // Parallel sub-agents only where they pay: a large issue, and only when switched on (each one is a research run).
           // Past work on the code the issue names, and what depends on it (plain code; see src/past-work.mjs).
-          context: await researchContextFor({ checkoutPath: wt.basePath, issue, state, repoConfig }).catch(() => ""),
+          context: await researchContextFor({ checkoutPath: researchPath, issue, state, repoConfig }).catch(() => ""),
           fanout: process.env.FACTORY_RESEARCH_FANOUT === "true" && size.large ? { max: Number(process.env.FACTORY_RESEARCH_FANOUT_MAX) || 3, takeBudget: () => takeResearchBudget(config.runtime.stateFile, "sub_agent") } : null,
           invoke: invokeAgent,
           extractJson: extractFinalJson,
