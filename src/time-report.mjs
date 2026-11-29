@@ -166,9 +166,11 @@ export function issueTime({ issue, title = "", stage = "", events = [], logs = [
   // A run still open at the end: when a downtime began after it started, that is where it ended.
   for (const [role, queue] of [...open]) {
     for (const startedAt of [...queue]) {
-      const cut = windows.find((w) => w.from >= startedAt);
+      // A run with no recorded end counts as cut off only when the factory stopped within the hour after it began.
+      // Otherwise its end was simply not logged against this issue (research runs), or it is still running.
+      const cut = windows.find((w) => w.from >= startedAt && w.from - startedAt <= 60 * 60_000);
       if (cut) lose(role, cut.from);
-      else queue.shift(); // still running now: not lost, and not yet finished
+      else queue.shift();
     }
     open.delete(role);
   }
