@@ -441,3 +441,15 @@ test("open PRs stay on the active pipeline until deploy, then the slot is releas
     finishIssuePipeline(repo, 99002);
   }
 });
+
+test("a Claude run that used all its turns continues in the same session, a bounded number of times", async () => {
+  const { shouldContinueAfterTurnCap } = await import("../src/drivers/index.mjs");
+  const capped = { apiError: { subtype: "error_max_turns" } };
+  assert.equal(shouldContinueAfterTurnCap({ signals: capped, result: { code: 1 }, driver: "claude", sessionId: "s1", done: 0, max: 3 }), true);
+  assert.equal(shouldContinueAfterTurnCap({ signals: capped, result: { code: 1 }, driver: "claude", sessionId: "s1", done: 3, max: 3 }), false, "bounded");
+  assert.equal(shouldContinueAfterTurnCap({ signals: capped, result: { code: 1 }, driver: "claude", sessionId: null, max: 3 }), false, "nothing to resume");
+  assert.equal(shouldContinueAfterTurnCap({ signals: capped, result: { code: 1 }, driver: "cursor", sessionId: "s1", max: 3 }), false);
+  assert.equal(shouldContinueAfterTurnCap({ signals: {}, result: { code: 1, stderr: "Error: Reached max turns (60)" }, driver: "claude", sessionId: "s1", max: 3 }), true);
+  assert.equal(shouldContinueAfterTurnCap({ signals: { apiError: { subtype: "error_during_execution" } }, result: { code: 1, stderr: "boom" }, driver: "claude", sessionId: "s1", max: 3 }), false);
+  assert.equal(shouldContinueAfterTurnCap({ signals: capped, result: { code: 1 }, driver: "claude", sessionId: "s1", max: 0 }), false, "switched off");
+});

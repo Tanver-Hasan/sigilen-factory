@@ -122,6 +122,21 @@ export function isAuthOrCreditError(result) {
   return AUTH_OR_CREDIT_PATTERNS.some((re) => re.test(combined));
 }
 
+/**
+ * A run that used all its turns was working, not failing: it can go on in the same session.
+ * @param {{ signals?: any, result?: any, driver?: string, sessionId?: string | null, done?: number, max?: number }} input
+ */
+export function shouldContinueAfterTurnCap({ signals = {}, result = {}, driver = "", sessionId = null, done = 0, max = turnCapContinues() }) {
+  if (driver !== "claude" || !sessionId || done >= max) return false;
+  if (signals?.apiError?.subtype === "error_max_turns") return true;
+  return result?.code !== 0 && /error_max_turns|reached max(?:imum number of)? turns/i.test(cliErrorText(result));
+}
+
+function turnCapContinues(env = process.env) {
+  const n = Number.parseInt(env.FACTORY_TURN_CAP_CONTINUES ?? "3", 10);
+  return Number.isFinite(n) && n >= 0 ? n : 3;
+}
+
 export function isDriverMissingError(result) {
   if (!result || result.code === 0) return false;
   if (result.code === 127) return true;
@@ -634,7 +649,26 @@ async function invokeAgentInner(params) {
     ) {
       // The saved session is gone (new auth volume, pruned history): run the same task fresh.
       logger?.warn("driver_resume_unavailable_retry_fresh", { driver: driverName, role });
+      // A turn-cap continuation carries only "carry on": without its session there is no task to rerun.
+      if (params.turnCapContinuesDone) return { ok: false, rateLimited: false, ...lastResult };
       return invokeAgent({ ...params, resumeSessionId: null });
+    }
+
+    const capDone = Number(params.turnCapContinuesDone) || 0;
+    if (!stopReason && shouldContinueAfterTurnCap({ signals, result, driver: driverName, sessionId: lastResult.sessionId, done: capDone })) {
+      logger?.info?.("driver_turn_cap_continue", { driver: driverName, role, round: capDone + 1 });
+      // Only this CLI holds the session: another one would get "carry on" without the task.
+      const pinned = isVerifier ? { verifierDriver: driverName, verifierFailover: "" } : { implementerDriver: driverName, implementerFailover: "" };
+      const next = await invokeAgentInner({
+        ...params,
+        driverOrder: [driverName],
+        resumeSessionId: lastResult.sessionId,
+        turnCapContinuesDone: capDone + 1,
+        config: { ...config, runtime: { ...config.runtime, ...pinned } },
+        prompt: "You reached the turn limit for one run; this is the same session continuing. Carry on with the task from where you stopped, without redoing finished steps. Every instruction from the original task still applies, including the required final answer format.",
+      });
+      // A continuation that could not run (limit hit meanwhile) is reported as that; the work so far is in the worktree.
+      return next;
     }
 
     if (result.code === 0) {
