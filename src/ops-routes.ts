@@ -11,6 +11,7 @@ import { finishIssuePipeline, getLiveAgentsSnapshot } from "./drivers/stream-tra
 import { listAttempts } from "./evals.mjs";
 import { closeIssue, closePullRequest, commentOnIssue, editIssueLabels, fetchIssueComments, fetchOpenIssues, fetchOpenIssuesByLabel, fetchPrDetails, fetchSingleIssue } from "./github.mjs";
 import { reconcileAll } from "./reconcile.mjs";
+import { groundworkPlan } from "./groundwork.mjs";
 import { SWITCHES, isOn, readSwitches, setSwitch } from "./switches.mjs";
 import { listPapercuts, resolvePapercut } from "./papercuts.mjs";
 import { backupState, buildBlockedList, buildInbox, buildIssueContext, checkCredentials, cliVersions, createWatchdog, digestText, freeDiskGb, latestBackupDir, parseSuggestion, runSelfTest, uploadBackup, validateRepoConfig, verifyBackup, weeklyReport } from "./ops.mjs";
@@ -308,6 +309,26 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
     const busy = (getLiveAgentsSnapshot().pipelines || []).filter((p: Record<string, any>) => ["implementing", "gate_a", "bugbot", "gate_b", "creating_pr"].includes(p.phase)).length;
     const freeGb = freeDiskGb(path.dirname(loadConfig().runtime.stateFile));
     return c.json({ ok, busy, freeGb: freeGb === null ? null : Math.round(freeGb * 10) / 10, backupCheck: lastBackupCheck, selfTest: lastSelfTest, credentials: lastCredentials, watchdog: watchdog.status() }, ok ? 200 : 503);
+  });
+
+  // Groundwork: every waiting issue, the work it is really waiting for, and what state that work is in (cached 1 minute).
+  let groundworkCache: { at: number; repo: string; body: Record<string, any> | null } = { at: 0, repo: "", body: null };
+  app.get("/api/groundwork", async (c) => {
+    const config = loadConfig();
+    const repoConfig = getRepoConfig(config, getFocusTarget().repo);
+    const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+    if (groundworkCache.repo === repoFull && groundworkCache.body && Date.now() - groundworkCache.at < 60_000) return c.json(groundworkCache.body);
+    const items = (getSharedStateStore().listItems?.() || []).filter((it: Record<string, any>) => it.repo === repoFull);
+    const numbers = [...new Set(items.filter((it: Record<string, any>) => it.stage === "waiting_dependency").flatMap((it: Record<string, any>) => (it.waitingOn || []).map(Number)))].filter(Boolean).slice(0, 60) as number[];
+    const issues = new Map<number, any>();
+    await Promise.all(numbers.map(async (n) => {
+      const found = await fetchSingleIssue(repoConfig.owner, repoConfig.name, n).catch(() => null);
+      if (found) issues.set(n, found);
+    }));
+    const plan = groundworkPlan({ items, repoFull, issues, labels: config.labels, parkedLabels: repoConfig.parking?.labels || [] });
+    const body = { repo: repoFull, at: new Date().toISOString(), ...plan };
+    groundworkCache = { at: Date.now(), repo: repoFull, body };
+    return c.json(body);
   });
 
   // The Blocked screen: blocked runs plus issues only labelled factory:blocked on GitHub (cached 1 minute).

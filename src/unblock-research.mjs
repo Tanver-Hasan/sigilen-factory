@@ -41,7 +41,8 @@ export function selectUnblockCandidates({ items = [], repoFull, live = new Set()
     .filter((it) => !live.has(it.issueNumber))
     .filter((it) => it.unblock?.key !== blockKey(it.reason))
     .filter((it) => (it.unblock?.moves || 0) < max)
-    .sort((a, b) => String(a.updatedAt || "").localeCompare(String(b.updatedAt || "")));
+    // A blocked issue that other issues wait for goes first: unblocking it moves a whole chain.
+    .sort((a, b) => (b.holdsUp?.length || 0) - (a.holdsUp?.length || 0) || String(a.updatedAt || "").localeCompare(String(b.updatedAt || "")));
 }
 
 let cachedBuildId = null;

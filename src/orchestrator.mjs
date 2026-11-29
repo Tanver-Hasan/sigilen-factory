@@ -2,6 +2,7 @@ import { bestImplementerForPackages, classifyBlock } from "./evals.mjs";
 import os from "node:os";
 import { ensureWarmWorktrees } from "./worktree.mjs";
 import { failureSummary, recordFailure, shouldStop } from "./fingerprints.mjs";
+import { groundworkActions, groundworkPlan } from "./groundwork.mjs";
 import { parkedLabelsFor } from "./parking.mjs";
 import { checkpointRef, deleteCheckpoint, restoreCheckpoint, saveCheckpoint } from "./checkpoint.mjs";
 import { LEASE_HOLDER } from "./state.mjs";
@@ -2743,6 +2744,10 @@ export async function tendWaitingIssues({ config, repoConfig, state, logger = nu
   // A failed deploy waits on its fix issue in the same way: that issue must be in the queue.
   const deployFixes = (state.listItems?.() || []).filter((it) => it.repo === repoFull && it.stage === "deploy_failed" && it.deployFixIssueNumber).map((it) => Number(it.deployFixIssueNumber));
   const queued = await queuePrerequisites({ config, repoConfig, numbers: [...deployFixes, ...numbers.filter((n) => !waitingSet.has(n))], log: logger, fetchIssue, editLabels, limit: 30 });
+  const groundwork = await tendGroundwork({ config, repoConfig, state, logger, fetchIssue, numbers }).catch((err) => {
+    logger?.warn?.("groundwork_failed", { error: err instanceof Error ? err.message : String(err) });
+    return null;
+  });
   const cycles = findDependencyCycles(waiting, repoFull);
   for (const cycle of cycles) {
     recordPapercuts(config.runtime.stateFile, { repo: repoFull, issue: cycle[0], role: "scheduler", papercuts: [{ kind: "other", detail: `Dependency cycle: issues ${cycle.map((n) => `#${n}`).join(" -> ")} wait on each other and will never start`, suggestion: "Remove one Depends on line so one of them can be built first" }] });
@@ -2753,7 +2758,57 @@ export async function tendWaitingIssues({ config, repoConfig, state, logger = nu
   for (const s of systemic.slice(0, 3)) {
     recordPapercuts(config.runtime.stateFile, { repo: repoFull, issue: s.issues[0], role: "monitor", papercuts: [{ kind: "flaky_setup", detail: `The same failure stopped issues ${s.issues.map((n) => `#${n}`).join(", ")}: ${s.sample.slice(0, 200)}`, suggestion: "Fix the cause once (the default branch, a dependency or the worker image); the issues are not at fault" }] });
   }
-  return { queued, cycles, systemic };
+  return { queued, cycles, systemic, groundwork };
+}
+
+/**
+ * Follow every waiting chain to the work that holds it up and act on what will not move by itself:
+ * - an epic (or an issue that does not exist) cannot be waited for: it is taken out of the waiting issue's list;
+ * - a prerequisite that waits for the owner is said so once, on that prerequisite, with the issues behind it;
+ * - a blocked prerequisite is marked with the issues it holds up, so the research agent takes it first.
+ * Queueing an idle prerequisite is done by queuePrerequisites. Nothing here rejects the waiting issue.
+ */
+export async function tendGroundwork({ config, repoConfig, state, logger = null, fetchIssue = fetchSingleIssue, numbers = [], comment = commentOnIssue, editBody = editIssueBody, fetchForUpdate = fetchIssueForUpdate }) {
+  const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+  const items = (state.listItems?.() || []).filter((it) => it.repo === repoFull);
+  const all = new Set(numbers);
+  for (const it of items) if (it.stage === "waiting_dependency") for (const d of it.waitingOn || []) all.add(Number(d));
+  const issues = new Map();
+  for (const n of [...all].filter(Boolean).slice(0, 60)) {
+    const found = await Promise.resolve(fetchIssue(repoConfig.owner, repoConfig.name, n)).catch(() => null);
+    if (found) issues.set(n, found);
+  }
+  const plan = groundworkPlan({ items, repoFull, issues, labels: config.labels, parkedLabels: repoConfig.parking?.labels || [] });
+  const acted = [];
+  for (const a of groundworkActions(plan)) {
+    const list = a.holdsUp.map((n) => `#${n}`).join(", ");
+    if (a.action === "drop_epic") {
+      // Only drop what GitHub positively says is an epic; an issue that could not be read is left for the next pass.
+      if (!issues.has(a.issue)) continue;
+      for (const it of items.filter((x) => x.stage === "waiting_dependency" && (x.waitingOn || []).map(Number).includes(a.issue))) {
+        const rest = (it.waitingOn || []).map(Number).filter((d) => d !== a.issue);
+        const current = await Promise.resolve(fetchForUpdate(repoConfig.owner, repoConfig.name, it.issueNumber)).catch(() => null);
+        if (current) await Promise.resolve(editBody(repoConfig.owner, repoConfig.name, it.issueNumber, withDependencies(current.body, rest))).catch(() => {});
+        state.upsertItem(repoFull, it.issueNumber, rest.length ? { waitingOn: rest } : { waitingOn: [], stage: "queued", reason: "" });
+        await comment(repoConfig.owner, repoConfig.name, it.issueNumber, `### No longer waiting for #${a.issue}\n\n#${a.issue} is an epic: a group of issues, not one change that lands. Nothing can wait for it, so it was taken out of this issue's prerequisites${rest.length ? `; it still waits for ${rest.map((n) => `#${n}`).join(", ")}` : " and the issue is back in the queue"}.`).catch(() => {});
+      }
+      acted.push(a);
+    } else if (a.action === "ask_owner") {
+      const item = state.getItem(repoFull, a.issue) || {};
+      const key = a.holdsUp.join(",");
+      if (item.holdsUpAsked === key) continue;
+      state.upsertItem(repoFull, a.issue, { repo: repoFull, issueNumber: a.issue, holdsUp: a.holdsUp, holdsUpAsked: key, title: item.title || issues.get(a.issue)?.title || "" });
+      await comment(repoConfig.owner, repoConfig.name, a.issue, `### ${a.holdsUp.length} issue${a.holdsUp.length === 1 ? " is" : "s are"} waiting for this one\n\n${list} cannot start until this issue is built, and this issue waits for your decision. Approve it to let the chain move, or remove it from their prerequisites.`).catch(() => {});
+      await sendFactoryAlert({ event: "groundwork_needs_owner", title: `#${a.issue} holds up ${a.holdsUp.length} issue(s) and waits for your decision`, detail: list }).catch(() => {});
+      acted.push(a);
+    } else if (a.action === "research_first") {
+      const item = state.getItem(repoFull, a.issue);
+      if (item && JSON.stringify(item.holdsUp || []) !== JSON.stringify(a.holdsUp)) state.upsertItem(repoFull, a.issue, { holdsUp: a.holdsUp });
+      acted.push(a);
+    }
+  }
+  if (acted.length) logger?.info?.("groundwork_tended", { acted: acted.map((a) => ({ issue: a.issue, action: a.action, holdsUp: a.holdsUp.length })) });
+  return { roots: plan.roots.length, waiting: plan.waiting.length, counts: plan.counts, acted };
 }
 
 /**

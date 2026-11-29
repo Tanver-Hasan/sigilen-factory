@@ -1,3 +1,4 @@
+import { heldUpBy } from "./groundwork.mjs";
 const PRIORITY_ORDER = new Map([
   ["priority:P0", 0],
   ["priority:P1", 1],
@@ -203,16 +204,13 @@ export function planBacklog({
 
   // Work that unblocks waiting issues goes first, at the priority (and phase) of the most urgent
   // issue waiting on it, so a prerequisite is built before the issues that need it.
-  const inherited = new Map();
-  for (const w of skipped) {
-    if (w.reason !== "waiting_on_dependencies") continue;
-    const pr = getPriorityRank(w.issue.labels ?? []);
-    const ph = getPhaseRank(w.issue.labels ?? []);
-    for (const dep of w.openDeps || []) {
-      const cur = inherited.get(dep) || { priorityRank: Infinity, phaseRank: Infinity, count: 0 };
-      inherited.set(dep, { priorityRank: Math.min(cur.priorityRank, pr), phaseRank: Math.min(cur.phaseRank, ph), count: cur.count + 1 });
-    }
-  }
+  // The whole chain counts: an issue that holds up one issue which holds up eight others holds up nine, and takes
+  // the priority of the most urgent of them. Only the direct dependents used to be counted.
+  const inherited = heldUpBy(
+    skipped
+      .filter((w) => w.reason === "waiting_on_dependencies")
+      .map((w) => ({ number: w.issue.number, openDeps: w.openDeps || [], priorityRank: getPriorityRank(w.issue.labels ?? []), phaseRank: getPhaseRank(w.issue.labels ?? []) }))
+  );
   for (const e of eligible) {
     const inh = inherited.get(e.issue.number);
     e.unblocks = inh?.count || 0;
@@ -222,7 +220,11 @@ export function planBacklog({
     }
   }
 
+  // Groundwork is its own lane at the front of the queue: anything other issues are waiting for is built before
+  // work nothing waits for (FACTORY_GROUNDWORK_FIRST=false returns to phase and priority alone).
+  const groundworkFirst = process.env.FACTORY_GROUNDWORK_FIRST !== "false";
   eligible.sort((a, b) => {
+    if (groundworkFirst && (a.unblocks > 0) !== (b.unblocks > 0)) return a.unblocks > 0 ? -1 : 1;
     if (a.phaseRank !== b.phaseRank) return a.phaseRank - b.phaseRank;
     if (a.priorityRank !== b.priorityRank) return a.priorityRank - b.priorityRank;
     if (a.unblocks !== b.unblocks) return b.unblocks - a.unblocks;
