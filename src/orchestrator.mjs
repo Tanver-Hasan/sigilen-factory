@@ -55,6 +55,7 @@ import {
   runGateA,
   runGateB,
   semgrepRuleSummary,
+  revertProtectedGuides,
 } from "./gates.mjs";
 import {
   createIssue,
@@ -1190,6 +1191,9 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
 
         if (gateA.passed) {
           gateAPassed = true;
+          // Gate A can change the tree itself (it puts protected and forbidden files back to the default branch,
+          // and applies formatter fixes): the review and the security scan must read the tree as it is now.
+          diffSummary = await getDiffSummary(wt.worktreePath, repoConfig.defaultBranch).catch(() => diffSummary);
           break;
         }
 
@@ -1377,6 +1381,11 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
           currentStep: `Gate B (${config.runtime.verifierDriver}) verifying diff — cycle ${verifyCycle}`,
         });
         gateBCyclesUsed = verifyCycle;
+        // A resumed issue can arrive here without Gate A having run in this process: protected guide edits are put
+        // back now too, or the Security Gate inside the review blocks a change whose code is correct.
+        if ((await revertProtectedGuides({ worktreePath: wt.worktreePath, repoConfig, issue, changedFiles: diffSummary?.changedFiles || [], logger: log }).catch(() => [])).length > 0) {
+          diffSummary = await getDiffSummary(wt.worktreePath, repoConfig.defaultBranch).catch(() => diffSummary);
+        }
         gateB = await runGateB({
           config,
           repoConfig,

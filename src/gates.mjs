@@ -307,6 +307,15 @@ export async function runGateA({
       gateIntegrity.ok = true;
     }
   }
+  // Agent guide files (AGENTS.md, CLAUDE.md, .mcp.json) are protected the same way: the Security Gate rejects a
+  // change to them on an issue without the ci, tooling or security-config label. Telling the agents so was not
+  // enough: on #1130 a rework edited two package guides, the Security Gate blocked the change, and the issue
+  // stopped "after 2 cycles" with correct code. The edits are put back to the default branch here, before any
+  // check runs, and listed so they can be made in a change that is allowed to carry them.
+  {
+    const reverted = await revertProtectedGuides({ worktreePath, repoConfig, issue, changedFiles, logger });
+    if (reverted.length > 0) changedFiles = changedFiles.filter((f) => !reverted.includes(f));
+  }
   if (!gateIntegrity.ok) {
     return {
       passed: false,
@@ -706,6 +715,41 @@ export function formatGateASummary(gateA) {
  * cycle after cycle for different reasons.
  * @param {any} verdict the earlier FAIL verdict ({ summary, defects })
  */
+/**
+ * Changed files that are agent guides or agent configuration, on an issue that is not allowed to change them.
+ * @param {{ changedFiles?: string[], issueLabels?: string[] }} input
+ */
+export function protectedGuideEdits({ changedFiles = [], issueLabels = [] }) {
+  const labels = new Set(issueLabels || []);
+  if (labels.has("ci") || labels.has("tooling") || labels.has("security-config")) return [];
+  return (changedFiles || []).filter((f) => ["AGENTS.md", "CLAUDE.md", ".mcp.json"].includes(String(f).split("/").pop()));
+}
+
+/**
+ * Put protected guide edits back to the default branch (see protectedGuideEdits). Returns the files that were
+ * put back. Used before the checks and again before the review, because a resumed issue can skip the checks.
+ * @param {{ worktreePath?: string, repoConfig: any, issue: any, changedFiles?: string[], logger?: any, run?: typeof runCmd }} input
+ */
+export async function revertProtectedGuides({ worktreePath, repoConfig, issue, changedFiles = [], logger = null, run = runCmd }) {
+  if (process.env.FACTORY_REVERT_FORBIDDEN === "false" || !worktreePath) return [];
+  const guides = protectedGuideEdits({ changedFiles, issueLabels: issue?.labels });
+  if (guides.length === 0) return [];
+  const base = `origin/${repoConfig?.defaultBranch || "main"}`;
+  const reverted = [];
+  for (const f of guides) {
+    const onMain = await run("git", ["-C", worktreePath, "cat-file", "-e", `${base}:${f}`]);
+    const res = onMain.code === 0
+      ? await run("git", ["-C", worktreePath, "checkout", base, "--", f])
+      : await run("git", ["-C", worktreePath, "rm", "-q", "-f", "--cached", "--ignore-unmatch", "--", f]).then(() => {
+          fs.rmSync(path.join(worktreePath, f), { force: true });
+          return { code: 0 };
+        });
+    if (res.code === 0) reverted.push(f);
+  }
+  if (reverted.length > 0) logger?.warn?.("protected_guides_reverted", { issue: issue?.number, files: reverted });
+  return reverted;
+}
+
 export function previousReviewSection(verdict) {
   const defects = Array.isArray(verdict?.defects) ? verdict.defects : [];
   if (defects.length === 0) return "";

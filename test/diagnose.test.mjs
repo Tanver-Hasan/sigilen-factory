@@ -99,3 +99,10 @@ test("why a queued issue was not started is written to its event log once per re
   recordNotStarted({ state, repoFull: "o/r", skipped: [{ ...skipped[0], openDeps: [21] }], queuedLabel: "factory:queued", seen });
   assert.equal(events.length, 3, "a changed reason is");
 });
+
+test("an interrupted issue with every slot in use is waiting for a slot, not stuck", () => {
+  const item = { issueNumber: 1039, stage: "implementing", updatedAt: at(120) };
+  const full = d({ item, slots: { used: 3, max: 3 } });
+  assert.deepEqual([full.state, full.waitingFor], ["waiting", "a free slot (3 of 3 in use)"]);
+  assert.equal(d({ item, slots: { used: 1, max: 3 } }).state, "stuck", "with a slot free and nothing running for two hours it is stuck");
+});

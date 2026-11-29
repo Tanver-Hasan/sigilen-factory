@@ -107,6 +107,9 @@ export function diagnoseIssue({ item, events = [], live = {}, drivers = {}, grou
 
   if (CODING.has(stage)) {
     // A coding stage with nothing running: left behind by a restart or a step that threw.
+    // Every build slot is in use: it is simply next in line, however long it has been quiet.
+    const full = slots && slots.used >= slots.max;
+    if (full) return out("waiting", `Recorded as ${stage.replace(/_/g, " ")}; its run was interrupted and it waits for a build slot to continue.`, `a free slot (${slots.used} of ${slots.max} in use)`, "Resumed from its saved work when a slot is free.");
     const lost = idleMin !== null && idleMin >= quietMin;
     return out(lost ? "stuck" : "waiting", `Recorded as ${stage.replace(/_/g, " ")}, but nothing is running for it${idleMin !== null ? ` (last activity ${ago(idleMin)})` : ""}.`, "the next pass to resume it", !claimsOn ? "Claims are switched off: nothing resumes until they are on." : cooling.length && cooling.length >= Object.keys(drivers).length ? "Every agent CLI is cooling down." : "Resumed from its saved work on the next pass, when a slot is free.");
   }

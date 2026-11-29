@@ -92,3 +92,47 @@ test("a job that ran twice on one commit counts once, by its latest run", async 
   assert.equal(latestCheckRuns([{ id: 1, name: "x", conclusion: "success", started_at: "2026-11-28T10:00:00Z" }, { id: 2, name: "x", conclusion: "failure", started_at: "2026-11-28T11:00:00Z" }])[0].conclusion, "failure");
   assert.deepEqual(latestCheckRuns([]), []);
 });
+
+test("guide edits are found on an issue that may not carry them, and left alone on one that may", async () => {
+  const { protectedGuideEdits } = await import("../src/gates.mjs");
+  const changed = ["packages/server/AGENTS.md", "packages/control-plane/AGENTS.md", "packages/server/src/a.ts", "CLAUDE.md", "docs/AGENTS-notes.md"];
+  assert.deepEqual(protectedGuideEdits({ changedFiles: changed, issueLabels: ["priority:P1", "security"] }), ["packages/server/AGENTS.md", "packages/control-plane/AGENTS.md", "CLAUDE.md"]);
+  assert.deepEqual(protectedGuideEdits({ changedFiles: changed, issueLabels: ["tooling"] }), []);
+  assert.deepEqual(protectedGuideEdits({ changedFiles: ["src/a.ts"], issueLabels: [] }), []);
+});
+
+test("protected guide edits are put back to the default branch, in a real repository", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const { revertProtectedGuides } = await import("../src/gates.mjs");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "vf-guides-"));
+  const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd, stdio: "pipe" }).toString();
+  try {
+    const origin = path.join(root, "origin");
+    const work = path.join(root, "work");
+    fs.mkdirSync(path.join(origin, "packages", "server"), { recursive: true });
+    git(origin, "init", "-q", "-b", "main");
+    fs.writeFileSync(path.join(origin, "packages", "server", "AGENTS.md"), "old guide\n");
+    fs.writeFileSync(path.join(origin, "a.ts"), "export const a = 1;\n");
+    git(origin, "add", "-A");
+    git(origin, "commit", "-q", "-m", "base");
+    git(root, "clone", "-q", origin, work);
+    git(work, "checkout", "-q", "-b", "factory/issue-1");
+    fs.writeFileSync(path.join(work, "packages", "server", "AGENTS.md"), "guide rewritten by the fixer\n");
+    fs.writeFileSync(path.join(work, "CLAUDE.md"), "a new agent file\n");
+    fs.writeFileSync(path.join(work, "a.ts"), "export const a = 2;\n");
+    git(work, "add", "-A");
+    git(work, "commit", "-q", "-m", "change");
+    const changed = ["packages/server/AGENTS.md", "CLAUDE.md", "a.ts"];
+    const reverted = await revertProtectedGuides({ worktreePath: work, repoConfig: { defaultBranch: "main" }, issue: { number: 1, labels: ["security"] }, changedFiles: changed });
+    assert.deepEqual(reverted.sort(), ["CLAUDE.md", "packages/server/AGENTS.md"]);
+    assert.equal(fs.readFileSync(path.join(work, "packages", "server", "AGENTS.md"), "utf8"), "old guide\n");
+    assert.equal(fs.existsSync(path.join(work, "CLAUDE.md")), false, "a guide that does not exist on the default branch is removed");
+    assert.equal(fs.readFileSync(path.join(work, "a.ts"), "utf8"), "export const a = 2;\n", "the code change is untouched");
+    assert.deepEqual(await revertProtectedGuides({ worktreePath: work, repoConfig: { defaultBranch: "main" }, issue: { number: 1, labels: ["tooling"] }, changedFiles: changed }), []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
