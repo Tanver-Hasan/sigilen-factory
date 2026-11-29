@@ -46,7 +46,7 @@ import { computeLeadTimeStats } from "./lead-time.mjs";
 import { regressionReport } from "./regression-suite.mjs";
 import { validateDeployedService } from "./deploy-check.mjs";
 import { earliestImplementerReadyAt, invokeAgent, probeDrivers, selectDistributedDrivers } from "./drivers/index.mjs";
-import { cleanupOrphanWorkerContainers } from "./drivers/sandbox.mjs";
+import { cleanupOrphanWorkerContainers, getSandboxConcurrencyStats } from "./drivers/sandbox.mjs";
 import { createQuotaReopenScheduler } from "./drivers/quota-reopen.mjs";
 import { laterQuotaReset } from "./drivers/quota-reset.mjs";
 import {
@@ -55,7 +55,7 @@ import {
   startDriverOAuthLogin,
   submitDriverOAuthCode,
 } from "./drivers/oauth-login.mjs";
-import { finishIssuePipeline, getLiveAgentsSnapshot, syncPipelinesWithTrackedItems } from "./drivers/stream-tracker.mjs";
+import { drainLoad, finishIssuePipeline, getLiveAgentsSnapshot, syncPipelinesWithTrackedItems, usedBuildSlots } from "./drivers/stream-tracker.mjs";
 import { closeIssue, closePullRequest, commentOnIssue, editIssueLabels, fetchOpenEpics } from "./github.mjs";
 import { LessonsAndEvalsStore } from "./lessons.mjs";
 import { rulesSummary } from "./project-rules.mjs";
@@ -476,6 +476,14 @@ type ActiveRun = {
 };
 
 const activeRuns: ActiveRun[] = [];
+/** Build slots in use: the run list or the live coding pipelines, whichever is larger. */
+const pipelineStage = (p: { repo?: string; issueNumber?: number }) => (p?.repo && p?.issueNumber ? (getSharedStateStore().getItem(p.repo, p.issueNumber)?.stage as string | undefined) : undefined);
+const busySlots = () => usedBuildSlots({ activeRuns: activeRuns.length, pipelines: getLiveAgentsSnapshot().pipelines, stageOf: pipelineStage });
+/** Everything a redeploy would cut off: build slots, running agent CLIs, running check containers. */
+const drainNow = () => {
+  const snap = getLiveAgentsSnapshot();
+  return drainLoad({ activeRuns: activeRuns.length, pipelines: snap.pipelines, workers: snap.workers.length, containers: getSandboxConcurrencyStats().active, stageOf: pipelineStage });
+};
 function isIssueAlreadyRunning(repoFull: string, issueNumber: number): boolean {
   if (activeRuns.some((r) => r.repo === repoFull && r.issueNumber === issueNumber)) {
     return true;
@@ -583,7 +591,7 @@ function scheduleImmediateSlotRefill(reason: string, { force = false }: { force?
         process.env.FACTORY_WAIT_FOR_PR_DEPLOY === "true"
           ? (getLiveAgentsSnapshot().pipelines || []).filter((p) => p.phase === "awaiting_deploy").length
           : 0;
-      const freeSlots = Math.max(0, maxSlots - activeRuns.length - reservedForDeploy);
+      const freeSlots = Math.max(0, maxSlots - busySlots() - reservedForDeploy);
       if (freeSlots <= 0) return;
 
       // No healthy implementer: do not start a pass that would only claim→pause→refill.
@@ -1161,7 +1169,7 @@ app.post("/api/drivers/cooldown/clear", async (c) => {
 app.post("/api/run", async (c) => {
   const config = loadConfig();
   const maxSlots = config.runtime.concurrency || 2;
-  if (activeRuns.length >= maxSlots) {
+  if (busySlots() >= maxSlots) {
     return c.json({ error: `All ${maxSlots} parallel slots are busy`, activeRuns }, 409);
   }
   const body = (await c.req.json().catch(() => ({}))) as {
@@ -1359,7 +1367,7 @@ async function submitOwnerApproval({
 
   const maxSlots = config.runtime.concurrency || 2;
   let runStarted = false;
-  if (triggerRun && activeRuns.length < maxSlots && !isIssueAlreadyRunning(repoFull, issueNumber) && reserveGlobalIssueClaim(repoFull, issueNumber)) {
+  if (triggerRun && busySlots() < maxSlots && !isIssueAlreadyRunning(repoFull, issueNumber) && reserveGlobalIssueClaim(repoFull, issueNumber)) {
     const focus = getFocusTarget();
     const runEntry: ActiveRun = {
       id: `appr-${Date.now().toString(36)}`,
@@ -1411,7 +1419,7 @@ async function submitOwnerApproval({
 async function refillAfterDeploy(repoKey: string) {
   const config = loadConfig();
   const maxSlots = config.runtime.concurrency || 2;
-  const freeSlots = Math.max(0, maxSlots - activeRuns.length);
+  const freeSlots = Math.max(0, maxSlots - busySlots());
   if (freeSlots <= 0) {
     logger.info("deploy_refill_slots_full", { repo: repoKey, maxSlots });
     return;
@@ -1540,7 +1548,7 @@ app.post("/api/issues/:number/resume", async (c) => {
   try {
     const config = loadConfig();
     const maxSlots = config.runtime.concurrency || 2;
-    if (activeRuns.length >= maxSlots) {
+    if (busySlots() >= maxSlots) {
       return c.json({ error: `All ${maxSlots} parallel slots are currently busy` }, 409);
     }
 
@@ -1677,7 +1685,7 @@ app.post("/api/issues/:number/close", async (c) => {
 
     let runStarted = false;
     const maxSlots = config.runtime.concurrency || 2;
-    if (body.runNext && activeRuns.length < maxSlots) {
+    if (body.runNext && busySlots() < maxSlots) {
       const runEntry: ActiveRun = {
         id: `run-${Date.now().toString(36)}`,
         kind: "pass",
@@ -3392,11 +3400,13 @@ process.on("uncaughtException", (err) => {
 // unsupervised, then exit within the platform's stop grace period. State is already durable.
 // Drain before a redeploy (npm run redeploy): stop claiming new work and report how many agents are still running, so
 // the image is only replaced once they have finished (a redeploy then never kills an agent mid-turn).
-app.get("/api/drain", (c) => c.json({ claimsOn: isOn(loadConfig().runtime.stateFile, "claims"), activeAgents: activeRuns.length }));
+// The count covers work the run list does not show: steps the workflow engine resumed after a restart, and agents
+// inside durable PR Pilot steps. Counting only the run list reported 0 for those and they were killed mid-turn.
+app.get("/api/drain", (c) => c.json({ claimsOn: isOn(loadConfig().runtime.stateFile, "claims"), activeAgents: drainNow() }));
 app.post("/api/drain", (c) => {
   setSwitch(loadConfig().runtime.stateFile, "claims", false);
-  logger.warn("factory_draining", { activeAgents: activeRuns.length });
-  return c.json({ draining: true, activeAgents: activeRuns.length });
+  logger.warn("factory_draining", { activeAgents: drainNow() });
+  return c.json({ draining: true, activeAgents: drainNow() });
 });
 
 // Flue's server entry has its own SIGTERM handler that exits as soon as Flue has stopped. Any exit during shutdown
@@ -3498,7 +3508,7 @@ if (process.env.FACTORY_AUTO_PROBE !== "false") {
           if (lateCleared > 0) logger.info("orphan_issue_leases_cleared", { count: lateCleared });
           const clearedLeases = bootClearedLeases + lateCleared;
           const maxSlots = config.runtime.concurrency || 2;
-          const freeSlots = Math.max(0, maxSlots - activeRuns.length);
+          const freeSlots = Math.max(0, maxSlots - busySlots());
           // Issues owned by a durable run are resumed by the engine (it re-delivers the interrupted step); only when the
           // engine could not start are they resumed directly here. After orphan leases are cleared the prior durable
           // run is gone — drop the flag so boot resume can fill coding slots again.

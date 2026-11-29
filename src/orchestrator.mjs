@@ -898,13 +898,23 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
           state.upsertItem(repoFull, issue.number, { branch: wt.branch, worktreePath: wt.worktreePath });
         }
       } else {
+        const fullPrompt = restoredNote ? `${implPrompt}\n\n${restoredNote}` : implPrompt;
+        const cutOff = interruptedImplementerSession(state.getItem(repoFull, issue.number));
+        if (cutOff) log.info("implementer_session_resumed", { session: cutOff.id, startedAt: cutOff.at });
         implRes = await invokeAgent({
           config: routeImplementerByEvidence({ config, state, repoFull, tier, log }),
           state,
           logger: log,
           role: "implementer",
           tier,
-          prompt: restoredNote ? `${implPrompt}\n\n${restoredNote}` : implPrompt,
+          // The session already holds the task and everything it read. Another CLI, or a session that is gone,
+          // gets the full task instead (freshPrompt).
+          prompt: cutOff ? RESUME_AFTER_INTERRUPT : fullPrompt,
+          freshPrompt: fullPrompt,
+          resumeSessionId: cutOff?.id || null,
+          onSessionId: ({ id, driver }) => {
+            if (driver === "claude") state.upsertItem(repoFull, issue.number, { implSession: { id, driver, at: new Date().toISOString() } });
+          },
           expectJson: true,
           worktreePath: wt.worktreePath,
           baseRepoPath: wt.basePath,
@@ -923,6 +933,9 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
         // Fixers resume this session (`claude --resume`) instead of re-reading the repo cold.
         state.upsertItem(repoFull, issue.number, { claudeSessionId: implRes.sessionId });
       }
+      // The run returned (finished, failed or paused): nothing is cut off any more. Only a process that died
+      // mid-run leaves this set, and that is what the next attempt resumes.
+      if (state.getItem(repoFull, issue.number)?.implSession) state.upsertItem(repoFull, issue.number, { implSession: null });
 
       if (implRes.driver) {
         state.upsertItem(repoFull, issue.number, {
@@ -2786,6 +2799,25 @@ export async function stopRepeatingPipelineError({ config, repoConfig, state, is
   logger?.warn?.("pipeline_error_repeating_blocked", { issue: issueNumber, repeats: seen.repeats });
   await block(config, repoConfig, issueNumber, state, `The factory's own pipeline failed ${seen.repeats} times with the same error before any check ran:\n\n> ${text.slice(0, 600)}\n\nThis is a factory problem, not a problem in the change.`);
   return { counted: true, repeats: seen.repeats, blocked: true };
+}
+
+const RESUME_AFTER_INTERRUPT =
+  "The factory restarted while you were working, so your run was cut off; this is the same session continuing. First run `git status` and `git diff` to see which of your edits are in the worktree (the last few may be missing), then carry on with the task from where you stopped, without redoing finished steps. Every instruction from the original task still applies, including the required final answer format.";
+
+/**
+ * The implementer session a dead process left behind, if it is recent enough to continue (FACTORY_RESUME_SESSION_HOURS,
+ * default 24). A cold restart re-read the repository and knew nothing of the partial work.
+ * @param {any} item
+ * @param {number} [now]
+ */
+export function interruptedImplementerSession(item, now = Date.now()) {
+  const s = item?.implSession;
+  if (!s?.id || s.driver !== "claude" || item?.implCompleted) return null;
+  if (process.env.FACTORY_RESUME_INTERRUPTED_SESSION === "false") return null;
+  const hours = Number(process.env.FACTORY_RESUME_SESSION_HOURS) || 24;
+  const at = Date.parse(s.at || "");
+  if (!Number.isFinite(at) || now - at > hours * 3_600_000) return null;
+  return { id: String(s.id), at: s.at };
 }
 
 const DEPENDENCY_PHRASE =/\b(requires?|depends? on|blocked (?:on|by)|prerequisite|needs? #|not (?:yet )?(?:implemented|merged|on (?:origin\/)?main|in (?:origin\/)?main)|cannot be implemented|does not exist (?:yet|on main))\b/i;

@@ -21,7 +21,11 @@ export function getSandboxConcurrencyStats() {
   return { active: activeHeavyContainers, queued: heavyContainerWaiters.length, limit };
 }
 
-export async function acquireSandboxSlot(limitOverride = null) {
+/**
+ * @param {number | null} [limitOverride]
+ * @param {AbortSignal | null} [signal] when it aborts while this call is still queued, the call leaves the queue
+ */
+export async function acquireSandboxSlot(limitOverride = null, signal = null) {
   const limit =
     Number.isInteger(limitOverride) && limitOverride > 0
       ? limitOverride
@@ -31,7 +35,24 @@ export async function acquireSandboxSlot(limitOverride = null) {
   } else {
     // The releasing holder hands its slot straight to the next waiter (see releaseSandboxSlot),
     // so a concurrent caller can never slip in between and exceed the limit.
-    await new Promise((resolve) => heavyContainerWaiters.push(resolve));
+    const got = await new Promise((resolve) => {
+      const waiter = () => {
+        signal?.removeEventListener?.("abort", onAbort);
+        resolve(true);
+      };
+      const onAbort = () => {
+        const at = heavyContainerWaiters.indexOf(waiter);
+        // Still queued: leave without a slot. Already handed one: keep it, the caller releases it as usual.
+        if (at >= 0) {
+          heavyContainerWaiters.splice(at, 1);
+          resolve(false);
+        }
+      };
+      heavyContainerWaiters.push(waiter);
+      if (signal?.aborted) onAbort();
+      else signal?.addEventListener?.("abort", onAbort, { once: true });
+    });
+    if (!got) return () => {};
   }
   let released = false;
   return () => {
@@ -237,6 +258,7 @@ export async function runInSandbox({
   onStdoutLine = null,
   signal = null,
   survivable = null,
+  onSlotAcquired = null,
 }) {
   await ensureAwsMcpAccessToken();
   if (runtime.executionMode === "sbx") {
@@ -428,7 +450,8 @@ export async function runInSandbox({
   }
 
   const isLightProbe = timeoutMs > 0 && timeoutMs <= 60_000 && readOnly && !shellCmd;
-  const releaseSlot = isLightProbe ? () => {} : await acquireSandboxSlot();
+  const releaseSlot = isLightProbe ? () => {} : await acquireSandboxSlot(null, signal);
+  if (!signal?.aborted) onSlotAcquired?.();
   if (signal?.aborted) {
     releaseSlot();
     signal.removeEventListener?.("abort", onAbort);

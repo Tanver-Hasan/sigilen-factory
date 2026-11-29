@@ -36,6 +36,32 @@ export function getLiveAgentsSnapshot() {
   };
 }
 
+/**
+ * Build slots in use. A pass that runs several issues is one entry in the server's run list, and a step the
+ * workflow engine resumed after a restart is not in that list at all, so the list alone under-counts: the next
+ * trigger then started more work than there are slots. Pipelines still writing or checking code are counted here;
+ * the larger of the two numbers is used.
+ * A card whose issue is already at the pull request stage or finished (per `stageOf`) is never counted, whatever its
+ * phase says: PR Pilot re-runs the gates on such a card, and a phase left at "gate_a" must not hold a slot for good.
+ * @param {{ activeRuns?: number, pipelines?: any[], stageOf?: ((p: any) => string | undefined) | null }} input
+ */
+export function usedBuildSlots({ activeRuns = 0, pipelines = [], stageOf = null } = {}) {
+  const coding = pipelines.filter((p) => {
+    if (POST_PR_PHASES.has(String(p?.phase || "")) || p?.phase === "pr_gate_b") return false;
+    const stage = stageOf ? stageOf(p) : undefined;
+    return !(stage && (PIPELINE_HOLD_STAGES.has(stage) || PIPELINE_RELEASE_STAGES.has(stage)));
+  }).length;
+  return Math.max(Number(activeRuns) || 0, coding);
+}
+
+/**
+ * What a redeploy has to wait for: anything that would be cut off mid-turn.
+ * @param {{ activeRuns?: number, pipelines?: any[], workers?: number, containers?: number, stageOf?: ((p: any) => string | undefined) | null }} input
+ */
+export function drainLoad({ activeRuns = 0, pipelines = [], workers = 0, containers = 0, stageOf = null } = {}) {
+  return Math.max(usedBuildSlots({ activeRuns, pipelines, stageOf }), Number(workers) || 0, Number(containers) || 0);
+}
+
 export function startIssuePipeline({ repo, issueNumber, title, tier }) {
   const key = `${repo}#${issueNumber}`;
   const existing = activePipelines.get(key);

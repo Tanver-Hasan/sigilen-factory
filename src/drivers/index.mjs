@@ -420,8 +420,9 @@ async function invokeAgentInner(params) {
     const model = config.runtime.models[driverName]?.[tier] ?? null;
     const useStreamJson = sandboxRunner === runInSandbox;
     const resumeForDriver = driverName === "claude" ? resumeSessionId : null;
+    const taskPrompt = resumeForDriver ? prompt : (params.freshPrompt ?? prompt);
     const inv = buildDriverInvocation(driverName, {
-      prompt: continuationNote ? `${prompt}\n\n${continuationNote}` : prompt,
+      prompt: continuationNote ? `${taskPrompt}\n\n${continuationNote}` : taskPrompt,
       model,
       readOnly,
       allowGithubCli,
@@ -468,6 +469,10 @@ async function invokeAgentInner(params) {
     let stopReason = "";
     let lastProgressAt = Date.now();
     let lastTreeSig = "";
+    // Until the worker container has a slot the agent has not started: time spent queued is not silence. An agent
+    // that waited more than ten minutes for a slot used to be stopped as "silent" and failed over.
+    let waitingForSlot = sandboxRunner === runInSandbox;
+    let sessionReported = false;
     const seenSignals = new Set();
     const noteProgressLine = (line) => {
       if (/"type"\s*:\s*"thinking"/.test(line)) return;
@@ -478,6 +483,10 @@ async function invokeAgentInner(params) {
       lastProgressAt = Date.now();
     };
     const progressTimer = setInterval(async () => {
+      if (waitingForSlot) {
+        lastProgressAt = Date.now();
+        return;
+      }
       if (!readOnly && worktreePath) {
         const st = await runGitCmd("git", ["-C", worktreePath, "status", "--porcelain"], { timeoutMs: 15_000 }).catch(() => null);
         const diff = st ? await runGitCmd("git", ["-C", worktreePath, "diff", "--shortstat"], { timeoutMs: 15_000 }).catch(() => null) : null;
@@ -533,9 +542,14 @@ async function invokeAgentInner(params) {
     const stepTimeoutMs = (ceilingMin > 0 ? ceilingMin : 24 * 60) * 60 * 1000;
 
     let result;
-    resetIdleTimer();
+    if (!waitingForSlot) resetIdleTimer();
     try {
       result = await sandboxRunner({
+        onSlotAcquired: () => {
+          waitingForSlot = false;
+          lastProgressAt = Date.now();
+          resetIdleTimer();
+        },
         runtime: config.runtime,
         worktreePath,
         baseRepoPath,
@@ -561,6 +575,17 @@ async function invokeAgentInner(params) {
                 abortController.abort();
               }
               tracker.handleLine(line);
+              if (!sessionReported && params.onSessionId) {
+                const sid = tracker.getSessionId();
+                if (sid) {
+                  sessionReported = true;
+                  try {
+                    params.onSessionId({ id: sid, driver: driverName });
+                  } catch {
+                    // reporting the session must never stop the run
+                  }
+                }
+              }
               if (capturedLines.length < 20_000) capturedLines.push(line);
             }
           : null,
@@ -654,7 +679,7 @@ async function invokeAgentInner(params) {
       logger?.warn("driver_resume_unavailable_retry_fresh", { driver: driverName, role });
       // A turn-cap continuation carries only "carry on": without its session there is no task to rerun.
       if (params.turnCapContinuesDone) return { ok: false, rateLimited: false, ...lastResult };
-      return invokeAgent({ ...params, resumeSessionId: null });
+      return invokeAgent({ ...params, resumeSessionId: null, prompt: params.freshPrompt ?? params.prompt, freshPrompt: undefined });
     }
 
     const capDone = Number(params.turnCapContinuesDone) || 0;
