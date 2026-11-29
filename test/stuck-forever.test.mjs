@@ -1,0 +1,60 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { durablyOwnedItems, ownerRunIsGone } from "../src/durable-steps.mjs";
+import { isFixedFactoryCause, stopRepeatingPipelineError } from "../src/orchestrator.mjs";
+import { isAwaitingDeployCheck } from "../src/shepherd.mjs";
+
+test("an item left in the canary stage by a process that died is looked at again", () => {
+  assert.equal(isAwaitingDeployCheck({ stage: "merged" }), true);
+  assert.equal(isAwaitingDeployCheck({ stage: "monitoring_deploy" }), true);
+  assert.equal(isAwaitingDeployCheck({ stage: "deployed" }), false);
+  assert.equal(isAwaitingDeployCheck({ stage: "pr_open" }), false);
+});
+
+test("only the factory's own opening words mark a block as a fixed factory cause, not quoted check output", () => {
+  assert.equal(isFixedFactoryCause("Every implementer CLI failed (last: claude, exit 1)."), true);
+  assert.equal(isFixedFactoryCause('Worker "claude" exited with code 124 (timed out).'), true);
+  assert.equal(isFixedFactoryCause("The claude CLI was not found in the worker image."), true);
+  const quoted = "Gate A failed (affected-test) after 3 fix retries:\n```\nError: request timed out after 5000ms\n/bin/sh: 1: wrangler: not found\n```";
+  assert.equal(isFixedFactoryCause(quoted), false, "a test log that says 'timed out' is the code's failure");
+  assert.equal(isFixedFactoryCause("Independent Verifier rejected after 2 cycles: the retry path is never timed out."), false);
+});
+
+test("a pipeline that throws the same error three times is blocked instead of retried on every pass", async () => {
+  const items = new Map();
+  const state = {
+    getItem: (_repo, n) => items.get(n),
+    upsertItem: (_repo, n, patch) => items.set(n, { ...(items.get(n) || {}), ...patch }),
+  };
+  const blocked = [];
+  const block = async (_config, _repoConfig, n, _state, detail) => blocked.push({ n, detail });
+  const input = { config: {}, repoConfig: { owner: "o", name: "r" }, state, issueNumber: 7, block };
+  const err = new Error("git worktree add failed: 'factory/issue-7' is already checked out at /data/worktrees/x");
+
+  assert.deepEqual(await stopRepeatingPipelineError({ ...input, err }), { counted: true, repeats: 1, blocked: false });
+  assert.deepEqual(await stopRepeatingPipelineError({ ...input, err }), { counted: true, repeats: 2, blocked: false });
+  assert.deepEqual(await stopRepeatingPipelineError({ ...input, err }), { counted: true, repeats: 3, blocked: true });
+  assert.equal(blocked.length, 1);
+  assert.match(blocked[0].detail, /failed 3 times with the same error[\s\S]*git worktree add failed/);
+
+  // A shutdown or a network blip says nothing about the issue and is not counted.
+  for (const text of ["The operation was aborted", "worker exited with code 143", "read ECONNRESET", "API rate limit exceeded"]) {
+    assert.deepEqual(await stopRepeatingPipelineError({ ...input, issueNumber: 8, err: new Error(text) }), { counted: false });
+  }
+  assert.equal(items.has(8), false);
+});
+
+test("an ownership mark is released only when its durable run is known to be gone", () => {
+  const repo = "o/r";
+  const items = [
+    { repo, issueNumber: 1, prNumber: 11, stage: "pr_open", durablePrPilot: true },
+    { repo, issueNumber: 2, prNumber: 12, stage: "merged", durableAfterMerge: true },
+    { repo, issueNumber: 3, prNumber: 13, stage: "monitoring_deploy", durableAfterMerge: true },
+    { repo, issueNumber: 4, prNumber: 14, stage: "pr_open" }, // not marked
+    { repo, issueNumber: 5, prNumber: 15, stage: "deployed", durableAfterMerge: true }, // finished: nothing to release
+    { repo: "o/other", issueNumber: 6, prNumber: 16, stage: "pr_open", durablePrPilot: true },
+  ];
+  assert.deepEqual(durablyOwnedItems(items, repo).map((x) => [x.item.issueNumber, x.kind]), [[1, "prPilot"], [2, "afterMerge"], [3, "afterMerge"]]);
+  for (const gone of ["none", "completed", "failed", "cancelled"]) assert.equal(ownerRunIsGone(gone), true, gone);
+  for (const alive of ["running", "pending", null, undefined]) assert.equal(ownerRunIsGone(alive), false, String(alive));
+});

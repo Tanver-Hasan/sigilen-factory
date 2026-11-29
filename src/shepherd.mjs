@@ -158,6 +158,11 @@ export function classifyDeployFailure(logText = "") {
   return { category: "code_or_config", reason: "Code, bundle size, wrangler config, or migration error" };
 }
 
+/** Items whose deploy still has to be looked at: merged, or left in the canary stage by a process that died. */
+export function isAwaitingDeployCheck(item) {
+  return item?.stage === "merged" || item?.stage === "monitoring_deploy";
+}
+
 export function evaluateDeployStatus({ mergedAt, deployRuns = [], nowMs = Date.now() }) {
   const mergedMs = mergedAt ? Date.parse(mergedAt) : 0;
   const relevant = deployRuns.filter((r) => {
@@ -1724,15 +1729,25 @@ export async function followUpAfterMerge({ config, repoConfig, state, logger, op
     }
   }
 
-  const awaitingDeploy = repoItems.filter((it) => it.stage === "merged");
+  // "monitoring_deploy" is included: a process that died during the canary left the item there, and nothing else
+  // looks at that stage, so it held a slot and its dependents for good.
+  const awaitingDeploy = repoItems.filter(isAwaitingDeployCheck);
   if (awaitingDeploy.length > 0) {
+    // A failed read is not "this repository has no deploy workflow": that would end the item as deploy_skipped,
+    // with no canary and no rollback. Leave everything as it is and look again on the next pass.
     const deployRuns = await fetchRecentDeployRuns(
       repoConfig.owner,
       repoConfig.name,
       repoConfig.defaultBranch || "main"
-    ).catch(() => []);
+    ).catch((err) => {
+      logger.warn("shepherd_deploy_runs_unavailable", { repo: repoFull, error: String(err?.message || err).slice(0, 200) });
+      return null;
+    });
 
-    for (const item of awaitingDeploy) {
+    for (const item of deployRuns ? [] : awaitingDeploy) {
+      outcomes.push({ pr: item.prNumber, issue: item.issueNumber, action: "deploy_pending" });
+    }
+    for (const item of deployRuns ? awaitingDeploy : []) {
       const deploy = evaluateDeployStatus({
         mergedAt: item.mergedAt || item.updatedAt,
         deployRuns,

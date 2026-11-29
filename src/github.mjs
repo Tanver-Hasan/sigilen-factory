@@ -434,14 +434,21 @@ export async function commentOnIssue(owner, name, issueNumber, rawBody) {
   if (Date.now() - (recentComments.get(key) || 0) < 10 * 60_000) return;
   // Also across restarts: a step re-run after a crash must not post its comment a second time.
   if (commentPostedRecently?.(`${owner}/${name}`, Number(issueNumber), hash)) return;
+  // Reserved now so an overlapping run does not post it too; given back if the post fails, so a retry is not
+  // then dropped as a duplicate (a failed "blocked" or "decision needed" comment used to be lost that way).
   recentComments.set(key, Date.now());
-  reportAction(owner, name, issueNumber, "comment", { heading: String(rawBody).split("\n").find((l) => l.trim())?.slice(0, 160) || "", hash });
   if (recentComments.size > 1000) recentComments.delete(recentComments.keys().next().value);
-  await ghRun(
-    "gh",
-    ["issue", "comment", String(issueNumber), "-R", `${owner}/${name}`, "--body", body],
-    { timeoutMs: 30_000 }
-  );
+  try {
+    await ghRun(
+      "gh",
+      ["issue", "comment", String(issueNumber), "-R", `${owner}/${name}`, "--body", body],
+      { timeoutMs: 30_000 }
+    );
+  } catch (err) {
+    recentComments.delete(key);
+    throw err;
+  }
+  reportAction(owner, name, issueNumber, "comment", { heading: String(rawBody).split("\n").find((l) => l.trim())?.slice(0, 160) || "", hash });
 }
 
 export async function closeIssue(owner, name, issueNumber, comment = "") {

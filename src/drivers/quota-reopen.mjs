@@ -3,7 +3,9 @@ const MAX_TIMER_MS = 2_147_000_000;
 export function planQuotaReopens(cooldowns = {}, nowMs = Date.now()) {
   const plans = [];
   for (const [driver, entry] of Object.entries(cooldowns || {})) {
-    if (entry?.reason !== "subscription_rate_limit" || !entry.until) continue;
+    // Every cooldown gets a check when it ends, whatever caused it. Only quota limits used to: a CLI benched for a
+    // failed login or as "not installed" stayed out of the pool until the next restart.
+    if (!entry?.until) continue;
     const untilMs = Date.parse(entry.until);
     if (!Number.isFinite(untilMs) || untilMs <= nowMs) continue;
     plans.push({

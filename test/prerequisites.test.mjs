@@ -68,7 +68,8 @@ test("blocked issues heal themselves: dependency blocks start waiting, placehold
     const issueStates = async () => new Map([[1090, "OPEN"], [12, "OPEN"]]);
     const healed = await healBlockedIssues({ config: CONFIG(dir), repoConfig: REPO, state, issueStates });
     assert.deepEqual(healed.map((h) => [h.issue, h.action]), [[7, "requeued"], [8, "waiting_dependency"]]);
-    assert.equal(state.getItem("o/r", 7), null, "placeholder block cleared; the issue is queued again");
+    const requeued = state.getItem("o/r", 7);
+    assert.deepEqual([requeued.stage, requeued.healVersion, requeued.reason ?? null], ["queued", 2, null], "placeholder block cleared; the issue is queued again, and the heal mark is kept so it is healed once");
     assert.deepEqual(state.getItem("o/r", 8).waitingOn, [1090]);
     assert.equal(state.getItem("o/r", 9).stage, "blocked", "a real failure that merely mentions an issue stays blocked");
     assert.deepEqual(await healBlockedIssues({ config: CONFIG(dir), repoConfig: REPO, state, issueStates }), [], "each item is inspected once");

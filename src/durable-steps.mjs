@@ -162,6 +162,27 @@ async function _runIssuePipelineStep(input, { stopAfter = null, startCycle = 1 }
 // ---- PR Pilot steps ----
 
 /** Open factory PRs not yet owned by a durable PR Pilot run. */
+/**
+ * Items marked as owned by a durable run. The mark has to be checked against the run: when the run failed, was
+ * cancelled, or its database was recreated, the mark stayed and the regular pass skipped the item for good.
+ * @param {any[]} items
+ * @param {string} repoFull
+ */
+export function durablyOwnedItems(items, repoFull) {
+  const out = [];
+  for (const it of items) {
+    if (it.repo !== repoFull || !it.prNumber) continue;
+    if (it.durablePrPilot && (it.stage === "pr_open" || it.stage === "ready_for_review")) out.push({ item: it, kind: "prPilot" });
+    if (it.durableAfterMerge && (it.stage === "merged" || it.stage === "monitoring_deploy")) out.push({ item: it, kind: "afterMerge" });
+  }
+  return out;
+}
+
+/** True when a looked-up run status means nothing is running for the item. Unknown (null) is never treated as dead. */
+export function ownerRunIsGone(status) {
+  return ["none", "completed", "failed", "cancelled", "canceled"].includes(String(status ?? "unknown"));
+}
+
 export function openPrsAwaitingPilot(items, repoFull) {
   return items.filter((it) => it.repo === repoFull && (it.stage === "pr_open" || it.stage === "ready_for_review") && it.prNumber && !it.durablePrPilot);
 }

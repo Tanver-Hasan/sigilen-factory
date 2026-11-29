@@ -2507,6 +2507,9 @@ export async function runFactoryPass({
         issue: claimed?.issue?.number ?? null,
         error: err instanceof Error ? err.message : String(err),
       });
+      if (claimed?.issue?.number) {
+        void stopRepeatingPipelineError({ config, repoConfig, state, issueNumber: claimed.issue.number, err, logger }).catch(() => {});
+      }
     },
   });
 
@@ -2741,6 +2744,50 @@ export async function recoverForeignBlocks({ config, repoConfig, state, logger =
   return released;
 }
 
+/**
+ * A block the factory itself caused and has since fixed (a hard time limit, a missing CLI). Only the factory's own
+ * opening words count: block reasons quote check output, and "timed out" or ": not found" inside a test log is the
+ * code's failure, not the factory's.
+ */
+export function isFixedFactoryCause(reason) {
+  const head = String(reason || "").split("```")[0].slice(0, 400);
+  return /Every implementer CLI failed|exited with code \d+ \(timed out\)|exit (?:124|143)\b|CLI[^.\n]{0,40}not found|not logged in/i.test(head);
+}
+
+/** Back to the queue, keeping what stops a second heal: a reset used to delete the "already healed" mark and the failure counts. */
+function resetHealed(state, repoFull, it) {
+  state.resetItem(repoFull, it.issueNumber);
+  state.upsertItem(repoFull, it.issueNumber, {
+    stage: "queued",
+    healInspected: true,
+    healVersion: 2,
+    healedAt: new Date().toISOString(),
+    ...(it.failures ? { failures: it.failures } : {}),
+    ...(it.title ? { title: it.title } : {}),
+  });
+}
+
+// Errors that say nothing about the issue: the process is being stopped, or the network blinked.
+const NOT_THE_ISSUES_FAULT = /abort|SIGTERM|SIGKILL|shutting down|exit(?:ed with)? (?:code )?(?:137|143)\b|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up|fetch failed|rate limit/i;
+
+/**
+ * A pipeline that throws (a worktree that cannot be added, a rejected push) leaves the issue in a resumable stage,
+ * so every pass picked it first and failed the same way, with no limit. The same error three times
+ * (FACTORY_PIPELINE_ERROR_LIMIT) now blocks the issue with that error, where the research agent and the owner see it.
+ * @param {{ config: any, repoConfig: any, state: any, issueNumber: number, err: unknown, logger?: any, block?: Function }} input
+ */
+export async function stopRepeatingPipelineError({ config, repoConfig, state, issueNumber, err, logger = null, block = markBlocked }) {
+  const text = err instanceof Error ? err.message : String(err);
+  if (NOT_THE_ISSUES_FAULT.test(text)) return { counted: false };
+  const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+  const seen = recordFailure(state, repoFull, issueNumber, { stage: "pipeline_error", text });
+  const limit = Number(process.env.FACTORY_PIPELINE_ERROR_LIMIT) || 3;
+  if (seen.repeats < limit) return { counted: true, repeats: seen.repeats, blocked: false };
+  logger?.warn?.("pipeline_error_repeating_blocked", { issue: issueNumber, repeats: seen.repeats });
+  await block(config, repoConfig, issueNumber, state, `The factory's own pipeline failed ${seen.repeats} times with the same error before any check ran:\n\n> ${text.slice(0, 600)}\n\nThis is a factory problem, not a problem in the change.`);
+  return { counted: true, repeats: seen.repeats, blocked: true };
+}
+
 const DEPENDENCY_PHRASE =/\b(requires?|depends? on|blocked (?:on|by)|prerequisite|needs? #|not (?:yet )?(?:implemented|merged|on (?:origin\/)?main|in (?:origin\/)?main)|cannot be implemented|does not exist (?:yet|on main))\b/i;
 
 /**
@@ -2757,17 +2804,17 @@ export async function healBlockedIssues({ config, repoConfig, state, logger = nu
   for (const it of candidates) {
     state.upsertItem(repoFull, it.issueNumber, { healInspected: true, healVersion: 2 });
     const reason = String(it.reason || "");
-    if (/Every implementer CLI failed|timed out|exit (?:124|143)\b|: not found\b|not logged in/i.test(reason)) {
+    if (isFixedFactoryCause(reason)) {
       await editIssueLabels(repoConfig.owner, repoConfig.name, it.issueNumber, { add: [config.labels.queued], remove: [config.labels.blocked] }).catch(() => {});
       await commentOnIssue(repoConfig.owner, repoConfig.name, it.issueNumber, "### Back in the queue\n\nThis issue was blocked by a factory limit that has since been fixed (a hard time limit or a missing CLI). Retrying it; any saved progress is restored.").catch(() => {});
-      state.resetItem(repoFull, it.issueNumber);
+      resetHealed(state, repoFull, it);
       healed.push({ issue: it.issueNumber, action: "requeued_fixed_cause" });
       continue;
     }
     if (/^\s*One concise paragraph describing/.test(reason)) {
       await editIssueLabels(repoConfig.owner, repoConfig.name, it.issueNumber, { add: [config.labels.queued], remove: [config.labels.blocked] }).catch(() => {});
       await commentOnIssue(repoConfig.owner, repoConfig.name, it.issueNumber, "### Back in the queue\n\nThis issue was blocked with placeholder text instead of a real reason (a factory bug, now fixed). Retrying it.").catch(() => {});
-      state.resetItem(repoFull, it.issueNumber);
+      resetHealed(state, repoFull, it);
       healed.push({ issue: it.issueNumber, action: "requeued" });
       continue;
     }

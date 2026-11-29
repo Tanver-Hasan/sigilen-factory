@@ -64,10 +64,10 @@ import { mergeAnyway } from "./merge-override.mjs";
 import { registerOps } from "./ops-routes.ts";
 import { isOn, setSwitch } from "./switches.mjs";
 import { startAppIdentity } from "./github-app.mjs";
-import { bootDurable, durableEnabled, durableIssueRunStatus, ensureAfterMergeWorkflow, ensureDecisionWorkflow, ensurePrPilotWorkflow, mountDurableAdminRoutes, mountDurableRoutes, resolveDecision, runIssueDurably, startDurableSelfTest, wakeDurableFromWebhook } from "./durable.ts";
+import { bootDurable, durableAfterMergeRunStatus, durableEnabled, durableIssueRunStatus, durablePrPilotRunStatus, ensureAfterMergeWorkflow, ensureDecisionWorkflow, ensurePrPilotWorkflow, mountDurableAdminRoutes, mountDurableRoutes, resolveDecision, runIssueDurably, startDurableSelfTest, wakeDurableFromWebhook } from "./durable.ts";
 import { durableWanted } from "./durable-flag.mjs";
 import { setDurableIssueRunner } from "./orchestrator.mjs";
-import { mergedAwaitingFollowUp, openPrsAwaitingPilot, selfTestStatus, waitingForOwner } from "./durable-steps.mjs";
+import { durablyOwnedItems, mergedAwaitingFollowUp, openPrsAwaitingPilot, ownerRunIsGone, selfTestStatus, waitingForOwner } from "./durable-steps.mjs";
 import { findStuckItems } from "./stuck.mjs";
 import { setActionSink, setCommentDedupe } from "./github.mjs";
 import { readAgentOutputs, readLogs, setIssueLogSink, setLogDirectory } from "./logger.mjs";
@@ -135,6 +135,16 @@ function armQuotaReopens() {
     });
   }
 }
+
+// A cooldown set in the middle of a run (a failed login, a CLI that would not start) has no timer yet: arm one
+// within a minute, so the CLI is checked when the cooldown ends instead of at the next restart.
+setInterval(() => {
+  try {
+    armQuotaReopens();
+  } catch {
+    // the next tick tries again
+  }
+}, 60_000).unref();
 
 async function runQuotaReopen() {
   if (quotaReopenRunning) return;
@@ -361,6 +371,15 @@ async function syncDecisionRuns() {
   for (const it of waitingForOwner(state.listItems?.() || [], repoFull)) {
     if (await ensureDecisionWorkflow(repoFull, it.issueNumber, String(it.title || "")).catch(() => false)) started++;
   }
+  // An ownership mark whose run is gone is cleared, so the loops below start a new run (or the regular pass takes over).
+  let released = 0;
+  for (const { item, kind } of durablyOwnedItems(state.listItems?.() || [], repoFull)) {
+    const status = kind === "prPilot" ? await durablePrPilotRunStatus(repoFull, Number(item.prNumber)) : await durableAfterMergeRunStatus(repoFull, item.issueNumber);
+    if (!ownerRunIsGone(status)) continue;
+    state.upsertItem(repoFull, item.issueNumber, kind === "prPilot" ? { durablePrPilot: false } : { durableAfterMerge: false });
+    logger.warn("durable_owner_released", { repo: repoFull, issue: item.issueNumber, pr: item.prNumber, kind, status });
+    released++;
+  }
   // Merged issues: a durable after-merge run takes over their follow-up (PR Pilot then skips them).
   let afterMerge = 0;
   for (const it of mergedAwaitingFollowUp(state.listItems?.() || [], repoFull)) {
@@ -377,7 +396,7 @@ async function syncDecisionRuns() {
       prPilot++;
     }
   }
-  return { started, afterMerge, prPilot };
+  return { started, afterMerge, prPilot, released };
 }
 new Cron(process.env.FACTORY_DURABLE_SYNC_SCHEDULE || "*/10 * * * *", { protect: true }, () => void syncDecisionRuns().catch(() => {}));
 app.post("/api/durable/decisions/sync", async (c) => c.json({ enabled: durableEnabled(), ...(await syncDecisionRuns()) }));

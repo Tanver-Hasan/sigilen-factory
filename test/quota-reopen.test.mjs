@@ -15,8 +15,8 @@ test("a known quota reset schedules one probe at that time", () => {
     },
     now,
   );
-  assert.deepEqual(plans.map((plan) => plan.driver), ["devin"]);
-  assert.equal(plans[0].delayMs, Date.parse("2026-11-29T08:00:00.000Z") - now);
+  assert.deepEqual(plans.map((plan) => plan.driver), ["cursor", "devin"], "every cooldown is checked when it ends, not only quota limits");
+  assert.equal(plans[1].delayMs, Date.parse("2026-11-29T08:00:00.000Z") - now);
 });
 
 test("the scheduler keeps a single timer and replaces it when the reset time changes", () => {

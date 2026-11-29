@@ -283,6 +283,16 @@ export async function startDurableSelfTest(seconds: number) {
  * start token in the Postgres World; null when unknown (local world, no run, or the lookup failed).
  */
 export async function durableIssueRunStatus(repo: string, issue: number): Promise<string | null> {
+  const status = await durableRunStatusByToken(issueRunToken(repo, issue));
+  return status === "none" ? null : status;
+}
+
+/** Status of the durable PR Pilot run for a pull request; "none" when no run holds its token, null when unknown. */
+export const durablePrPilotRunStatus = (repo: string, pr: number) => durableRunStatusByToken(prPilotRunToken(repo, pr));
+/** Status of the durable after-merge run for an issue; "none" when no run holds its token, null when unknown. */
+export const durableAfterMergeRunStatus = (repo: string, issue: number) => durableRunStatusByToken(afterMergeRunToken(repo, issue));
+
+async function durableRunStatusByToken(token: string): Promise<string | null> {
   const url = process.env.WORKFLOW_POSTGRES_URL;
   if (!url || process.env.WORKFLOW_TARGET_WORLD !== "@workflow/world-postgres") return null;
   try {
@@ -293,9 +303,9 @@ export async function durableIssueRunStatus(repo: string, issue: number): Promis
     try {
       const res = await client.query(
         "SELECT r.status FROM workflow.workflow_hooks h JOIN workflow.workflow_runs r ON r.id = h.run_id WHERE h.token = $1 ORDER BY r.created_at DESC LIMIT 1",
-        [issueRunToken(repo, issue)]
+        [token]
       );
-      return res.rows[0]?.status ?? null;
+      return res.rows.length === 0 ? "none" : (res.rows[0]?.status ?? null);
     } finally {
       await client.end();
     }
