@@ -1,0 +1,123 @@
+// One answer per pipeline to "what is it doing, and if nothing, why": built from the issue's record, its event log,
+// what is running right now, the CLIs' cooldowns and the groundwork map. No model call; every statement names the
+// fact it comes from, so a wrong diagnosis can be traced to a wrong record.
+
+const DONE = new Set(["deployed", "completed", "deploy_skipped", "deploy_unverified"]);
+const CODING = new Set(["implementing", "gate_a", "gate_a_passed", "gate_b", "gate_b_rework", "creating_pr"]);
+const PR = new Set(["pr_open", "ready_for_review"]);
+const AFTER_MERGE = new Set(["merged", "monitoring_deploy"]);
+const SEVERITY = { stuck: 0, blocked: 1, needs_owner: 2, waiting: 3, running: 4, done: 5 };
+
+const minutesSince = (iso, now) => {
+  const t = Date.parse(iso || "");
+  return Number.isFinite(t) ? Math.max(0, Math.round((now - t) / 60_000)) : null;
+};
+const ago = (m) => (m === null ? "at an unknown time" : m < 1 ? "just now" : m < 90 ? `${m} min ago` : m < 48 * 60 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} days ago`);
+const clip = (s, n = 220) => String(s || "").replace(/\s+/g, " ").trim().slice(0, n);
+
+/**
+ * @param {{ item: any, events?: any[], live?: { pipeline?: any, workers?: any[] }, drivers?: Record<string, { until?: string, reason?: string }>,
+ *           groundwork?: { roots?: number[], rootStatus?: Record<string, string>, holdsUp?: number[] }, slots?: { used: number, max: number },
+ *           claimsOn?: boolean, quietMin?: number, now?: number }} input
+ *   `events`: the issue's event log, newest first (as state.listEvents returns it).
+ * @returns {{ issue: number, title: string, stage: string, state: "running" | "waiting" | "stuck" | "blocked" | "needs_owner" | "done",
+ *             headline: string, waitingFor: string | null, next: string | null, lastActivityAt: string | null, idleMin: number | null,
+ *             lastProblem: { at: string, event: string, detail: string } | null, facts: string[], severity: number }}
+ */
+export function diagnoseIssue({ item, events = [], live = {}, drivers = {}, groundwork = {}, slots = null, claimsOn = true, quietMin = 20, now = Date.now() }) {
+  const stage = String(item?.stage || "unknown");
+  const facts = [];
+  const lastEvent = events[0] || null;
+  const lastActivityAt = [lastEvent?.at, item?.updatedAt, live.pipeline?.updatedAt].filter(Boolean).sort().pop() || null;
+  const idleMin = minutesSince(lastActivityAt, now);
+  const problem = events.find((e) => e.type === "log" && (e.data?.level === "error" || e.data?.level === "warn"));
+  const lastProblem = problem ? { at: problem.at, event: String(problem.data?.event || ""), detail: clip(problem.data?.error || problem.data?.reason || "", 200) } : null;
+  const cooling = Object.entries(drivers || {}).filter(([, c]) => c?.until && Date.parse(c.until) > now);
+  const out = (state, headline, waitingFor = null, next = null) => ({
+    issue: item?.issueNumber,
+    title: clip(item?.title, 120),
+    stage,
+    state,
+    headline: clip(headline, 300),
+    waitingFor: waitingFor ? clip(waitingFor, 300) : null,
+    next: next ? clip(next, 300) : null,
+    lastActivityAt,
+    idleMin,
+    lastProblem,
+    facts,
+    severity: SEVERITY[state] ?? 9,
+  });
+
+  if (item?.failures?.length) facts.push(`${item.failures.length} recorded failure(s); last: ${clip(item.failures[item.failures.length - 1]?.text, 140)}`);
+  if (item?.interruptedAt) facts.push(`last interrupted by a restart ${ago(minutesSince(item.interruptedAt, now))}`);
+  if (item?.checkpointAt) facts.push(`work saved ${ago(minutesSince(item.checkpointAt, now))}${item.checkpointOnGithub === false ? " (on this machine only, not on GitHub)" : ""}`);
+  if (item?.prNumber) facts.push(`pull request #${item.prNumber}`);
+  if (groundwork.holdsUp?.length) facts.push(`holds up ${groundwork.holdsUp.length} issue(s): ${groundwork.holdsUp.map((n) => `#${n}`).join(", ")}`);
+  if (item?.unblock?.action) facts.push(`research agent: ${item.unblock.action}${item.unblock.rootCause ? ` (${clip(item.unblock.rootCause, 140)})` : ""}`);
+
+  if (DONE.has(stage)) return out("done", stage === "deployed" ? "Deployed and verified." : `Finished (${stage.replace(/_/g, " ")}).`);
+
+  const working = (live.workers || []).length > 0;
+  if (live.pipeline || working) {
+    const p = live.pipeline || {};
+    const who = p.activeDriver ? ` (${p.activeDriver}${p.activeModel ? `/${p.activeModel}` : ""})` : "";
+    const step = clip(p.currentStep || `${stage.replace(/_/g, " ")}`, 180);
+    if (CODING.has(stage) && !working && idleMin !== null && idleMin >= quietMin) {
+      return out("stuck", `Marked as running${who}, but no agent or check is running and nothing has happened for ${idleMin} min: ${step}`, null, "It is picked up on the next pass; if it stays like this, the step threw or is waiting for a container slot.");
+    }
+    return out("running", `${step}${who}`, null, null);
+  }
+
+  if (stage === "blocked") {
+    const research = item?.unblock?.action;
+    const next =
+      research === "needs_owner" ? "Waits for your answer to the research agent's question."
+      : research === "factory_problem" ? "Retried once after the next factory update."
+      : research ? `Research verdict: ${research}.`
+      : "The research agent has not looked at it yet.";
+    return out(research === "needs_owner" ? "needs_owner" : "blocked", `Blocked: ${clip(item?.reason, 240) || "no reason recorded"}`, null, next);
+  }
+  if (stage === "needs_owner_approval") return out("needs_owner", `Waits for your decision: ${clip(item?.reason, 220) || "approval needed"}`, "your decision", null);
+  if (stage === "waiting_dependency") {
+    const roots = groundwork.roots || [];
+    const list = roots.map((n) => `#${n}${groundwork.rootStatus?.[n] ? ` (${groundwork.rootStatus[n].replace(/_/g, " ")})` : ""}`).join(", ");
+    const blockedRoot = roots.some((n) => ["blocked", "needs_owner"].includes(groundwork.rootStatus?.[n]));
+    return out(blockedRoot ? "blocked" : "waiting", `Waits for other work to land first${list ? `: ${list}` : ""}.`, list || `#${(item?.waitingOn || []).join(", #")}`, blockedRoot ? "A prerequisite is itself stopped: that is where to look." : "Starts by itself when the prerequisites are deployed.");
+  }
+  if (stage === "paused_rate_limit") {
+    const soonest = cooling.map(([d, c]) => ({ d, until: c.until })).sort((a, b) => a.until.localeCompare(b.until))[0];
+    return out("waiting", "Paused: every agent CLI is out of quota or cooling down.", cooling.map(([d, c]) => `${d} until ${c.until} (${c.reason || "cooldown"})`).join("; ") || "an agent CLI", soonest ? `Resumes when ${soonest.d} is back.` : "Resumes on the next pass.");
+  }
+  if (PR.has(stage)) {
+    if (item?.stopRepeating && !item?.retriedByOwner) return out("needs_owner", `PR Pilot stopped on PR #${item.prNumber}: the same fix kept failing.`, "your retry or instructions", "It resumes by itself if the pull request changes (new commit, CI result, conflict state).");
+    const act = item?.lastPilotAction;
+    const quiet = idleMin !== null && idleMin >= 60;
+    return out(quiet && !act ? "stuck" : "waiting", `PR #${item.prNumber} is open${act ? `; PR Pilot's last decision: ${String(act).replace(/_/g, " ")}${item.lastPilotAt ? ` (${ago(minutesSince(item.lastPilotAt, now))})` : ""}` : "; PR Pilot has not recorded a decision for it"}.`, "CI, review or merge", item?.durablePrPilot ? "A durable PR Pilot run checks it every 5 minutes." : "The regular PR Pilot pass checks it.");
+  }
+  if (AFTER_MERGE.has(stage)) return out(idleMin !== null && idleMin >= 240 ? "stuck" : "waiting", stage === "merged" ? `Merged; waiting for the deploy of PR #${item.prNumber}.` : `Deployed; watching the live checks for PR #${item.prNumber}.`, "the deploy", null);
+  if (stage === "deploy_failed") return out("blocked", `The deploy failed${item?.deployFixIssueNumber ? `; fix issue #${item.deployFixIssueNumber}` : ""}.`, item?.deployFixIssueNumber ? `#${item.deployFixIssueNumber}` : null, null);
+
+  if (CODING.has(stage)) {
+    // A coding stage with nothing running: left behind by a restart or a step that threw.
+    const lost = idleMin !== null && idleMin >= quietMin;
+    return out(lost ? "stuck" : "waiting", `Recorded as ${stage.replace(/_/g, " ")}, but nothing is running for it${idleMin !== null ? ` (last activity ${ago(idleMin)})` : ""}.`, "the next pass to resume it", !claimsOn ? "Claims are switched off: nothing resumes until they are on." : cooling.length && cooling.length >= Object.keys(drivers).length ? "Every agent CLI is cooling down." : "Resumed from its saved work on the next pass, when a slot is free.");
+  }
+  if (stage === "queued" || stage === "approved") {
+    const why = events.find((e) => e.type === "not_started");
+    const reason = why ? `${String(why.data?.reason || "").replace(/_/g, " ")}${why.data?.detail ? ` (${clip(why.data.detail, 120)})` : ""}` : null;
+    const full = slots && slots.used >= slots.max;
+    return out("waiting", `In the queue${reason ? `; not started because: ${reason}` : ""}.`, reason || (full ? `a free slot (${slots.used} of ${slots.max} in use)` : "its turn"), !claimsOn ? "Claims are switched off." : null);
+  }
+  return out("waiting", `Stage "${stage}": no rule describes it.`, null, null);
+}
+
+/**
+ * Every unfinished pipeline with its diagnosis, worst first, and the totals.
+ * @param {ReturnType<typeof diagnoseIssue>[]} list
+ */
+export function summarizeHealth(list) {
+  const open = list.filter((d) => d.state !== "done").sort((a, b) => a.severity - b.severity || (b.idleMin ?? 0) - (a.idleMin ?? 0));
+  const counts = {};
+  for (const d of open) counts[d.state] = (counts[d.state] || 0) + 1;
+  return { counts, pipelines: open };
+}

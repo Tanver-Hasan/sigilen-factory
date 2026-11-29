@@ -6,6 +6,7 @@ import { ConversationList } from "./components/ConversationList";
 import { CoordinatorBar } from "./components/CoordinatorBar";
 import { DecisionBar, type LinkedIssue } from "./components/DecisionBar";
 import { BlockedView } from "./components/BlockedView";
+import { PipelineHealth } from "./components/PipelineHealth";
 import { InboxView } from "./components/InboxView";
 import { RulesView } from "./components/RulesView";
 import { EvalQualityPanel } from "./components/EvalQualityPanel";
@@ -41,7 +42,7 @@ import { ReadableDetails } from "./components/ReadableDetails";
 import { SecurityCenterView } from "./components/SecurityCenterView";
 import { getModelContextWindow } from "./components/model-meta";
 
-type ViewId = "overview" | "backlog" | "agents" | "planner" | "sdlc" | "security" | "subscriptions" | "shell" | "capabilities" | "rules" | "inbox" | "blocked";
+type ViewId = "overview" | "backlog" | "agents" | "planner" | "sdlc" | "security" | "subscriptions" | "shell" | "capabilities" | "rules" | "inbox" | "blocked" | "health";
 
 interface EpicSummary {
   number: number;
@@ -1224,6 +1225,7 @@ export function App() {
     { id: "shell", label: "Agent shell", icon: Terminal, count: shellMessages.length },
     { id: "capabilities", label: "Skills & MCP", icon: Wrench, count: (status?.skills?.length ?? 0) + (status?.mcp?.length ?? 0) },
     { id: "rules", label: "Rules", icon: BookCheck, count: status?.rulesPending ?? 0 },
+    { id: "health", label: "Pipeline health", icon: Activity, count: 0, hint: "What each issue is doing and, if nothing, why; with its full trace" },
     {
       id: "inbox",
       label: "Needs you",
@@ -1243,7 +1245,7 @@ export function App() {
   // something to act on.
   const NAV_LAYOUT: Array<{ title: string; ids: string[] }> = [
     { title: "Work", ids: ["inbox", "backlog", "blocked", "planner"] },
-    { title: "Monitor", ids: ["agents", "sdlc", "overview"] },
+    { title: "Monitor", ids: ["health", "agents", "sdlc", "overview"] },
     { title: "Configure", ids: ["rules", "security", "subscriptions", "capabilities", "shell"] },
   ];
   const NAV_COUNTED = new Set<string>(["inbox", "blocked", "backlog", "agents", "rules"]);
@@ -4015,6 +4017,7 @@ export function App() {
 
           {/* VIEW 8: SKILLS & MCP SERVERS */}
           {view === "rules" && <RulesView repo={repo} />}
+          {view === "health" && <PipelineHealth repoFull={repoFull} />}
           {view === "inbox" && (
             <InboxView
               repoFull={repoFull}

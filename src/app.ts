@@ -262,9 +262,14 @@ setCommentDedupe((repo: string, issue: number, hash: string) =>
   getSharedStateStore().listEvents(repo, issue, 100).some((e: { type: string; at: string; data: Record<string, unknown> }) => e.type === "comment" && e.data?.hash === hash && Date.now() - Date.parse(e.at) < 10 * 60_000)
 );
 setIssueLogSink((record: Record<string, any>) => {
-  if (!record.issue || !(record.level === "warn" || record.level === "error" || /claim|gate|pr_|block|checkpoint|stopped|driver_|requeue|merge|deploy|split|decision|already_running/i.test(String(record.event || "")))) return;
+  if (!record.issue || !(record.level === "warn" || record.level === "error" || /claim|gate|pr_|block|checkpoint|stopped|driver_|requeue|merge|deploy|split|decision|already_running|agent_invoke|session|synced|previous_work|groundwork|waiting|paused|interrupt|resum|rebuil|turn_cap|not_started/i.test(String(record.event || "")))) return;
   const repo = record.repo || `${getRepoConfig(loadConfig(), getFocusTarget().repo).owner}/${getRepoConfig(loadConfig(), getFocusTarget().repo).name}`;
-  getSharedStateStore().recordEvent(repo, Number(record.issue), "log", { level: record.level, event: record.event, driver: record.driver, reason: record.reason, error: record.error });
+  // The fields that explain a record are kept with it (which check, which pull request, what was decided, how long).
+  const keep: Record<string, unknown> = { level: record.level, event: record.event };
+  for (const k of ["driver", "role", "model", "reason", "error", "check", "passed", "pr", "action", "why", "status", "cycle", "attempt", "durationMs", "evidence", "merged", "behind", "session", "code", "failedCheck", "waitingOn", "files", "repeats"]) {
+    if (record[k] !== undefined && record[k] !== null && record[k] !== "") keep[k] = typeof record[k] === "string" ? String(record[k]).slice(0, 400) : record[k];
+  }
+  getSharedStateStore().recordEvent(repo, Number(record.issue), "log", keep);
 });
 // Owner actions (approve, close, defer, merge anyway, decide, bulk) change what waits in "Needs you": re-read it,
 // and end the issue's durable decision run (when durable workflows are on).

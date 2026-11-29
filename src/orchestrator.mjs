@@ -2321,6 +2321,7 @@ export async function runFactoryPass({
       state,
       parkedLabels: parkedLabelsFor(repoConfig, config?.runtime?.stateFile),
     });
+    recordNotStarted({ state, repoFull, skipped: loaded?.plan?.skipped || [], queuedLabel: config.labels.queued, logger });
     const deferredIssueNumbers = new Set(
       (state.listItems?.() || [])
         .filter((item) => item.deferred && item.repo === repoFull)
@@ -2973,6 +2974,34 @@ export function attemptHistoryNote(item) {
   if (item?.unblock?.rootCause) lines.push(`The research agent's diagnosis: ${String(item.unblock.rootCause).slice(0, 700)}`);
   lines.push("Do not repeat an approach that already failed this way. In your summary, say what you did differently this time.");
   return lines.join("\n");
+}
+
+const notStartedSeen = new Map();
+/**
+ * A queued issue the scheduler passed over, with the reason, written to the issue's event log when the reason
+ * changes (not on every pass). "Why has this not started?" then has an answer on the issue itself.
+ * @param {{ state: any, repoFull: string, skipped: any[], queuedLabel: string, logger?: any, seen?: Map<string, string> }} input
+ */
+export function recordNotStarted({ state, repoFull, skipped = [], queuedLabel, logger = null, seen = notStartedSeen }) {
+  const recorded = [];
+  for (const s of skipped) {
+    const n = s?.issue?.number;
+    if (!n || !(s.issue.labels || []).includes(queuedLabel)) continue;
+    const detail = s.openDeps?.length ? `waits for ${s.openDeps.map((d) => `#${d}`).join(", ")}` : s.conflictingAreas?.length ? `same area as running work: ${s.conflictingAreas.join(", ")}` : "";
+    const key = `${repoFull}#${n}`;
+    const value = `${s.reason}|${detail}`;
+    if (seen.get(key) === value) continue;
+    seen.set(key, value);
+    if (seen.size > 5000) seen.delete(seen.keys().next().value);
+    try {
+      state.recordEvent?.(repoFull, n, "not_started", { reason: s.reason, ...(detail ? { detail } : {}) });
+    } catch {
+      // the event log must never stop a pass
+    }
+    recorded.push({ issue: n, reason: s.reason });
+  }
+  if (recorded.length) logger?.info?.("issues_not_started", { repo: repoFull, issues: recorded.slice(0, 30) });
+  return recorded;
 }
 
 const RESUME_AFTER_INTERRUPT =

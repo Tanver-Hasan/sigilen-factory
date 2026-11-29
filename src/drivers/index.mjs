@@ -571,7 +571,7 @@ async function invokeAgentInner(params) {
               noteProgressLine(line);
               if (!stopReason && streamLineIsCliAuthFailure(line)) {
                 stopReason = "auth";
-                logger?.warn?.("driver_auth_failure", { driver: driverName, role });
+                logger?.warn?.("driver_auth_failure", { driver: driverName, role, evidence: String(line).replace(/\s+/g, " ").slice(0, 240) });
                 abortController.abort();
               }
               tracker.handleLine(line);
@@ -766,7 +766,7 @@ async function invokeAgentInner(params) {
         };
         state.save();
       }
-      logger?.warn("driver_missing_cli_failover", { driver: driverName, role, code: result.code });
+      logger?.warn("driver_missing_cli_failover", { driver: driverName, role, code: result.code, evidence: cliErrorText(result).replace(/\s+/g, " ").trim().slice(-240) });
       continue;
     }
 

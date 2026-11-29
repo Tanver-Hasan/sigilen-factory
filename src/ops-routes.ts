@@ -12,6 +12,9 @@ import { listAttempts } from "./evals.mjs";
 import { closeIssue, closePullRequest, commentOnIssue, editIssueLabels, fetchIssueComments, fetchOpenIssues, fetchOpenIssuesByLabel, fetchPrDetails, fetchSingleIssue } from "./github.mjs";
 import { reconcileAll } from "./reconcile.mjs";
 import { groundworkPlan } from "./groundwork.mjs";
+import { diagnoseIssue, summarizeHealth } from "./diagnose.mjs";
+import { readLogs } from "./logger.mjs";
+import { usedBuildSlots } from "./drivers/stream-tracker.mjs";
 import { SWITCHES, isOn, readSwitches, setSwitch } from "./switches.mjs";
 import { listPapercuts, resolvePapercut } from "./papercuts.mjs";
 import { backupState, buildBlockedList, buildInbox, buildIssueContext, checkCredentials, cliVersions, createWatchdog, digestText, freeDiskGb, latestBackupDir, parseSuggestion, runSelfTest, uploadBackup, validateRepoConfig, verifyBackup, weeklyReport } from "./ops.mjs";
@@ -313,11 +316,11 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
 
   // Groundwork: every waiting issue, the work it is really waiting for, and what state that work is in (cached 1 minute).
   let groundworkCache: { at: number; repo: string; body: Record<string, any> | null } = { at: 0, repo: "", body: null };
-  app.get("/api/groundwork", async (c) => {
+  async function loadGroundwork(): Promise<Record<string, any>> {
     const config = loadConfig();
     const repoConfig = getRepoConfig(config, getFocusTarget().repo);
     const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
-    if (groundworkCache.repo === repoFull && groundworkCache.body && Date.now() - groundworkCache.at < 60_000) return c.json(groundworkCache.body);
+    if (groundworkCache.repo === repoFull && groundworkCache.body && Date.now() - groundworkCache.at < 60_000) return groundworkCache.body;
     const items = (getSharedStateStore().listItems?.() || []).filter((it: Record<string, any>) => it.repo === repoFull);
     const numbers = [...new Set(items.filter((it: Record<string, any>) => it.stage === "waiting_dependency").flatMap((it: Record<string, any>) => (it.waitingOn || []).map(Number)))].filter(Boolean).slice(0, 60) as number[];
     const issues = new Map<number, any>();
@@ -328,7 +331,58 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
     const plan = groundworkPlan({ items, repoFull, issues, labels: config.labels, parkedLabels: repoConfig.parking?.labels || [] });
     const body = { repo: repoFull, at: new Date().toISOString(), ...plan };
     groundworkCache = { at: Date.now(), repo: repoFull, body };
-    return c.json(body);
+    return body;
+  }
+  app.get("/api/groundwork", async (c) => c.json(await loadGroundwork()));
+
+  // Pipeline health: for every unfinished issue, what it is doing and, if nothing, why. Worst first.
+  async function diagnosisContext() {
+    const config = loadConfig();
+    const repoConfig = getRepoConfig(config, getFocusTarget().repo);
+    const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+    const state = getSharedStateStore();
+    const snap = getLiveAgentsSnapshot();
+    const ground = await loadGroundwork().catch(() => ({ waiting: [], roots: [] }));
+    const rootStatus: Record<string, string> = Object.fromEntries((ground.roots || []).map((r: Record<string, any>) => [String(r.issue), r.status]));
+    const rootsOf = new Map<number, number[]>((ground.waiting || []).map((w: Record<string, any>) => [w.issue, w.roots]));
+    const holdsUp = new Map<number, number[]>((ground.roots || []).map((r: Record<string, any>) => [r.issue, r.holdsUp]));
+    const pipelines = snap.pipelines || [];
+    const slots = { used: usedBuildSlots({ pipelines, stageOf: (p: Record<string, any>) => state.getItem(p.repo, p.issueNumber)?.stage }), max: Number(config.runtime.concurrency) || 2 };
+    const one = (item: Record<string, any>, eventLimit = 60) =>
+      diagnoseIssue({
+        item,
+        events: state.listEvents(repoFull, item.issueNumber, eventLimit),
+        live: {
+          pipeline: pipelines.find((p: Record<string, any>) => p.repo === repoFull && p.issueNumber === item.issueNumber) || null,
+          workers: (snap.workers || []).filter((w: Record<string, any>) => Number(w.issue ?? w.issueNumber) === item.issueNumber),
+        },
+        drivers: state.data?.driverCooldowns || {},
+        groundwork: { roots: rootsOf.get(item.issueNumber) || [], rootStatus, holdsUp: holdsUp.get(item.issueNumber) || [] },
+        slots,
+        claimsOn: isOn(config.runtime.stateFile, "claims"),
+      });
+    return { repoFull, state, one, slots };
+  }
+  app.get("/api/pipelines/health", async (c) => {
+    const { repoFull, state, one, slots } = await diagnosisContext();
+    const items = (state.listItems?.() || []).filter((it: Record<string, any>) => it.repo === repoFull && it.issueNumber);
+    return c.json({ repo: repoFull, at: new Date().toISOString(), slots, ...summarizeHealth(items.map((it: Record<string, any>) => one(it))) });
+  });
+  // One issue, everything needed to investigate it: the diagnosis, its record, its event log and its log lines.
+  app.get("/api/issues/:issue/trace", async (c) => {
+    const n = Number.parseInt(c.req.param("issue"), 10);
+    if (!Number.isFinite(n)) return c.json({ error: "Invalid issue number" }, 400);
+    const { repoFull, state, one } = await diagnosisContext();
+    const item: Record<string, any> = state.getItem(repoFull, n) || { repo: repoFull, issueNumber: n, stage: "untracked" };
+    const days = Math.max(1, Math.min(Number(c.req.query("days")) || 7, 14));
+    return c.json({
+      repo: repoFull,
+      issue: n,
+      diagnosis: one(item, 200),
+      item,
+      events: state.listEvents(repoFull, n, 400),
+      logs: readLogs({ issue: n, days, limit: 1000 }),
+    });
   });
 
   // The Blocked screen: blocked runs plus issues only labelled factory:blocked on GitHub (cached 1 minute).

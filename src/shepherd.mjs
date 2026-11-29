@@ -419,6 +419,15 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
   const pushOutcome = outcomes.push.bind(outcomes);
   outcomes.push = (...items) => {
     for (const o of items) {
+      // What PR Pilot decided for a pull request, recorded when it changes. A pass that only said "stopped" or
+      // "waiting" used to leave no trace at all, so a pull request could sit for hours with nothing to read.
+      if (o?.issue && o?.action) {
+        const cur = state.getItem(repoFull, o.issue);
+        if (cur && cur.lastPilotAction !== o.action) {
+          state.upsertItem(repoFull, o.issue, { lastPilotAction: o.action, lastPilotAt: new Date().toISOString() });
+          logger.info("pr_pilot_decision", { repo: repoFull, issue: o.issue, pr: o.pr ?? null, action: o.action, reason: String(o.reason || o.summary || o.failedCheck || o.detail || "").replace(/\s+/g, " ").slice(0, 200) || undefined });
+        }
+      }
       if (!REJECTED[o?.action] || !o.issue) continue;
       const detail = String(o.reason || o.summary || o.failedCheck || o.detail || "").replace(/\s+/g, " ").slice(0, 240);
       const prev = state.getItem(repoFull, o.issue)?.fixRejections || [];
