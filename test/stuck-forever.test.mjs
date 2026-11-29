@@ -79,3 +79,16 @@ test("a stop on a pull request is lifted when the situation it was made in is go
   assert.deepEqual(stopVerdict({ saved: ciStop, head: "a", ciState: "PENDING", mergeable: "MERGEABLE" }), { lift: false, situation: null });
   assert.deepEqual(stopVerdict({ saved: ciStop, head: "a", ciState: "SUCCESS", mergeable: "UNKNOWN" }), { lift: false, situation: null });
 });
+
+test("a job that ran twice on one commit counts once, by its latest run", async () => {
+  const { latestCheckRuns } = await import("../src/github.mjs");
+  const runs = [
+    { id: 3, name: "Verify / Checks", conclusion: "success", started_at: "2026-11-28T16:36:42Z" },
+    { id: 2, name: "Verify / Checks", conclusion: "cancelled", started_at: "2026-11-28T16:35:42Z" },
+    { id: 1, name: "Cursor Bugbot", conclusion: "success", started_at: "2026-11-28T16:34:30Z" },
+  ];
+  assert.deepEqual(latestCheckRuns(runs).map((r) => [r.name, r.conclusion]).sort(), [["Cursor Bugbot", "success"], ["Verify / Checks", "success"]]);
+  // A later failure replaces an earlier pass too: the latest run is the truth either way.
+  assert.equal(latestCheckRuns([{ id: 1, name: "x", conclusion: "success", started_at: "2026-11-28T10:00:00Z" }, { id: 2, name: "x", conclusion: "failure", started_at: "2026-11-28T11:00:00Z" }])[0].conclusion, "failure");
+  assert.deepEqual(latestCheckRuns([]), []);
+});

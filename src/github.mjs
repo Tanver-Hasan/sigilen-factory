@@ -675,11 +675,11 @@ export async function fetchPrDetails(owner, name, prNumber) {
   if (pr.headRefOid) {
     try {
       const { stdout } = await ghRead(
-        ["api", `repos/${owner}/${name}/commits/${encodeURIComponent(pr.headRefOid)}/check-runs?per_page=50`],
+        ["api", `repos/${owner}/${name}/commits/${encodeURIComponent(pr.headRefOid)}/check-runs?per_page=100`],
         { timeoutMs: 30_000 }
       );
       const parsed = JSON.parse(stdout || "{}");
-      const runs = Array.isArray(parsed.check_runs) ? parsed.check_runs : [];
+      const runs = latestCheckRuns(Array.isArray(parsed.check_runs) ? parsed.check_runs : []);
       const runContexts = runs.map((r) => ({
         name: r.name,
         status: r.status === "completed" ? "COMPLETED" : String(r.status || "PENDING").toUpperCase(),
@@ -704,6 +704,24 @@ export async function fetchPrDetails(owner, name, prNumber) {
   }
 
   return pr;
+}
+
+/**
+ * One check run per name: the most recent. A commit often has the same job twice, the first cancelled when a second
+ * workflow run for the same commit replaced it (opening a pull request and marking it ready a minute later does
+ * this). Counting the cancelled one made every such pull request look like a CI failure that could not be
+ * reproduced, and PR Pilot stopped on it.
+ * @param {Array<{ name?: string, started_at?: string, completed_at?: string, id?: number }>} runs
+ */
+export function latestCheckRuns(runs) {
+  const when = (r) => Date.parse(r?.started_at || r?.completed_at || "") || 0;
+  const latest = new Map();
+  for (const r of runs || []) {
+    const key = String(r?.name || "");
+    const cur = latest.get(key);
+    if (!cur || when(r) > when(cur) || (when(r) === when(cur) && Number(r?.id || 0) > Number(cur?.id || 0))) latest.set(key, r);
+  }
+  return [...latest.values()];
 }
 
 export async function postPullRequestReview(owner, name, prNumber, { commitId, body, comments = [], event = "COMMENT" }) {
