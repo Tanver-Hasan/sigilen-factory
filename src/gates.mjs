@@ -440,8 +440,17 @@ export async function runGateA({
   // Group contiguous parallel checks together so fast sequential checks fail-fast first,
   // while heavy independent checks (affected-typecheck, affected-test, affected-audits)
   // execute concurrently inside the same container.
+  // Every check runs, and all failures are reported together. Stopping at the first failure meant a lint error,
+  // a type error and a failing test each cost their own fixer run and one of the three retries.
+  // FACTORY_GATE_A_COLLECT=false returns to stopping at the first failure.
+  const collect = process.env.FACTORY_GATE_A_COLLECT !== "false";
+  const onFail = (rcExpr) => (collect ? `_vf_failed=1` : `exit ${rcExpr}`);
+  // "final" checks repeat what CI runs in full (the whole test run of the affected packages, the repository's own
+  // script tests). They are slow, so they run last and only when everything before them passed.
+  const finalChecks = checks.filter((c) => c.final);
+  scriptLines.push(`_vf_failed=0`);
   const groups = [];
-  for (const check of checks) {
+  for (const check of checks.filter((c) => !c.final)) {
     if (check.parallel && groups.length > 0 && groups[groups.length - 1].parallel) {
       groups[groups.length - 1].checks.push(check);
     } else {
@@ -462,7 +471,7 @@ export async function runGateA({
           `if [ "$_rc" -eq 124 ]; then echo "ERROR: Gate A check '${check.name}' timed out after ${timeoutSec}s (likely a hung test, unclosed timer/handle, or infinite loop)."; fi`,
           `_t1=$(_vf_now_ms)`,
           `echo "@@GATE_DONE:${check.name}:$_rc:$((_t1-_t0))@@"`,
-          `if [ "$_rc" -ne 0 ]; then exit "$_rc"; fi`
+          `if [ "$_rc" -ne 0 ]; then ${onFail('"$_rc"')}; fi`
         );
       }
     } else {
@@ -492,10 +501,28 @@ export async function runGateA({
         `for _pid in "\${_p_pids[@]}"; do`,
         `  if ! wait "$_pid"; then _p_fail=1; fi`,
         `done`,
-        `if [ "$_p_fail" -ne 0 ]; then exit 1; fi`
+        `if [ "$_p_fail" -ne 0 ]; then ${onFail("1")}; fi`
       );
     }
   }
+  if (finalChecks.length > 0) {
+    scriptLines.push(`if [ "$_vf_failed" -eq 0 ]; then`);
+    for (const check of finalChecks) {
+      const timeoutSec = Math.max(30, Number(check.timeoutSec) || 900);
+      scriptLines.push(
+        `echo "@@GATE_START:${check.name}@@"`,
+        `_t0=$(_vf_now_ms)`,
+        `_vf_timeout --signal=TERM --kill-after=15s ${timeoutSec}s bash -euo pipefail -c "$(printf '%s' '${b64(check.cmd)}' | base64 -d)"`,
+        `_rc=$?`,
+        `if [ "$_rc" -eq 124 ]; then echo "ERROR: Gate A check '${check.name}' timed out after ${timeoutSec}s."; fi`,
+        `_t1=$(_vf_now_ms)`,
+        `echo "@@GATE_DONE:${check.name}:$_rc:$((_t1-_t0))@@"`,
+        `if [ "$_rc" -ne 0 ]; then ${onFail('"$_rc"')}; fi`
+      );
+    }
+    scriptLines.push(`fi`);
+  }
+  scriptLines.push(`if [ "$_vf_failed" -ne 0 ]; then exit 1; fi`);
 
   const checkBuffers = new Map();
   let activeCheckName = null;
@@ -673,6 +700,30 @@ export function formatGateASummary(gateA) {
 /**
  * Gate B: Independent Verifier in a fresh, read-only container (:ro mount in Docker).
  */
+/**
+ * What an earlier review of the same change found, for the next reviewer. A re-review used to start from nothing:
+ * it could pass over the defects that were fixed and raise an entirely new set, so a change could be rejected
+ * cycle after cycle for different reasons.
+ * @param {any} verdict the earlier FAIL verdict ({ summary, defects })
+ */
+export function previousReviewSection(verdict) {
+  const defects = Array.isArray(verdict?.defects) ? verdict.defects : [];
+  if (defects.length === 0) return "";
+  const list = defects
+    .slice(0, 30)
+    .map((d, i) => `${i + 1}. [${d.severity || "major"}] ${d.file ? `${d.file}${d.line ? `:${d.line}` : ""} — ` : ""}${String(d.issue || d.title || d.description || "").replace(/\s+/g, " ").slice(0, 400)}`)
+    .join("\n");
+  return [
+    "## Earlier Review Of This Change",
+    "An earlier review rejected this change for the defects below, and the author has reworked it since. In this round:",
+    "1. For each defect, state whether it is fixed, citing the file and line. A defect that is still there fails the change.",
+    "2. Check that the rework broke nothing it touched.",
+    "3. Raise a new finding on code the earlier review did not object to only when it is major: a real bug, a security problem, or an acceptance criterion that is not met. Minor points found only now go in your summary as follow-ups and do not fail the change.",
+    "",
+    list,
+  ].join("\n");
+}
+
 export async function runGateB({
   config,
   repoConfig = null,
@@ -685,6 +736,7 @@ export async function runGateB({
   baseRepoPath,
   implementerDriver = null,
   sandboxRunner = runInSandbox,
+  previousReview = null,
 }) {
   const secReview = buildSecurityReviewInstructions({
     changedFiles: diffSummary.changedFiles,
@@ -811,6 +863,7 @@ export async function runGateB({
     GATE_A_SUMMARY: formatGateASummary(gateA),
     CHANGED_FILES: diffSummary.changedFiles.map((f) => `- ${f}`).join("\n") || "(none)",
     GIT_DIFF: diffSummary.diff || "(empty diff)",
+    PREVIOUS_REVIEW: previousReviewSection(previousReview),
     SECURITY_REVIEW_GUIDANCE: secReview.promptSection,
     REVIEW_CHECKLIST: reviewChecklist(config, repoConfig),
     PROJECT_RULES: projectRules({ repoConfig, stateFile: config?.runtime?.stateFile, worktreePath }),

@@ -88,6 +88,18 @@
         {
           "name": "affected-test",
           "cmd": "node --input-type=module -e 'import fs from \"node:fs\"; import cp from \"node:child_process\"; import { testTargets } from \"./scripts/ci-package-checks.mjs\"; const out = JSON.parse(fs.readFileSync(\"/tmp/vf-pkg-plan.json\", \"utf8\")); if (out.coverage === \"all\") { const tracked = cp.execFileSync(\"git\", [\"-c\", \"safe.directory=*\", \"diff\", \"--name-only\", \"origin/main\"], { encoding: \"utf8\" }); const untracked = cp.execFileSync(\"git\", [\"-c\", \"safe.directory=*\", \"ls-files\", \"--others\", \"--exclude-standard\"], { encoding: \"utf8\" }); const changed = (tracked + \"\\n\" + untracked).split(/\\r?\\n/).map((f) => f.match(/^packages\\/([^/]+)\\//)?.[1]).filter(Boolean); const uniqueDirs = [...new Set(changed)].map((dir) => ({ dir, checks: [\"test\"] })); const { dirs } = testTargets(process.cwd(), uniqueDirs); if (dirs.length > 0) { console.log(\"> [scoped from working tree] pnpm exec vp test run --maxWorkers=6 --bail=5 \" + dirs.join(\" \")); cp.execFileSync(\"pnpm\", [\"exec\", \"vp\", \"test\", \"run\", \"--maxWorkers=6\", \"--bail=5\", ...dirs], { stdio: \"inherit\" }); } else { console.log(\"> [full suite] pnpm exec vp test run --maxWorkers=6 --bail=5\"); cp.execFileSync(\"pnpm\", [\"exec\", \"vp\", \"test\", \"run\", \"--maxWorkers=6\", \"--bail=5\"], { stdio: \"inherit\" }); } } else if (out.has_packages === \"true\") { const pkgs = JSON.parse(out.packages || \"[]\"); const { dirs } = testTargets(process.cwd(), pkgs); if (dirs.length > 0) { console.log(\"> pnpm exec vp test run --maxWorkers=6 --bail=5 \" + dirs.join(\" \")); cp.execFileSync(\"pnpm\", [\"exec\", \"vp\", \"test\", \"run\", \"--maxWorkers=6\", \"--bail=5\", ...dirs], { stdio: \"inherit\" }); } else { console.log(\"No affected packages with tests; skipping\"); } }'"
+        },
+        {
+          "name": "ci-script-tests",
+          "final": true,
+          "timeoutSec": 300,
+          "cmd": "CHANGED=$({ git -c safe.directory='*' diff --name-only origin/main; git -c safe.directory='*' ls-files --others --exclude-standard; } | grep -E '^(scripts|infra|\\.github)/|^packages/docs-site/scripts/|^architecture/threat-model/|^migrations/' || true); if [ -z \"$CHANGED\" ]; then echo \"No change under scripts/, infra/, .github/, migrations/ or the threat model: CI's script tests are not affected; skipping\"; exit 0; fi; CMD=$(grep -m1 -E '^[[:space:]]+run: node --test scripts/' .github/workflows/verify.yml | sed -E 's/^[[:space:]]+run: //'); if [ -z \"$CMD\" ]; then echo \"The script-test step was not found in .github/workflows/verify.yml; skipping\"; exit 0; fi; echo \"> $CMD\"; eval \"$CMD\""
+        },
+        {
+          "name": "ci-test",
+          "final": true,
+          "timeoutSec": 900,
+          "cmd": "node -e 'const fs=require(\"fs\"),cp=require(\"child_process\"),out=JSON.parse(fs.readFileSync(\"/tmp/vf-pkg-plan.json\",\"utf8\"));if(out.has_packages===\"true\"){cp.execFileSync(\"node\",[\"scripts/ci-package-checks.mjs\",\"--checks\",\"test\"],{stdio:\"inherit\",env:{...process.env,PACKAGE_PLAN:out.packages||\"\",PACKAGE_COVERAGE:out.coverage||\"\",PACKAGE_REASON:out.reason||\"\"}});}else{console.log(\"No affected packages with tests; skipping\");}'"
         }
       ],
       "forbiddenGatePaths": [

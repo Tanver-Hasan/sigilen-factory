@@ -21,6 +21,8 @@ Your job is to **fail closed**: approve ONLY if every acceptance criterion is ge
 {{GIT_DIFF}}
 ```
 
+{{PREVIOUS_REVIEW}}
+
 {{UI_SCREENSHOTS}}
 
 ## Project Rules (Learned From This Repo's Reviews)

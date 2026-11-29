@@ -102,7 +102,7 @@ test("durable v3: implement, Gate A, review (FAIL), rework, review (PASS), publi
     assert.deepEqual(steps, ["implemented", "gate_a_passed", "gate_b_rework", "gate_a_passed", "gate_b_passed", "pr_open"]);
     assert.equal(read("implementer"), 1, "implemented once");
     assert.equal(read("verifier"), 2, "two reviews; publish reused the sealed pass");
-    assert.equal(read("planner"), 1, "the rework was planned");
+    assert.equal(read("planner"), 0, "the first rework goes straight to the fixer: the planner is kept for a change the reviewer rejects again");
     assert.ok(read("fixer") >= 1, "the fixer ran");
     const wt = path.join(root, "worktrees", "demo-issue-6");
     assert.ok(fs.existsSync(path.join(wt, "fix.txt")) || state.getItem("o/demo", 6).branch, "the fix is part of the published work");

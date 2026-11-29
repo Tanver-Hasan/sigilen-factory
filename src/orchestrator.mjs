@@ -190,9 +190,30 @@ export function issueSize(body) {
  * rewrote a guard test into an assertion that could never pass.
  */
 export function fixerTierFor(failedStep, issueTier = "standard") {
+  // Several failing checks: the fixer needs the effort of the hardest one.
+  if (Array.isArray(failedStep)) {
+    const tiers = failedStep.map((s) => fixerTierFor(s, issueTier));
+    return tiers.includes("high") ? "high" : tiers.includes("standard") ? "standard" : "fast";
+  }
   const name = String(failedStep?.name || "");
   if (/lint|format|fmt|typecheck|migration-numbers/i.test(name)) return "fast";
   return issueTier === "high" ? "high" : "standard";
+}
+
+/**
+ * The fixer's account of a failed Gate A run: every failing check with its output, not only the first.
+ * @param {Array<{ name: string, passed: boolean, output?: string }>} failed
+ * @param {(step: any) => string} [extra] added under each check (failure context, remediation)
+ */
+export function gateAFailureDetails(failed, extra = () => "") {
+  if (!failed.length) return "Unknown Gate A failure";
+  const share = Math.max(1500, Math.floor(9000 / failed.length));
+  const parts = failed.map((s) => {
+    const out = String(s.output || "(no output captured)");
+    const body = [out.length > share ? `...${out.slice(-share)}` : out, extra(s)].filter(Boolean).join("\n\n");
+    return failed.length === 1 ? body : `### Failing check: ${s.name}\n\n${body}`;
+  });
+  return failed.length === 1 ? parts[0] : `${failed.length} checks fail. Fix all of them in this one pass:\n\n${parts.join("\n\n")}`;
 }
 
 /** True when every CLI in the verifier chain is in a cooldown right now. */
@@ -1148,11 +1169,12 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
           gateA = racedGateA;
           racedGateA = null;
         } else if (fixAttempt > 0 && retryCheck) {
-          // Re-run the check the fixer worked on first (fail fast); only when it passes,
+          // Re-run the checks the fixer worked on first (fail fast); only when they pass,
           // run the remaining checks once on the same tree.
-          gateA = await runGateA({ ...gateAArgs, onlyChecks: [retryCheck] });
+          const again = Array.isArray(retryCheck) ? retryCheck : [retryCheck];
+          gateA = await runGateA({ ...gateAArgs, onlyChecks: again });
           if (gateA.passed) {
-            const rest = await runGateA({ ...gateAArgs, skipChecks: [retryCheck] });
+            const rest = await runGateA({ ...gateAArgs, skipChecks: again });
             gateA = { passed: rest.passed, results: [...gateA.results, ...rest.results] };
           }
         } else {
@@ -1166,12 +1188,15 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
 
         if (fixAttempt === config.budgets.maxFixRetries) break;
 
-        const failedStep = gateA.results.find((r) => !r.passed);
-        retryCheck = (repoConfig.gateACommands ?? []).some((c) => c.name === failedStep?.name) ? failedStep.name : null;
+        const failedSteps = gateA.results.filter((r) => !r.passed);
+        const failedStep = failedSteps[0];
+        const configured = failedSteps.map((s) => s.name).filter((n) => (repoConfig.gateACommands ?? []).some((c) => c.name === n));
+        retryCheck = configured.length === failedSteps.length && configured.length > 0 ? (configured.length === 1 ? configured[0] : configured) : null;
+        const failedNames = failedSteps.map((s) => s.name).join(", ");
         // Not this change's failure: every error is in a package the change does not edit and cannot affect (the
         // default branch is broken there, or the environment drifted). No fixer runs and the issue is not blocked: one
         // top-priority issue asks for the default branch to be fixed, and this issue waits for it and resumes by itself.
-        if (retryCheck && process.env.FACTORY_GATE_A_REACH !== "false") {
+        if (retryCheck && failedSteps.length === 1 && process.env.FACTORY_GATE_A_REACH !== "false") {
           const verdict = failureBeyondReach({ output: failedStep.output, changedFiles: diffSummary.changedFiles, checkoutPath: wt.worktreePath });
           if (verdict.foreign) {
             log.warn("gate_a_failure_beyond_reach", { check: failedStep.name, packages: verdict.packages, files: verdict.files.slice(0, 5) });
@@ -1199,7 +1224,8 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
         }
         log.warn("gate_a_retry_fixer", {
           attempt: fixAttempt + 1,
-          failedCheck: failedStep?.name,
+          failedCheck: failedNames || failedStep?.name,
+          failedChecks: failedSteps.length,
         });
 
         updateIssuePipeline(repoFull, issue.number, {
@@ -1214,10 +1240,8 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
           PROJECT_RULES: projectRules({ repoConfig, stateFile: config.runtime.stateFile, worktreePath: wt.worktreePath }),
           ISSUE_NUMBER: issue.number,
           ISSUE_TITLE: issue.title,
-          FAILURE_STAGE: `Gate A (${failedStep?.name || "checks"})`,
-          FAILURE_DETAILS: failedStep?.output
-            ? [failedStep.output, failureContext(failedStep.output), remediationSection(repoConfig, failedStep)].filter(Boolean).join("\n\n")
-            : "Unknown Gate A failure",
+          FAILURE_STAGE: `Gate A (${failedNames || "checks"})`,
+          FAILURE_DETAILS: gateAFailureDetails(failedSteps, (s) => [failureContext(s.output || ""), remediationSection(repoConfig, s)].filter(Boolean).join("\n\n")),
           PREVIOUS_ATTEMPTS:
             priorAttempts.length > 0 ? priorAttempts.join("\n") : "(none — first attempt)",
           ISSUE_BODY: issue.body || "",
@@ -1228,7 +1252,7 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
           state,
           logger: log,
           role: "fixer",
-          tier: fixerTierFor(failedStep, tier),
+          tier: fixerTierFor(failedSteps.length > 1 ? failedSteps : failedStep, tier),
           prompt: fixPrompt,
           resumeSessionId: state.getItem(repoFull, issue.number)?.claudeSessionId || null,
           worktreePath: wt.worktreePath,
@@ -1357,6 +1381,7 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
           worktreePath: wt.worktreePath,
           baseRepoPath: wt.basePath,
           implementerDriver: state.getItem(repoFull, issue.number)?.lastDriver || config.runtime.implementerDriver,
+          previousReview: verifyCycle > 1 ? state.getItem(repoFull, issue.number)?.gateBVerdict || null : null,
         });
 
         if (gateB.rateLimited) return await pauseForRateLimit();
@@ -1493,7 +1518,12 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
         : [];
       const reworkVerdict = { ...gateB.verdict, defects: [...(gateB.verdict?.defects || []), ...threatModelConsistencyDefects(wt.worktreePath, gateB.verdict)] };
       const reworkRules = projectRules({ repoConfig, stateFile: config.runtime.stateFile, worktreePath: wt.worktreePath });
-      const planRes = ["wiring-check", "ui-coverage", "tests-first"].includes(gateB.driver) ? null : await invokeAgent({
+      // The planner is a cold, top-tier run that re-reads the code before every fix. The reviewer's verdict already
+      // names the defects, so the first rework goes straight to the fixer; the planner is kept for a change the
+      // reviewer has rejected before (FACTORY_REWORK_PLANNER=always | never | auto).
+      const plannerMode = process.env.FACTORY_REWORK_PLANNER || "auto";
+      const planFirst = plannerMode === "always" || (plannerMode !== "never" && verifyCycle > 1);
+      const planRes = !planFirst || ["wiring-check", "ui-coverage", "tests-first"].includes(gateB.driver) ? null : await invokeAgent({
         config,
         state,
         logger: log,
@@ -1512,7 +1542,7 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
         ISSUE_NUMBER: issue.number,
         ISSUE_TITLE: issue.title,
         FAILURE_STAGE: "Gate B (Independent Verifier)",
-        FAILURE_DETAILS: `${JSON.stringify(reworkVerdict, null, 2)}${lastReworkPlan ? `\n\n## Fix plan (from a read-only review of the code: follow it and fix every instance, not only the cited line)\n\n${formatReworkPlan(lastReworkPlan)}` : ""}`,
+        FAILURE_DETAILS: `${JSON.stringify(reworkVerdict, null, 2)}\n\nFix the cause, not only the cited line: for each defect, search the change for every other place with the same problem and fix those too. Add or correct the tests the reviewer asked for.${lastReworkPlan ? `\n\n## Fix plan (from a read-only review of the code: follow it and fix every instance, not only the cited line)\n\n${formatReworkPlan(lastReworkPlan)}` : ""}`,
         PREVIOUS_ATTEMPTS:
           priorReworkAttempts.length > 0 ? priorReworkAttempts.join("\n") : "(none — first attempt)",
         ISSUE_BODY: issue.body || "",
