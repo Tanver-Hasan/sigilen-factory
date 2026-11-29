@@ -273,7 +273,8 @@ export async function editIssueLabels(owner, name, issueNumber, { add = [], remo
   for (const l of add) args.push("--add-label", l);
   for (const l of remove) args.push("--remove-label", l);
   if (add.length === 0 && remove.length === 0) return;
-  await ghRun("gh", args, { timeoutMs: 30_000 });
+  // Adding and removing labels gives the same result however often it runs, so a network blip or a 502 is retried.
+  await withRetry(() => ghRun("gh", args, { timeoutMs: 30_000 }));
 }
 
 export async function fetchOpenEpics(owner, name) {

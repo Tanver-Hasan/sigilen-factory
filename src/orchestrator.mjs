@@ -692,7 +692,7 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
         .catch(() => {});
     }, Math.max(1, Number(process.env.FACTORY_CHECKPOINT_MIN) || 5) * 60_000);
     checkpointTimer.unref?.();
-    let implJson = priorState?.implSummary ? { status: "completed", summary: priorState.implSummary } : null;
+    let implJson = priorState?.implSummary ? { status: "completed", summary: priorState.implSummary, split_off: priorState.implSplitOff || [] } : null;
     let racedGateA = null;
 
     if (resumeStage === "implementing") {
@@ -900,7 +900,8 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
           state.upsertItem(repoFull, issue.number, { branch: wt.branch, worktreePath: wt.worktreePath });
         }
       } else {
-        const fullPrompt = restoredNote ? `${implPrompt}\n\n${restoredNote}` : implPrompt;
+        const history = attemptHistoryNote(state.getItem(repoFull, issue.number));
+        const fullPrompt = [implPrompt, restoredNote, history].filter(Boolean).join("\n\n");
         const cutOff = interruptedImplementerSession(state.getItem(repoFull, issue.number));
         if (cutOff) log.info("implementer_session_resumed", { session: cutOff.id, startedAt: cutOff.at });
         implRes = await invokeAgent({
@@ -1066,6 +1067,9 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
       state.upsertItem(repoFull, issue.number, {
         implCompleted: true,
         implSummary: implJson?.summary || "",
+        // Kept on the record: the publish step runs later (and after any restart) and used to rebuild the
+        // implementer's answer from the summary alone, so the follow-up work it split off was never filed.
+        implSplitOff: normaliseSplitOff(implJson?.split_off),
         ...(implCkpt?.saved ? { checkpointSha: implCkpt.sha, checkpointAt: new Date().toISOString() } : {}),
       });
       state.markStage(repoFull, issue.number, "implementedAt");
@@ -1607,7 +1611,10 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
     });
 
     // Work the implementer split off to keep this PR small becomes new issues linked to this one.
-    for (const part of (Array.isArray(implJson?.split_off) ? implJson.split_off : []).slice(0, 5)) {
+    const splitOff = state.getItem(repoFull, issue.number)?.splitOffCreated ? [] : normaliseSplitOff(implJson?.split_off?.length ? implJson.split_off : state.getItem(repoFull, issue.number)?.implSplitOff);
+    // Marked before creating: a crash in the middle then files nothing twice (createIssue also de-duplicates titles).
+    if (splitOff.length) state.upsertItem(repoFull, issue.number, { splitOffCreated: true });
+    for (const part of splitOff) {
       if (!part?.title) continue;
       const labels = (issue.labels || []).filter((l) => !String(l).startsWith("factory:") && l !== config.labels.needsApproval);
       await createIssue(repoConfig.owner, repoConfig.name, {
@@ -1835,10 +1842,19 @@ async function markBlocked(config, repoConfig, issueNumber, state, detail, baseS
   // A block that repeats the same failure (or uses up the attempt budget) also asks the owner, with a summary.
   const seen = recordFailure(state, repoFull, issueNumber, { stage: "blocked", text: detail });
   const repeating = shouldStop(seen);
+  // The record first, GitHub second. When the label edit succeeded and the comment then failed, the throw left the
+  // label "blocked" with the record still "implementing": the step was re-run, and afterwards nothing looked at the
+  // issue again. A failed label edit is repaired by the reconciler (record blocked, label missing).
+  state.upsertItem(repoFull, issueNumber, {
+    stage: "blocked",
+    reason: String(detail || "").slice(0, 4000),
+    blockedBaseSha: observedBaseSha || item?.blockedBaseSha || "",
+    autoUnblockCount: item?.autoUnblockCount || 0,
+  });
   await editIssueLabels(repoConfig.owner, repoConfig.name, issueNumber, {
     add: [config.labels.blocked, ...(repeating ? [config.labels.needsApproval] : [])],
     remove: [config.labels.inProgress],
-  });
+  }).catch(() => {});
   await commentOnIssue(
     repoConfig.owner,
     repoConfig.name,
@@ -1846,7 +1862,7 @@ async function markBlocked(config, repoConfig, issueNumber, state, detail, baseS
     `### Factory Blocked\n\n${detail}${
       repeating ? `\n\n**This keeps failing the same way**, so retrying alone will not help:\n${failureSummary(state.getItem(repoFull, issueNumber))}\n\nRetry with instructions, redesign, or close it from Mission Control.` : ""
     }\n\n_Worktree cleaned up; continuing with remaining unblocked subtasks._`
-  );
+  ).catch(() => {});
   if (config?.runtime?.stateFile) {
     new LessonsAndEvalsStore(path.join(path.dirname(config.runtime.stateFile), "lessons.json")).addLesson(repoFull, {
       source: "blocked",
@@ -2803,6 +2819,34 @@ export async function stopRepeatingPipelineError({ config, repoConfig, state, is
   return { counted: true, repeats: seen.repeats, blocked: true };
 }
 
+/** @param {unknown} list */
+function normaliseSplitOff(list) {
+  return (Array.isArray(list) ? list : [])
+    .filter((p) => p && p.title)
+    .slice(0, 5)
+    .map((p) => ({ title: String(p.title).slice(0, 200), body: String(p.body || "").slice(0, 6000) }));
+}
+
+/**
+ * A short account of what earlier attempts at this issue ran into, for an implementer that starts without their
+ * session. Without it a retry met the same wall with no warning: the record held the failures, the prompt did not.
+ * @param {any} item
+ */
+export function attemptHistoryNote(item) {
+  const failures = Array.isArray(item?.failures) ? item.failures : [];
+  if (failures.length === 0) return "";
+  const lines = [
+    "## What Earlier Attempts At This Issue Ran Into",
+    `This issue has been attempted before and stopped ${failures.length} time(s). The repeated failures, most frequent first:`,
+    failureSummary(item),
+  ];
+  const rejected = Array.isArray(item?.fixRejections) ? item.fixRejections.slice(-3) : [];
+  if (rejected.length) lines.push("Fixes that were not accepted:", ...rejected.map((r) => `- ${String(r).slice(0, 300)}`));
+  if (item?.unblock?.rootCause) lines.push(`The research agent's diagnosis: ${String(item.unblock.rootCause).slice(0, 700)}`);
+  lines.push("Do not repeat an approach that already failed this way. In your summary, say what you did differently this time.");
+  return lines.join("\n");
+}
+
 const RESUME_AFTER_INTERRUPT =
   "The factory restarted while you were working, so your run was cut off; this is the same session continuing. First run `git status` and `git diff` to see which of your edits are in the worktree (the last few may be missing), then carry on with the task from where you stopped, without redoing finished steps. Every instruction from the original task still applies, including the required final answer format.";
 
@@ -2904,7 +2948,10 @@ const INFRA_FAILURE = /command not found|exec: [\w-]+: not found|\bENOENT\b|not 
 /** A failure caused by the factory's environment rather than by the issue. */
 export function isInfraFailure(res) {
   if (res?.rateLimited) return true;
-  return INFRA_FAILURE.test(`${String(res?.stderr || "").slice(-4000)}\n${String(res?.stdout || "").slice(-2000)}`);
+  // stdout is the agent's final answer once it has written one: prose about the task ("returns 401 unauthorized",
+  // "gh is not logged in"). Only a run that produced almost nothing has its stdout read as an error message.
+  const out = String(res?.stdout || "");
+  return INFRA_FAILURE.test(`${String(res?.stderr || "").slice(-4000)}\n${out.length < 600 ? out : ""}`);
 }
 
 function infraSummary(res) {

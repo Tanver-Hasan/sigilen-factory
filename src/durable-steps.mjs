@@ -11,9 +11,15 @@ import { RetryableError, getStepMetadata } from "workflow";
 
 // Transient failures (network, GitHub 5xx or rate limits) are retried by the engine with a growing delay; anything
 // else fails the attempt normally (and counts against the step's maxRetries).
-const TRANSIENT = /ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|socket hang up|fetch failed|\b50[0-4]\b|rate limit|secondary rate|timed out|temporarily unavailable/i;
+// A retry re-runs the whole step, and a step can be hours of agent work. So only the error's own first line and its
+// code are read, never the output it quotes: a test log that says "timed out", or a line number like 502, used to
+// send a multi-hour step round again.
+const TRANSIENT_CODES = new Set(["ECONNRESET", "ETIMEDOUT", "EAI_AGAIN", "ENOTFOUND", "ECONNREFUSED", "EPIPE", "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT"]);
+const TRANSIENT = /\b(?:ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND)\b|socket hang up|fetch failed|\bHTTP 50[0-4]\b|\b50[0-4] (?:Bad Gateway|Service Unavailable|Gateway Time-?out|Internal Server Error)|\b(?:API|secondary) rate limit|rate limit exceeded|(?:connection|connect|request) timed out|temporarily unavailable/i;
 export function isTransientError(err) {
-  return TRANSIENT.test(String(err?.message || err || ""));
+  if (TRANSIENT_CODES.has(String(err?.code || err?.cause?.code || ""))) return true;
+  const head = String(err?.message || err || "").split("\n")[0].slice(0, 300);
+  return TRANSIENT.test(head);
 }
 
 /** Run a step body: record it on the issue timeline (borrowed from LangGraph's state history) and classify failures. */

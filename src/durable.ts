@@ -157,7 +157,7 @@ export async function ensureDecisionWorkflow(repo: string, issue: number, title:
     await start(ownerDecisionWorkflow, [{ repo, issue, title }], { experimental_hook: { token: decisionRunToken(repo, issue) } } as never);
     return true;
   } catch (err) {
-    if (/HookConflict|conflict|already/i.test(`${(err as Error)?.name} ${(err as Error)?.message}`)) return false;
+    if (isRunConflict(err)) return false;
     throw err;
   }
 }
@@ -177,9 +177,22 @@ export async function ensureAfterMergeWorkflow(repo: string, issue: number, pr: 
     await start(afterMergeWorkflow, [{ repo, issue, pr }], { experimental_hook: { token: afterMergeRunToken(repo, issue) } } as never);
     return true;
   } catch (err) {
-    if (/HookConflict|conflict|already/i.test(`${(err as Error)?.name} ${(err as Error)?.message}`)) return true;
+    if (isRunConflict(err)) return true;
     throw err;
   }
+}
+
+/**
+ * True only for the engine's "another run already holds this start token" error. The old test matched the words
+ * "conflict" or "already" anywhere, so a run that failed with a git "merge conflict" or "already checked out" was
+ * reported as "already running", and a failed start could mark a pull request as owned by a run that did not exist.
+ */
+export function isRunConflict(err: unknown): boolean {
+  const e = err as { name?: string; message?: string; constructor?: { name?: string } } | null;
+  if (!e) return false;
+  if (e.name === "HookConflictError" || e.constructor?.name === "HookConflictError") return true;
+  // The same error after it crossed a serialisation boundary and lost its class: its own wording and docs link.
+  return /already owns this hook token|^Hook token .{0,300} (?:is already in use by another workflow|already exists in run )|err\/hook-conflict\b|\bHookConflictError\b/i.test(String(e.message || ""));
 }
 
 const RUNTIME_KEYS = ["implementerDriver", "implementerFailover", "verifierDriver", "verifierFailover"];
@@ -196,7 +209,7 @@ export async function runIssueDurably(args: { config: { runtime: Record<string, 
     const run = await start(issuePipelineWorkflowV3, [{ repo, issue: args.issue.number, epic: args.epic?.number ?? null, runtime }], { experimental_hook: { token: issueRunToken(repo, args.issue.number) } } as never);
     return (await (run as unknown as { returnValue: Promise<Record<string, unknown>> }).returnValue) ?? { status: "unknown", issue: args.issue.number };
   } catch (err) {
-    if (/HookConflict|conflict|already/i.test(`${(err as Error)?.name} ${(err as Error)?.message}`)) {
+    if (isRunConflict(err)) {
       owned = false; // another (resumed) run owns the issue: keep its flag
       return { status: "already_running", issue: args.issue.number };
     }
@@ -249,7 +262,7 @@ export async function ensurePrPilotWorkflow(repo: string, issue: number, pr: num
     await start(prPilotWorkflow, [{ repo, issue, pr }], { experimental_hook: { token: prPilotRunToken(repo, pr) } } as never);
     return true;
   } catch (err) {
-    if (/HookConflict|conflict|already/i.test(`${(err as Error)?.name} ${(err as Error)?.message}`)) return true;
+    if (isRunConflict(err)) return true;
     throw err;
   }
 }
