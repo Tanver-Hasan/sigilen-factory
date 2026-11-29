@@ -111,3 +111,44 @@ test("work on an open pull request does not count against the build slots", () =
   assert.equal(r.slots.averageUsed, 2);
   assert.equal(r.slots.utilisationPct, 67);
 });
+
+test("a resumed branch that is behind the default branch gets its fixes before the checks run", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const { mergeDefaultBranchIfBehind } = await import("../src/worktree.mjs");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "vf-behind-"));
+  const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args], { cwd, stdio: "pipe" }).toString();
+  try {
+    const origin = path.join(root, "origin");
+    const work = path.join(root, "work");
+    fs.mkdirSync(origin);
+    git(origin, "init", "-q", "-b", "main");
+    fs.writeFileSync(path.join(origin, "tsconfig.json"), "{}\n");
+    fs.writeFileSync(path.join(origin, "a.txt"), "one\n");
+    git(origin, "add", "-A");
+    git(origin, "commit", "-q", "-m", "base");
+    git(root, "clone", "-q", origin, work);
+    git(work, "checkout", "-q", "-b", "factory/issue-1");
+    fs.writeFileSync(path.join(work, "feature.txt"), "work\n");
+    git(work, "add", "-A");
+    git(work, "commit", "-q", "-m", "feature");
+    assert.deepEqual(await mergeDefaultBranchIfBehind({ worktreePath: work }), { merged: false, behind: 0 });
+
+    fs.writeFileSync(path.join(origin, "tsconfig.json"), '{ "preserveSymlinks": true }\n');
+    git(origin, "commit", "-q", "-am", "fix on main");
+    assert.deepEqual(await mergeDefaultBranchIfBehind({ worktreePath: work }), { merged: true, behind: 1 });
+    assert.match(fs.readFileSync(path.join(work, "tsconfig.json"), "utf8"), /preserveSymlinks/);
+    assert.equal(fs.readFileSync(path.join(work, "feature.txt"), "utf8"), "work\n");
+
+    // Uncommitted work is left alone; a conflict is undone.
+    fs.writeFileSync(path.join(origin, "a.txt"), "main side\n");
+    git(origin, "commit", "-q", "-am", "main edits a");
+    fs.writeFileSync(path.join(work, "a.txt"), "local edit\n");
+    assert.equal((await mergeDefaultBranchIfBehind({ worktreePath: work })).reason, "uncommitted changes");
+    git(work, "commit", "-q", "-am", "branch edits a");
+    assert.deepEqual(await mergeDefaultBranchIfBehind({ worktreePath: work }), { merged: false, behind: 1, reason: "conflict" });
+    assert.equal(git(work, "status", "--porcelain").trim(), "");
+    assert.equal(fs.readFileSync(path.join(work, "a.txt"), "utf8"), "local edit\n");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

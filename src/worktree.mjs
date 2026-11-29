@@ -277,6 +277,31 @@ export async function getDiffSummary(worktreePath, defaultBranch = "main") {
 }
 
 /** Branches the factory may push: under FACTORY_BRANCH_PREFIX (factory/), never main or master. */
+/**
+ * A resumed branch that was cut from an older default branch misses fixes that landed since, and then fails checks
+ * in code it never touched (#1155: a dashboard tsconfig fix on main, three commits ahead of the branch's base).
+ * Merges the default branch in when the branch is behind and the tree is clean; a conflict is undone and left for
+ * the pull request stage.
+ * @param {{ worktreePath: string, defaultBranch?: string, run?: typeof runCmd }} input
+ */
+export async function mergeDefaultBranchIfBehind({ worktreePath, defaultBranch = "main", run = runCmd }) {
+  const git = (args, extra = {}) => run("git", ["-C", worktreePath, ...args], { timeoutMs: 120_000, ...extra });
+  const out = async (args) => { const r = await git(args); return r.code === 0 ? String(r.stdout || "").trim() : null; };
+  await run("git", [...gitAuthArgs(), "-C", worktreePath, "fetch", "--quiet", "origin", `+refs/heads/${defaultBranch}:refs/remotes/origin/${defaultBranch}`], { timeoutMs: 120_000 }).catch(() => null);
+  const behind = Number(await out(["rev-list", "--count", `HEAD..origin/${defaultBranch}`]));
+  if (!Number.isFinite(behind) || behind === 0) return { merged: false, behind: 0 };
+  const dirty = await out(["status", "--porcelain", "--untracked-files=no"]);
+  if (dirty === null || dirty !== "") return { merged: false, behind, reason: "uncommitted changes" };
+  const gitName = process.env.FACTORY_GIT_NAME || "VerifyX Factory";
+  const gitEmail = process.env.FACTORY_GIT_EMAIL || "verifyx-factory@users.noreply.github.com";
+  const res = await run("git", ["-c", `user.name=${gitName}`, "-c", `user.email=${gitEmail}`, "-C", worktreePath, "merge", "--no-edit", "--no-verify", `origin/${defaultBranch}`], { timeoutMs: 120_000 });
+  if (res.code !== 0) {
+    await git(["merge", "--abort"]);
+    return { merged: false, behind, reason: "conflict" };
+  }
+  return { merged: true, behind };
+}
+
 export function assertPushableBranch(branch) {
   const prefix = process.env.FACTORY_BRANCH_PREFIX || "factory/";
   const b = String(branch || "");

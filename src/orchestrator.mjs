@@ -102,6 +102,7 @@ import {
   commitAndPush,
   createIssueWorktree,
   ensureWorkerOwnership,
+  mergeDefaultBranchIfBehind,
   getDiffSummary,
   releaseIssueWorktree,
   removeIssueWorktree,
@@ -630,6 +631,11 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
 
   let checkpointTimer = null;
   let restoredNote = "";
+  if (process.env.FACTORY_MERGE_MAIN_ON_RESUME !== "false") {
+    const sync = await mergeDefaultBranchIfBehind({ worktreePath: wt.worktreePath, defaultBranch: repoConfig.defaultBranch }).catch((err) => ({ merged: false, behind: 0, reason: String(err?.message || err).slice(0, 160) }));
+    if (sync.merged || sync.reason) log.info("branch_synced_with_default", sync);
+    if (sync.merged) await ensureWorkerOwnership(wt.worktreePath, { force: true }).catch(() => {});
+  }
   try {
     // Progress is never lost: restore the checkpoint when the worktree has no local changes
     // (fresh clone, or a resumed branch tip that was reset to main) so Gate B rework does not
