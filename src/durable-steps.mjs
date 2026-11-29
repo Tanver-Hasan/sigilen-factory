@@ -150,6 +150,9 @@ async function _runIssuePipelineStep(input, { stopAfter = null, startCycle = 1 }
   const names = (labels = []) => labels.map((l) => (typeof l === "string" ? l : l?.name)).filter(Boolean);
   const issue = await fetchSingleIssue(repoConfig.owner, repoConfig.name, input.issue);
   const epic = input.epic ? await fetchSingleIssue(repoConfig.owner, repoConfig.name, input.epic).catch(() => null) : null;
+  // Work outside the epic in focus gives its slot back when that epic has work waiting (once; its work is saved).
+  const yielded = await yieldToFocus({ input, config, repoConfig }).catch(() => null);
+  if (yielded) return yielded;
   return withStore(async (state) => {
     const res = await processSingleIssue({
       config,
@@ -162,6 +165,61 @@ async function _runIssuePipelineStep(input, { stopAfter = null, startCycle = 1 }
       startCycle,
     });
     return JSON.parse(JSON.stringify(res ?? {}));
+  });
+}
+
+let focusMembersCache = { at: 0, epic: 0, members: [] };
+/** The epic in focus (from focus.json next to the state file), or null. */
+function focusEpicNumber(config) {
+  try {
+    const focus = JSON.parse(fs.readFileSync(path.join(path.dirname(config.runtime.stateFile), "focus.json"), "utf8"));
+    return Number(focus?.epic) || null;
+  } catch {
+    return null;
+  }
+}
+async function yieldToFocus({ input, config, repoConfig }) {
+  const focusEpic = focusEpicNumber(config);
+  if (!focusEpic || Number(input.epic) === focusEpic) return null;
+  const { fetchEpicWithSubIssues, commentOnIssue } = await import("./github.mjs");
+  const { getLiveAgentsSnapshot, usedBuildSlots, finishIssuePipeline } = await import("./drivers/stream-tracker.mjs");
+  const { shouldYieldToFocus } = await import("./focus.mjs");
+  const { parkedLabelsFor } = await import("./parking.mjs");
+  const { saveCheckpoint } = await import("./checkpoint.mjs");
+  if (focusMembersCache.epic !== focusEpic || Date.now() - focusMembersCache.at > 5 * 60_000) {
+    const loaded = await fetchEpicWithSubIssues(repoConfig.owner, repoConfig.name, focusEpic);
+    focusMembersCache = { at: Date.now(), epic: focusEpic, members: loaded?.subIssues || [] };
+  }
+  return withStore(async (state) => {
+    const items = (state.listItems?.() || []).filter((it) => it.repo === input.repo);
+    const item = state.getItem(input.repo, input.issue) || null;
+    const pipelines = getLiveAgentsSnapshot().pipelines || [];
+    const live = new Set(pipelines.filter((p) => p.repo === input.repo && p.issueNumber !== input.issue).map((p) => p.issueNumber));
+    // This issue's own slot counts as used: it is about to take it.
+    const used = usedBuildSlots({ pipelines: pipelines.filter((p) => p.issueNumber !== input.issue), stageOf: (p) => state.getItem(p.repo, p.issueNumber)?.stage }) + 1;
+    const verdict = shouldYieldToFocus({
+      issueNumber: input.issue,
+      item,
+      focusEpic,
+      members: focusMembersCache.members,
+      items,
+      live,
+      labels: config.labels,
+      parkedLabels: parkedLabelsFor(repoConfig, config?.runtime?.stateFile),
+      slots: { used, max: Number(config.runtime.concurrency) || 2 },
+    });
+    if (!verdict.yield) return null;
+    const worktreePath = path.join(config.runtime.worktreesDir, `${repoConfig.name}-issue-${input.issue}`);
+    const saved = fs.existsSync(worktreePath) ? await saveCheckpoint({ worktreePath, issueNumber: input.issue }).catch(() => null) : null;
+    state.upsertItem(input.repo, input.issue, {
+      yieldedToFocus: focusEpic,
+      yieldedAt: new Date().toISOString(),
+      ...(saved?.saved ? { checkpointSha: saved.sha, checkpointAt: new Date().toISOString(), checkpointOnGithub: Boolean(saved.pushed) } : {}),
+    });
+    state.recordEvent(input.repo, input.issue, "yielded_to_focus", { focusEpic, waiting: verdict.waiting });
+    finishIssuePipeline(input.repo, input.issue);
+    await commentOnIssue(repoConfig.owner, repoConfig.name, input.issue, `### Paused for the focus epic\n\nEpic #${focusEpic} is in focus and has work waiting for a build slot (${(verdict.waiting || []).map((n) => `#${n}`).join(", ")}), so this issue gave its slot back. Its work is saved and it continues by itself when the focus epic has nothing left to start.`).catch(() => {});
+    return { status: "yielded_to_focus", issue: input.issue, focusEpic, waiting: verdict.waiting };
   });
 }
 
