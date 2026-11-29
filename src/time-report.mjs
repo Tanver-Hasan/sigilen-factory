@@ -85,16 +85,25 @@ export function issueTime({ issue, title = "", stage = "", events = [], logs = [
   // Agent runs that started and never reported a result (failed, cut off by a restart, or replaced by another start):
   // their time is real agent time that produced nothing. Only a completed run logs its duration, so these are timed
   // from their start to whatever ended them, capped at four hours, with downtime taken out.
+  // Reviewers run several at once on one issue (the security ensemble), so their starts are queued and matched to
+  // results in order; an implementer or fixer runs one at a time, so a new start means the earlier run is gone.
   const open = new Map();
+  const SERIAL = new Set(["implementer", "fixer"]);
   let lostMs = 0;
   let lostRuns = 0;
+  const lostBy = {};
   const lose = (role, endedAt) => {
-    const startedAt = open.get(role);
-    open.delete(role);
+    const queue = open.get(role) || [];
+    const startedAt = queue.shift();
+    if (!queue.length) open.delete(role);
     if (!startedAt) return;
     const end = Math.min(endedAt, startedAt + 4 * 3_600_000);
-    lostMs += Math.max(0, end - startedAt - overlap(startedAt, end, windows));
+    const ms = Math.max(0, end - startedAt - overlap(startedAt, end, windows));
+    lostMs += ms;
     lostRuns++;
+    const b = (lostBy[role] ||= { runs: 0, ms: 0 });
+    b.runs++;
+    b.ms += ms;
   };
   const ordered = [...logs].sort((a, b) => String(a.ts || "").localeCompare(String(b.ts || "")));
   for (const r of ordered) {
@@ -103,15 +112,19 @@ export function issueTime({ issue, title = "", stage = "", events = [], logs = [
     switch (r.event) {
       case "agent_invoke_start": {
         const role = r.role || "agent";
-        if (open.has(role)) lose(role, t);
-        open.set(role, t);
+        if (SERIAL.has(role)) while (open.has(role)) lose(role, t);
+        open.set(role, [...(open.get(role) || []), t]);
         break;
       }
       case "agent_invoke_complete": {
         const a = (agents[r.role || "agent"] ||= { runs: 0, ms: 0 });
         a.runs++;
         a.ms += Number(r.durationMs) || 0;
-        open.delete(r.role || "agent");
+        {
+          const queue = open.get(r.role || "agent") || [];
+          queue.shift();
+          if (!queue.length) open.delete(r.role || "agent");
+        }
         break;
       }
       case "gate_a_check_done": {
@@ -151,10 +164,13 @@ export function issueTime({ issue, title = "", stage = "", events = [], logs = [
     }
   }
   // A run still open at the end: when a downtime began after it started, that is where it ended.
-  for (const [role, startedAt] of [...open]) {
-    const cut = windows.find((w) => w.from >= startedAt);
-    if (cut) lose(role, cut.from);
-    else open.delete(role); // still running now: not lost, and not yet finished
+  for (const [role, queue] of [...open]) {
+    for (const startedAt of [...queue]) {
+      const cut = windows.find((w) => w.from >= startedAt);
+      if (cut) lose(role, cut.from);
+      else queue.shift(); // still running now: not lost, and not yet finished
+    }
+    open.delete(role);
   }
   const agentMs = Object.values(agents).reduce((a, b) => a + b.ms, 0);
   const checkMs = Object.values(checks).reduce((a, b) => a + b.ms, 0);
@@ -184,6 +200,7 @@ export function issueTime({ issue, title = "", stage = "", events = [], logs = [
     betweenStepsMin: round(between),
     lostAgentMin: round(lostMs),
     lostAgentRuns: lostRuns,
+    lostByRole: Object.fromEntries(Object.entries(lostBy).map(([k, v]) => [k, { runs: v.runs, min: round(v.ms) }])),
     biggest: parts[0] ? { what: parts[0].what, min: round(parts[0].ms), share: total > 0 ? Math.round((100 * parts[0].ms) / total) : 0 } : null,
     parts: parts.slice(0, 5).map((p) => ({ what: p.what, min: round(p.ms) })),
   };
@@ -202,9 +219,15 @@ export function summarizeTime(list, { windows = [], from = 0, to = Date.now() } 
   let between = 0;
   let lostMin = 0;
   let lostRuns = 0;
+  const lostByRole = {};
   for (const p of list) {
     lostMin += p.lostAgentMin || 0;
     lostRuns += p.lostAgentRuns || 0;
+    for (const [k, v] of Object.entries(p.lostByRole || {})) {
+      const b = (lostByRole[k] ||= { runs: 0, min: 0 });
+      b.runs += v.runs;
+      b.min += v.min;
+    }
     for (const [k, min] of Object.entries(p.byKind)) totals[k] = (totals[k] || 0) + min;
     for (const [k, v] of Object.entries(p.agents)) {
       const a = (agent[k] ||= { runs: 0, min: 0 });
@@ -249,6 +272,7 @@ export function summarizeTime(list, { windows = [], from = 0, to = Date.now() } 
     betweenStepsMin: between,
     lostAgentMin: lostMin,
     lostAgentRuns: lostRuns,
+    lostByRole,
     agents: agent,
     checks: Object.fromEntries(Object.entries(check).sort((a, b) => b[1].min - a[1].min).slice(0, 8)),
     counts,

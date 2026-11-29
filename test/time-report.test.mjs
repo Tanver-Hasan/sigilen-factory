@@ -112,3 +112,20 @@ test("an agent run that never reported a result is counted as time that produced
   const s = summarizeTime([t], { windows, from: T("00:00"), to: T("22:30") });
   assert.match(s.findings.join("\n"), /3 agent run\(s\) ended without a result[^\n]*about 42 min of agent time that produced nothing, against 15 min that did/);
 });
+
+test("reviewers that run side by side are not read as one replacing the other", () => {
+  const t = issueTime({
+    issue: 6,
+    stage: "gate_b",
+    now: T("05:00"),
+    events: [stage("03:00", "gate_a_passed", "gate_b")],
+    logs: [
+      log("03:00", "agent_invoke_start", { role: "verifier" }),
+      log("03:00", "agent_invoke_start", { role: "verifier" }),
+      log("03:02", "agent_invoke_complete", { role: "verifier", durationMs: 120_000 }),
+      log("03:03", "agent_invoke_complete", { role: "verifier", durationMs: 180_000 }),
+    ],
+  });
+  assert.equal(t.lostAgentRuns, 0);
+  assert.deepEqual(t.agents.verifier, { runs: 2, min: 5 });
+});
