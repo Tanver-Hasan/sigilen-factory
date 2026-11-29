@@ -35,3 +35,31 @@ test("other started work runs only when the epic has nothing to start, and never
   assert.match(strict.why, /focus is strict/);
   assert.deepEqual(pickNextClaim({ interrupted: [], eligible: [], epicNumbers: EPIC }), { issue: null, resumed: false, why: "nothing to start" });
 });
+
+test("groundwork outside the epic that nobody has started is claimed for it", async () => {
+  const { loadOutsideGroundwork, neededByEpic } = await import("../src/orchestrator.mjs");
+  const items = [
+    { issueNumber: 1350, stage: "waiting_dependency", waitingOn: [1336] },
+    { issueNumber: 1140, stage: "waiting_dependency", waitingOn: [1317] },
+    { issueNumber: 1091, stage: "waiting_dependency", waitingOn: [1336] }, // another epic also waits for 1336
+    { issueNumber: 1336, stage: "queued" },
+    { issueNumber: 1317, stage: "queued" },
+  ];
+  const epic = new Set([1140, 1350, 1130]);
+  assert.deepEqual([...neededByEpic(epic, items)].sort(), [1317, 1336]);
+  const gh = {
+    1336: { number: 1336, state: "OPEN", labels: ["factory:queued"], title: "Config-side organization records" },
+    1317: { number: 1317, state: "OPEN", labels: ["factory:queued", "needs-owner-approval"] },
+  };
+  const found = await loadOutsideGroundwork({
+    config: { labels: { queued: "factory:queued", blocked: "factory:blocked", needsApproval: "needs-owner-approval", inProgress: "factory:in-progress" } },
+    repoConfig: { owner: "o", name: "r" },
+    epicNumbers: epic,
+    items,
+    fetchIssue: async (_o, _r, n) => gh[n] || null,
+  });
+  assert.deepEqual(found.map((i) => i.number), [1336], "ready groundwork is offered; one that waits for the owner is not");
+
+  const pick = pickNextClaim({ interrupted: [issue(1041)], eligible: [issue(1130)], groundworkEligible: found, epicNumbers: epic, items });
+  assert.deepEqual([pick.issue.number, pick.why], [1336, "work the focus epic is waiting for"], "before new work in the epic, and before another epic's started work");
+});

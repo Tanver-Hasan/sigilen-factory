@@ -2351,11 +2351,22 @@ export async function runFactoryPass({
 
     // The epic in focus comes first. Started work outside it used to be resumed before anything in the epic, so a
     // focus on one epic still spent its slots on another epic's unfinished issues.
+    const epicNumbers = new Set((loaded.issues || []).map((i) => i.number));
+    const recorded = (state.listItems?.() || []).filter((it) => it.repo === repoFull);
+    // An issue that only declares "Depends on #N" in its text has no record yet: its dependencies count as well.
+    const declared = (loaded.plan.skipped || [])
+      .filter((s) => s.reason === "waiting_on_dependencies" && s.openDeps?.length && !recorded.some((it) => it.issueNumber === s.issue.number && it.waitingOn?.length))
+      .map((s) => ({ issueNumber: s.issue.number, stage: "waiting_dependency", waitingOn: s.openDeps }));
+    const repoItems = [...recorded, ...declared];
+    // Groundwork that lives outside the epic and has not been started is not in the epic's list, so nothing here
+    // could claim it: the epic's issues waited for work that only another epic's pass would ever start.
+    const outsideGroundwork = await loadOutsideGroundwork({ config, repoConfig, epicNumbers, items: repoItems, skip: new Set(interrupted.map((i) => i.number)) }).catch(() => []);
     const pick = pickNextClaim({
       interrupted,
       eligible: loaded.plan.eligible.map((e) => e.issue).filter((i) => !isClaimedElsewhere(i.number)),
-      epicNumbers: new Set((loaded.issues || []).map((i) => i.number)),
-      items: (state.listItems?.() || []).filter((it) => it.repo === repoFull),
+      groundworkEligible: outsideGroundwork.filter((i) => !isClaimedElsewhere(i.number)),
+      epicNumbers,
+      items: repoItems,
     });
     if (pick.issue && pick.why !== lastPickWhy.get(pick.issue.number)) {
       lastPickWhy.set(pick.issue.number, pick.why);
@@ -2981,20 +2992,9 @@ export function attemptHistoryNote(item) {
 }
 
 const lastPickWhy = new Map();
-/**
- * Which issue a free slot takes, in this order:
- *  1. started work inside the epic (finish what is started);
- *  2. started work outside the epic that an issue of the epic is waiting for (its groundwork);
- *  3. new work inside the epic;
- *  4. other started work outside the epic, only when the epic has nothing to start
- *     (never, with FACTORY_FOCUS_STRICT=true).
- * @param {{ interrupted: any[], eligible: any[], epicNumbers: Set<number>, items?: any[], strict?: boolean }} input
- * @returns {{ issue: any | null, resumed: boolean, why: string }}
- */
-export function pickNextClaim({ interrupted = [], eligible = [], epicNumbers = new Set(), items = [], strict = process.env.FACTORY_FOCUS_STRICT === "true" }) {
-  const inside = interrupted.find((i) => epicNumbers.has(i.number));
-  if (inside) return { issue: inside, resumed: true, why: "started work in the focus epic" };
-  // Everything the epic's issues wait for, through any number of steps.
+
+/** Everything the epic's issues wait for, through any number of steps (issue numbers; the epic's own are left out). */
+export function neededByEpic(epicNumbers, items = []) {
   const byNumber = new Map(items.map((it) => [it.issueNumber, it]));
   const needed = new Set();
   const stack = [...epicNumbers];
@@ -3006,8 +3006,51 @@ export function pickNextClaim({ interrupted = [], eligible = [], epicNumbers = n
       stack.push(d);
     }
   }
+  for (const n of epicNumbers) needed.delete(n);
+  return needed;
+}
+
+/**
+ * Issues outside the epic that its issues wait for and that are ready to start: open, queued, not in anyone's
+ * hands (blocked, waiting for the owner, in progress, deferred) and not themselves waiting. Most-needed first.
+ * @param {{ config: any, repoConfig: any, epicNumbers: Set<number>, items: any[], skip?: Set<number>, fetchIssue?: Function, limit?: number }} input
+ */
+export async function loadOutsideGroundwork({ config, repoConfig, epicNumbers, items = [], skip = new Set(), fetchIssue = fetchSingleIssue, limit = 8 }) {
+  const needed = [...neededByEpic(epicNumbers, items)].filter((n) => !skip.has(n));
+  if (needed.length === 0) return [];
+  const byNumber = new Map(items.map((it) => [it.issueNumber, it]));
+  const L = config.labels;
+  const held = (n) => items.filter((it) => it.stage === "waiting_dependency" && (it.waitingOn || []).map(Number).includes(n)).length;
+  const out = [];
+  for (const n of needed.sort((a, b) => held(b) - held(a) || a - b).slice(0, limit)) {
+    const item = byNumber.get(n);
+    if (item?.deferred || ["waiting_dependency", "blocked", "needs_owner_approval", "pr_open", "ready_for_review", "merged", "monitoring_deploy", "deployed", "completed"].includes(item?.stage)) continue;
+    const found = await Promise.resolve(fetchIssue(repoConfig.owner, repoConfig.name, n)).catch(() => null);
+    if (!found || String(found.state || "").toUpperCase() !== "OPEN" || found.hasOpenPr) continue;
+    const labels = (found.labels || []).map((l) => (typeof l === "string" ? l : l?.name)).filter(Boolean);
+    if (!labels.includes(L.queued) || labels.includes(L.blocked) || labels.includes(L.needsApproval) || labels.includes(L.inProgress) || labels.includes("deferred") || labels.includes("epic")) continue;
+    out.push({ ...found, number: n, labels });
+  }
+  return out;
+}
+/**
+ * Which issue a free slot takes, in this order:
+ *  1. started work inside the epic (finish what is started);
+ *  2. started work outside the epic that an issue of the epic is waiting for (its groundwork);
+ *  3. new work inside the epic;
+ *  4. other started work outside the epic, only when the epic has nothing to start
+ *     (never, with FACTORY_FOCUS_STRICT=true).
+ * Groundwork the epic waits for that has not been started yet (`groundworkEligible`) goes between 2 and 3.
+ * @param {{ interrupted: any[], eligible: any[], groundworkEligible?: any[], epicNumbers: Set<number>, items?: any[], strict?: boolean }} input
+ * @returns {{ issue: any | null, resumed: boolean, why: string }}
+ */
+export function pickNextClaim({ interrupted = [], eligible = [], groundworkEligible = [], epicNumbers = new Set(), items = [], strict = process.env.FACTORY_FOCUS_STRICT === "true" }) {
+  const inside = interrupted.find((i) => epicNumbers.has(i.number));
+  if (inside) return { issue: inside, resumed: true, why: "started work in the focus epic" };
+  const needed = neededByEpic(epicNumbers, items);
   const groundwork = interrupted.find((i) => needed.has(i.number));
   if (groundwork) return { issue: groundwork, resumed: true, why: "started work the focus epic is waiting for" };
+  if (groundworkEligible[0]) return { issue: groundworkEligible[0], resumed: false, why: "work the focus epic is waiting for" };
   if (eligible[0]) return { issue: eligible[0], resumed: false, why: "next issue in the focus epic" };
   const outside = strict ? null : interrupted[0] || null;
   if (outside) return { issue: outside, resumed: true, why: "the focus epic has nothing to start; finishing started work outside it" };

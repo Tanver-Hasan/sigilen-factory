@@ -110,6 +110,7 @@ export function diagnoseIssue({ item, events = [], live = {}, drivers = {}, grou
     const lost = idleMin !== null && idleMin >= quietMin;
     return out(lost ? "stuck" : "waiting", `Recorded as ${stage.replace(/_/g, " ")}, but nothing is running for it${idleMin !== null ? ` (last activity ${ago(idleMin)})` : ""}.`, "the next pass to resume it", !claimsOn ? "Claims are switched off: nothing resumes until they are on." : cooling.length && cooling.length >= Object.keys(drivers).length ? "Every agent CLI is cooling down." : "Resumed from its saved work on the next pass, when a slot is free.");
   }
+  if (item?.deferred && !DONE.has(stage)) return out("needs_owner", "Deferred by you: the factory leaves it alone until you resume it.", "you to resume it", null);
   if (stage === "queued" || stage === "approved") {
     const why = events.find((e) => e.type === "not_started");
     const reason = why ? `${String(why.data?.reason || "").replace(/_/g, " ")}${why.data?.detail ? ` (${clip(why.data.detail, 120)})` : ""}` : null;
