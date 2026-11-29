@@ -427,6 +427,26 @@ export const FACTORY_MARKER = "<!-- verifyx-factory -->";
 export const isFactoryComment = (comment) =>
   String(comment?.body || "").includes(FACTORY_MARKER) || /\[bot\]$/.test(String(comment?.author || ""));
 
+const FACTORY_HEADING = /^\s*(?:<!--\s*factory|## Task brief|### (?:Factory|Claimed|Auto-Clarified|Coordinator|Waiting for prerequisites|Back in the queue|Split|Work in progress|Paused|Resuming|No longer waiting|Deploy|Stopped|Closing|\d+ issues? (?:is|are) waiting))/i;
+const OWNER_VIA_UI = /^\s*### Owner Approval \(via Mission Control\)\s*/;
+/**
+ * The owner's own words on an issue: a comment they wrote on GitHub, or instructions they gave through Mission
+ * Control (which the factory posts for them). Everything the factory wrote for itself is left out, including older
+ * comments from before it marked its own, which are recognised by their headings.
+ * @param {{ body?: string, author?: string }} comment
+ * @returns {string} the owner's text, or "" when the comment is not the owner's own
+ */
+export function ownersOwnText(comment) {
+  const body = String(comment?.body || "");
+  if (/\[bot\]$/.test(String(comment?.author || ""))) return "";
+  if (OWNER_VIA_UI.test(body)) {
+    const said = body.replace(OWNER_VIA_UI, "").replace(FACTORY_MARKER, "").trim();
+    return /^approved to proceed\.?$/i.test(said) ? "" : said;
+  }
+  if (body.includes(FACTORY_MARKER) || FACTORY_HEADING.test(body)) return "";
+  return body.trim();
+}
+
 export async function commentOnIssue(owner, name, issueNumber, rawBody) {
   const body = String(rawBody).includes(FACTORY_MARKER) ? String(rawBody) : `${rawBody}\n\n${FACTORY_MARKER}`;
   // The same comment on the same issue within 10 minutes is a duplicate (overlapping runs, retries).
@@ -603,6 +623,7 @@ export async function fetchPrDetails(owner, name, prNumber) {
           mergeStateStatus
           headRefName
           headRefOid
+          createdAt
           isDraft
           autoMergeRequest { enabledAt }
           mergedAt

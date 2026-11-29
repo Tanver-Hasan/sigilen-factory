@@ -89,7 +89,7 @@ import { factoryBuildId, researchBlockedIssues, retryFactoryFaults, unblockResea
 import { buildResearchRuntimeConfig, getProjectKnowledge, refreshCuratedKnowledge, takeResearchBudget } from "./project-knowledge.mjs";
 import { blockCause } from "./ops.mjs";
 import { recordPapercuts } from "./papercuts.mjs";
-import { archiveBranchName, fetchPrDetails, keepCommitOnBranch, rerunFailedRuns } from "./github.mjs";
+import { archiveBranchName, fetchPrDetails, keepCommitOnBranch, ownersOwnText, rerunFailedRuns } from "./github.mjs";
 import { parseDependencies, planBacklog, selectModelTier } from "./scheduler.mjs";
 import { beginAttempt, listAttempts, rankDriversByEvidence, setOutcome, updateAttempt } from "./evals.mjs";
 import { raceAttempts } from "./race.mjs";
@@ -654,6 +654,15 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
     tier,
   });
 
+  // What the owner wrote on the issue, for every agent in the pipeline. Only the implementer used to be given the
+  // issue's comments, once, when it started: a decision posted while the work was in review reached neither the
+  // fixer nor the reviewer. It is added to the issue text they all receive, and read again at every step.
+  try {
+    const ownerNotes = ownerNotesBlock(await fetchIssueComments(repoConfig.owner, repoConfig.name, issue.number, 30), config.reviewBots || []);
+    if (ownerNotes) issue = { ...issue, body: `${issue.body || ""}\n\n${ownerNotes}` };
+  } catch {
+    // The issue text alone is used when the comments cannot be read.
+  }
   let checkpointTimer = null;
   let restoredNote = "";
   if (process.env.FACTORY_MERGE_MAIN_ON_RESUME !== "false") {
@@ -2516,7 +2525,12 @@ export async function runFactoryPass({
               title: candClaim.issue.title,
               tier: selectModelTier(candClaim.issue.labels),
             });
-            if (activeIssues.length === 0 && autoAdvanceEpic && !triedEpics.has(cand.number)) {
+            // The focus moves to another epic only when the epic in focus is finished (every issue closed). It used to
+            // move whenever that epic had nothing to start at the moment (issues deferred, parked or waiting for the
+            // owner), which rewrote the owner's focus: on 29 Nov it went from the Scale epic to the browser E2E epic by
+            // itself. Until the epic is finished, other epics only fill idle slots; the focus stays where it was put.
+            const focusFinished = issues.length > 0 && issues.every((i) => String(i.state || "").toUpperCase() === "CLOSED");
+            if (focusFinished && activeIssues.length === 0 && autoAdvanceEpic && !triedEpics.has(cand.number)) {
               const fromEpic = activeEpicNumber;
               activeEpicNumber = cand.number;
               triedEpics.add(cand.number);
@@ -3129,6 +3143,22 @@ export function recordNotStarted({ state, repoFull, skipped = [], queuedLabel, l
   }
   if (recorded.length) logger?.info?.("issues_not_started", { repo: repoFull, issues: recorded.slice(0, 30) });
   return recorded;
+}
+
+/**
+ * The owner's own comments on an issue (not the factory's, not a bot's), newest last, as a section of the issue text.
+ * @param {Array<{ author?: string, authorAssociation?: string, createdAt?: string, body?: string }>} comments
+ * @param {string[]} [allowedBots]
+ */
+export function ownerNotesBlock(comments = [], allowedBots = []) {
+  const own = (comments || [])
+    .filter((c) => isTrustedAuthor({ login: c.author, association: c.authorAssociation }, allowedBots))
+    .map((c) => ({ at: c.createdAt, text: ownersOwnText(c) }))
+    .filter((c) => c.text.length >= 20)
+    .slice(-6);
+  if (own.length === 0) return "";
+  const text = own.map((c) => `**${String(c.at || "").slice(0, 16).replace("T", " ")} UTC:**\n${sanitizeUntrustedText(c.text).slice(0, 2500)}`).join("\n\n---\n\n");
+  return `## Decisions And Instructions From The Owner (posted on this issue; they override the text above where they differ)\n\n${text}`.slice(0, 9000);
 }
 
 const RESUME_AFTER_INTERRUPT =

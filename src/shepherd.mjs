@@ -22,6 +22,8 @@ import { runInSandbox } from "./drivers/sandbox.mjs";
 import { LessonsAndEvalsStore } from "./lessons.mjs";
 import {
   closePullRequest,
+  fetchIssueComments,
+  ownersOwnText,
   archiveBranchName,
   keepCommitOnBranch,
   commentOnIssue,
@@ -109,6 +111,30 @@ export function stopVerdict({ saved, head = "", ciState = "", mergeable = "", fe
  * @param {{ code: number, conflictedFiles: string[] }} input
  * @returns {"clean" | "conflict" | "failed"}
  */
+/**
+ * Decisions the owner wrote on the issue after its pull request was opened. The implementer read the issue's comments
+ * when it started; nothing read them again, so a decision posted later ("pull request 1436 adapts to this before it
+ * merges") reached no agent and the pull request could merge without it. They are treated like review comments: the
+ * pull request is not merged until a fixer has addressed them.
+ * @param {{ comments?: Array<{ author?: string, authorAssociation?: string, createdAt?: string, body?: string }>, since?: string, addressed?: string[], allowedBots?: string[] }} input
+ */
+export function ownerDecisionComments({ comments = [], since = "", addressed = [], allowedBots = [] }) {
+  const done = new Set(addressed || []);
+  const sinceMs = Date.parse(since || "") || 0;
+  const out = [];
+  for (const c of comments) {
+    const at = Date.parse(c?.createdAt || "");
+    if (!Number.isFinite(at) || at <= sinceMs) continue;
+    if (!isTrustedAuthor({ login: c.author, association: c.authorAssociation }, allowedBots)) continue;
+    const body = ownersOwnText(c);
+    if (body.length < 20) continue;
+    const id = `owner-issue-comment:${c.createdAt}`;
+    if (done.has(id)) continue;
+    out.push({ id, kind: "owner_decision_on_issue", author: c.author, createdAt: c.createdAt, body: sanitizeUntrustedText(body).slice(0, 4000) });
+  }
+  return out;
+}
+
 export function classifyMerge({ code, conflictedFiles = [] }) {
   if (conflictedFiles.length > 0) return "conflict";
   return code === 0 ? "clean" : "failed";
@@ -531,6 +557,15 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
       saved?.addressedFeedbackIds || [],
       { allowedBots: [...(config.reviewBots || []), ...devinReviewerLogins()] }
     );
+    // Owner decisions written on the issue since the pull request opened count as feedback to address before merging.
+    if (prBound && issueNumber) {
+      const issueComments = await fetchIssueComments(repoConfig.owner, repoConfig.name, issueNumber, 30).catch(() => []);
+      const decisions = ownerDecisionComments({ comments: issueComments, since: pr.createdAt || saved?.createdAt || "", addressed: saved?.addressedFeedbackIds || [], allowedBots: config.reviewBots || [] });
+      if (decisions.length > 0) {
+        actionableComments.push(...decisions);
+        logger.info("owner_decisions_on_issue", { repo: repoFull, pr: pr.number, issue: issueNumber, count: decisions.length });
+      }
+    }
     const totalUnresolvedFeedback = unresolvedThreads.length + actionableComments.length;
     // Stopped after repeating the same failure: wait for the owner instead of trying again. The stop belongs to the
     // situation it was made in. It used to stay for good, so a pull request whose CI went green afterwards, or that
