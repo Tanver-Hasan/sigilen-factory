@@ -139,12 +139,30 @@ test("a resumed branch that is behind the default branch gets its fixes before t
     assert.match(fs.readFileSync(path.join(work, "tsconfig.json"), "utf8"), /preserveSymlinks/);
     assert.equal(fs.readFileSync(path.join(work, "feature.txt"), "utf8"), "work\n");
 
-    // Uncommitted work is left alone; a conflict is undone.
+    // Uncommitted work that does not collide is carried over the merge.
+    fs.writeFileSync(path.join(origin, "b.txt"), "from main\n");
+    git(origin, "add", "-A");
+    git(origin, "commit", "-q", "-m", "main adds b");
+    fs.writeFileSync(path.join(work, "feature.txt"), "work in progress\n");
+    fs.writeFileSync(path.join(work, "draft.txt"), "untracked\n");
+    assert.deepEqual(await mergeDefaultBranchIfBehind({ worktreePath: work }), { merged: true, behind: 1, carriedUncommitted: true });
+    assert.equal(fs.readFileSync(path.join(work, "b.txt"), "utf8"), "from main\n");
+    assert.equal(fs.readFileSync(path.join(work, "feature.txt"), "utf8"), "work in progress\n");
+    assert.equal(fs.readFileSync(path.join(work, "draft.txt"), "utf8"), "untracked\n");
+    git(work, "add", "-A");
+    git(work, "commit", "-q", "-m", "wip");
+
+    // A conflict, with uncommitted or committed work, is undone.
     fs.writeFileSync(path.join(origin, "a.txt"), "main side\n");
     git(origin, "commit", "-q", "-am", "main edits a");
     fs.writeFileSync(path.join(work, "a.txt"), "local edit\n");
-    assert.equal((await mergeDefaultBranchIfBehind({ worktreePath: work })).reason, "uncommitted changes");
-    git(work, "commit", "-q", "-am", "branch edits a");
+    fs.writeFileSync(path.join(work, "new-untracked.txt"), "kept\n");
+    assert.equal((await mergeDefaultBranchIfBehind({ worktreePath: work })).reason, "conflict with uncommitted work");
+    assert.equal(fs.readFileSync(path.join(work, "a.txt"), "utf8"), "local edit\n", "the uncommitted edit is back as it was");
+    assert.equal(fs.readFileSync(path.join(work, "new-untracked.txt"), "utf8"), "kept\n");
+    assert.equal(git(work, "stash", "list").trim(), "");
+    git(work, "add", "-A");
+    git(work, "commit", "-q", "-m", "branch edits a");
     assert.deepEqual(await mergeDefaultBranchIfBehind({ worktreePath: work }), { merged: false, behind: 1, reason: "conflict" });
     assert.equal(git(work, "status", "--porcelain").trim(), "");
     assert.equal(fs.readFileSync(path.join(work, "a.txt"), "utf8"), "local edit\n");

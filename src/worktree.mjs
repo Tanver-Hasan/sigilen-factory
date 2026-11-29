@@ -280,8 +280,9 @@ export async function getDiffSummary(worktreePath, defaultBranch = "main") {
 /**
  * A resumed branch that was cut from an older default branch misses fixes that landed since, and then fails checks
  * in code it never touched (#1155: a dashboard tsconfig fix on main, three commits ahead of the branch's base).
- * Merges the default branch in when the branch is behind and the tree is clean; a conflict is undone and left for
- * the pull request stage.
+ * Merges the default branch in when the branch is behind. Uncommitted work (a restored checkpoint, an interrupted
+ * run) is set aside and put back on top; if either step conflicts, everything is returned to how it was and the
+ * conflict is left for the pull request stage.
  * @param {{ worktreePath: string, defaultBranch?: string, run?: typeof runCmd }} input
  */
 export async function mergeDefaultBranchIfBehind({ worktreePath, defaultBranch = "main", run = runCmd }) {
@@ -290,16 +291,30 @@ export async function mergeDefaultBranchIfBehind({ worktreePath, defaultBranch =
   await run("git", [...gitAuthArgs(), "-C", worktreePath, "fetch", "--quiet", "origin", `+refs/heads/${defaultBranch}:refs/remotes/origin/${defaultBranch}`], { timeoutMs: 120_000 }).catch(() => null);
   const behind = Number(await out(["rev-list", "--count", `HEAD..origin/${defaultBranch}`]));
   if (!Number.isFinite(behind) || behind === 0) return { merged: false, behind: 0 };
-  const dirty = await out(["status", "--porcelain", "--untracked-files=no"]);
-  if (dirty === null || dirty !== "") return { merged: false, behind, reason: "uncommitted changes" };
+  const before = await out(["rev-parse", "HEAD"]);
+  const dirty = await out(["status", "--porcelain"]);
+  if (dirty === null || !before) return { merged: false, behind, reason: "git status failed" };
   const gitName = process.env.FACTORY_GIT_NAME || "VerifyX Factory";
   const gitEmail = process.env.FACTORY_GIT_EMAIL || "verifyx-factory@users.noreply.github.com";
-  const res = await run("git", ["-c", `user.name=${gitName}`, "-c", `user.email=${gitEmail}`, "-C", worktreePath, "merge", "--no-edit", "--no-verify", `origin/${defaultBranch}`], { timeoutMs: 120_000 });
+  const ident = ["-c", `user.name=${gitName}`, "-c", `user.email=${gitEmail}`, "-C", worktreePath];
+  const stashed = dirty !== "";
+  if (stashed && (await run("git", [...ident, "stash", "push", "--include-untracked", "--quiet"], { timeoutMs: 120_000 })).code !== 0) {
+    return { merged: false, behind, reason: "could not set uncommitted work aside" };
+  }
+  const res = await run("git", [...ident, "merge", "--no-edit", "--no-verify", `origin/${defaultBranch}`], { timeoutMs: 120_000 });
   if (res.code !== 0) {
     await git(["merge", "--abort"]);
+    if (stashed) await git(["stash", "pop", "--quiet"]);
     return { merged: false, behind, reason: "conflict" };
   }
-  return { merged: true, behind };
+  if (stashed && (await git(["stash", "pop", "--quiet"])).code !== 0) {
+    // The uncommitted work does not fit on the new base. A failed pop keeps the stash, so go back and reapply it.
+    await git(["reset", "--hard", "--quiet", before]);
+    await git(["clean", "-fd", "--quiet"]);
+    const back = await git(["stash", "pop", "--quiet"]);
+    return { merged: false, behind, reason: back.code === 0 ? "conflict with uncommitted work" : "conflict with uncommitted work; it is kept in git stash" };
+  }
+  return { merged: true, behind, ...(stashed ? { carriedUncommitted: true } : {}) };
 }
 
 export function assertPushableBranch(branch) {
