@@ -104,6 +104,16 @@ export function stopVerdict({ saved, head = "", ciState = "", mergeable = "", fe
   return { lift: false, situation };
 }
 
+/**
+ * What a `git merge` of the default branch into a pull request's branch told us.
+ * @param {{ code: number, conflictedFiles: string[] }} input
+ * @returns {"clean" | "conflict" | "failed"}
+ */
+export function classifyMerge({ code, conflictedFiles = [] }) {
+  if (conflictedFiles.length > 0) return "conflict";
+  return code === 0 ? "clean" : "failed";
+}
+
 export function summarizeCiRollup(pr, requiredChecks = []) {
   const lastCommit = pr?.commits?.nodes?.[0]?.commit;
   const rollup = lastCommit?.statusCheckRollup;
@@ -730,7 +740,7 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
               timeoutMs: 60_000,
             }
           );
-          await runCmd("git", ["merge", "--no-commit", "--no-ff", `origin/${baseBranch}`], {
+          const mergeRes = await runCmd("git", ["merge", "--no-commit", "--no-ff", `origin/${baseBranch}`], {
             cwd: wt.worktreePath,
             timeoutMs: 60_000,
           });
@@ -743,6 +753,23 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
             .split(/\r?\n/)
             .map((f) => f.trim())
             .filter(Boolean);
+          const merge = classifyMerge({ code: mergeRes.code, conflictedFiles });
+          if (merge === "failed") {
+            // Git could not merge at all (not a conflict). Nothing was learned about the pull request, so this pass
+            // does not count as a failed attempt and must not lead to a rebuild.
+            logger.error("shepherd_merge_failed", { repo: repoFull, pr: pr.number, issue: issueNumber, code: mergeRes.code, error: String(mergeRes.stderr || mergeRes.stdout || "").trim().slice(-400) });
+            if (onlyConflicts) state.upsertItem(repoFull, issueNumber, { conflictAttempts: saved?.conflictAttempts ?? 0 });
+            outcomes.push({ pr: pr.number, issue: issueNumber, action: "merge_failed", reason: String(mergeRes.stderr || "").trim().split("\n").pop()?.slice(0, 160) });
+            continue;
+          }
+          if (merge === "clean" && onlyConflicts) {
+            // GitHub said "conflicting" but the default branch merges cleanly here: finish the merge and push it.
+            await commitAndPush(wt.worktreePath, pr.headRefName, `chore: merge origin/${baseBranch} into ${pr.headRefName}`);
+            state.upsertItem(repoFull, issueNumber, { conflictAttempts: 0 });
+            logger.info("shepherd_pr_branch_updated", { repo: repoFull, pr: pr.number, issue: issueNumber });
+            outcomes.push({ pr: pr.number, issue: issueNumber, action: "branch_updated" });
+            continue;
+          }
         }
 
         if (totalUnresolvedFeedback > 0) {

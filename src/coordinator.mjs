@@ -159,7 +159,12 @@ export async function coordinateQueue({ config, repoConfig, state, logger = null
     }
     // Too large for one reviewable PR: split into parts (queued); the original becomes their epic.
     const parts = (Array.isArray(v.split) ? v.split : []).filter((p) => p?.title).slice(0, 5);
-    if (parts.length >= 2) {
+    // An issue whose work already exists (an implementation that reached a pull request, or saved progress) is
+    // finished from there, not re-planned as new issues: splitting #1350 after its pull request was closed for a
+    // conflict left a complete, reviewed implementation with nothing pointing at it.
+    const hasWork = workAlreadyDone(state?.getItem?.(repoFull, issue.number));
+    if (parts.length >= 2 && hasWork) logger?.info?.("coordinator_split_skipped_work_exists", { issue: issue.number, why: hasWork });
+    if (parts.length >= 2 && !hasWork) {
       const keep = (issue.labels || []).map((l) => (typeof l === "string" ? l : l.name)).filter((l) => !String(l).startsWith("factory:") && l !== labels.needsApproval && l !== "epic");
       const made = [];
       for (const [i, p] of parts.entries()) {
@@ -347,4 +352,18 @@ export function markTriage(stateFile, repoFull, numbers, status) {
   } catch {
     // nothing proposed
   }
+}
+
+/**
+ * Why an issue must not be split into new issues: work on it already exists. Empty string when it can be split.
+ * @param {any} item the factory's record of the issue
+ */
+export function workAlreadyDone(item) {
+  if (!item) return "";
+  if (item.previousWork?.branch) return `its work is kept on ${item.previousWork.branch}`;
+  if (item.rebuiltFromPr) return `it is being rebuilt from pull request #${item.rebuiltFromPr}`;
+  if (item.prNumber) return `it has pull request #${item.prNumber}`;
+  if (item.implCompleted) return "its implementation is finished";
+  if (item.checkpointSha) return "it has saved progress";
+  return "";
 }

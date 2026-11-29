@@ -1,5 +1,20 @@
 import { spawn } from "node:child_process";
 
+// A git identity for every git command this process starts. In the factory container git runs as root with no
+// user.name or user.email, and `git merge` (even with --no-commit) then stops with exit 128 before it looks at a
+// single file. PR Pilot read that as "no conflicting files": it never resolved a conflict, and every conflicting pull
+// request was closed and rebuilt from nothing. Values already set (by the environment or a test) are kept.
+export function ensureGitIdentity(env = process.env) {
+  const name = env.FACTORY_GIT_NAME || "VerifyX Factory";
+  const email = env.FACTORY_GIT_EMAIL || "verifyx-factory@users.noreply.github.com";
+  env.GIT_AUTHOR_NAME ||= name;
+  env.GIT_AUTHOR_EMAIL ||= email;
+  env.GIT_COMMITTER_NAME ||= name;
+  env.GIT_COMMITTER_EMAIL ||= email;
+  return { name: env.GIT_AUTHOR_NAME, email: env.GIT_AUTHOR_EMAIL };
+}
+ensureGitIdentity();
+
 const MAX_CAPTURE_BYTES = 2 * 1024 * 1024;
 
 /**
