@@ -12,7 +12,7 @@ import { postBugbotStatus, projectRules } from "./project-rules.mjs";
 import path from "node:path";
 import { sendFactoryAlert } from "./alerts.mjs";
 import { renderPrompt } from "./config.mjs";
-import { assessDevinReview, devinReviewerLogins, normalizeDevinReviewComments } from "./devin-review.mjs";
+import { assessDevinReview, devinReviewerLogins, normalizeDevinReviewComments, isAdvisoryThread } from "./devin-review.mjs";
 import { applyPostMergeSignals, setOutcome, updateAttempt } from "./evals.mjs";
 import { isTrustedAuthor, sanitizeUntrustedText } from "./untrusted-text.mjs";
 import { invokeAgent } from "./drivers/index.mjs";
@@ -430,8 +430,10 @@ export function collectActionablePrFeedback(pr, addressedFeedbackIds = [], { all
     node?.authorAssociation === undefined ||
     isTrustedAuthor({ login: node?.author?.login, association: node.authorAssociation }, allowedBots);
 
-  const unresolvedThreads = (pr?.reviewThreads?.nodes ?? [])
-    .filter((t) => !t.isResolved && !t.isOutdated && trusted(t.comments?.nodes?.[0]))
+  const open = (pr?.reviewThreads?.nodes ?? []).filter((t) => !t.isResolved && !t.isOutdated && trusted(t.comments?.nodes?.[0]));
+  const advisoryThreads = open.filter((t) => isAdvisoryThread(t));
+  const unresolvedThreads = open
+    .filter((t) => !isAdvisoryThread(t))
     .map((t) => ({
       ...t,
       comments: {
@@ -478,7 +480,7 @@ export function collectActionablePrFeedback(pr, addressedFeedbackIds = [], { all
     });
   }
 
-  return { unresolvedThreads, actionableComments };
+  return { unresolvedThreads, actionableComments, advisoryThreads };
 }
 
 /**
@@ -605,7 +607,7 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
       Boolean(saved) &&
       (saved.prNumber === pr.number || (Boolean(pr.headRefName) && saved.branch === pr.headRefName));
     const ci = summarizeCiRollup(pr, repoConfig.requiredCiChecks);
-    const { unresolvedThreads, actionableComments } = collectActionablePrFeedback(
+    const { unresolvedThreads, actionableComments, advisoryThreads = [] } = collectActionablePrFeedback(
       pr,
       saved?.addressedFeedbackIds || [],
       { allowedBots: [...(config.reviewBots || []), ...devinReviewerLogins()] }
@@ -622,6 +624,24 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
       }
     }
     const totalUnresolvedFeedback = unresolvedThreads.length + actionableComments.length;
+    // Devin's analysis comments (observations and suggestions) do not hold the merge: each is answered once as a
+    // follow-up and resolved, and kept on the issue's record.
+    if (prBound && issueNumber && advisoryThreads.length > 0) {
+      const noted = [];
+      for (const t of advisoryThreads.slice(0, 12)) {
+        const first = t.comments?.nodes?.[0];
+        const title = String(first?.body || "").replace(/<!--[\s\S]*?-->/g, "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 200);
+        const ok = await replyToReviewThread(t.id, "Noted as a follow-up: this is an analysis comment (an observation or suggestion), not a defect, so it does not hold this pull request. The factory keeps it on the issue's record.")
+          .then(() => resolveReviewThread(t.id))
+          .then(() => true, () => false);
+        if (ok) noted.push(`${t.path || "PR"}: ${title}`);
+      }
+      if (noted.length > 0) {
+        const prior = state.getItem(repoFull, issueNumber)?.reviewFollowUps || [];
+        state.upsertItem(repoFull, issueNumber, { reviewFollowUps: [...new Set([...prior, ...noted])].slice(-20) });
+        logger.info("shepherd_advisory_comments_noted", { repo: repoFull, pr: pr.number, issue: issueNumber, count: noted.length });
+      }
+    }
     // Stopped after repeating the same failure: wait for the owner instead of trying again. The stop belongs to the
     // situation it was made in. It used to stay for good, so a pull request whose CI went green afterwards, or that
     // fell behind main, was never merged, rebased or looked at again until the owner clicked retry.

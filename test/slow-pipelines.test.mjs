@@ -360,3 +360,36 @@ test("a worktree's git admin folder is found from its .git file", async () => {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("Devin's analysis comments do not hold a pull request; bug and security comments do", async () => {
+  const { assessDevinReview, isAdvisoryThread } = await import("../src/devin-review.mjs");
+  const { collectActionablePrFeedback } = await import("../src/shepherd.mjs");
+  const thread = (id, kind) => ({
+    id,
+    isResolved: false,
+    isOutdated: false,
+    path: "a.ts",
+    comments: { nodes: [{ id: id + "c", author: { login: "devin-ai-integration" }, body: `<!-- devin-review-comment {"id": "X_${id}", "file_path": "a.ts", "kind": "${kind}"} -->\n\n🔍 **No refresh test for saved endpoints**` }] },
+  });
+  const analysis = thread("t1", "analysis");
+  assert.equal(isAdvisoryThread(analysis), true);
+  assert.equal(isAdvisoryThread(thread("t2", "bug")), false);
+  assert.equal(isAdvisoryThread(thread("t3", "security")), false);
+  assert.equal(isAdvisoryThread({ comments: { nodes: [{ author: { login: "someone" }, body: '<!-- devin-review-comment {"kind": "analysis"} -->' }] } }), false, "only Devin's own comments");
+
+  const pr = { headRefOid: "abc", reviewThreads: { nodes: [analysis] }, reviews: { nodes: [{ author: { login: "devin-ai-integration" }, state: "COMMENTED", commit: { oid: "abc" } }] } };
+  assert.equal(assessDevinReview({ pr, saved: {} }).status, "clear", "only an analysis comment: the review is clear");
+  const withBug = { ...pr, reviewThreads: { nodes: [analysis, thread("t2", "bug")] } };
+  assert.equal(assessDevinReview({ pr: withBug, saved: {} }).status, "comments");
+
+  const fb = collectActionablePrFeedback(withBug, [], { allowedBots: ["devin-ai-integration"] });
+  assert.deepEqual(fb.unresolvedThreads.map((t) => t.id), ["t2"]);
+  assert.deepEqual(fb.advisoryThreads.map((t) => t.id), ["t1"]);
+
+  process.env.FACTORY_DEVIN_ANALYSIS_BLOCKS = "true";
+  try {
+    assert.equal(isAdvisoryThread(analysis), false);
+  } finally {
+    delete process.env.FACTORY_DEVIN_ANALYSIS_BLOCKS;
+  }
+});
