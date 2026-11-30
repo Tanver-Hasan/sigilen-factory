@@ -25,8 +25,9 @@ test("project map starts research from the repo's system of record: ARCHITECTURE
     fs.rmSync(dir, { recursive: true, force: true });
   }
   const orch = fs.readFileSync(new URL("../src/orchestrator.mjs", import.meta.url), "utf8");
-  assert.match(orch, /keep \\`\$\{repoConfig\.execPlansDir\}\/active\/epic-\$\{epic\.number\}\.md\\` current/);
+  assert.equal(orch.includes("execPlansDir"), false, "epics stay in GitHub issues: no per-epic plan files");
   const cfg = JSON.parse(fs.readFileSync(new URL("../config/repos.json", import.meta.url), "utf8")).repos.VerifyX;
-  assert.equal(cfg.execPlansDir, "docs/exec-plans");
-  assert.ok(cfg.researchOwnedPaths.paths.includes("docs/design-docs/**") && cfg.researchOwnedPaths.paths.includes("architecture/**"), "old and new layouts both covered");
+  assert.equal(cfg.execPlansDir, undefined);
+  assert.deepEqual(cfg.researchOwnedPaths.paths, ["docs/design-docs/**", "docs/product-specs/**"]);
+  assert.ok(cfg.researchOwnedPaths.allow.includes("docs/SECURITY.md"));
 });

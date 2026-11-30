@@ -874,12 +874,8 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
         phase: "implementing",
         currentStep: `Implementer (${config.runtime.implementerDriver}) writing code`,
       });
-      // Execution plans live in the repository (OpenAI's docs/exec-plans): the implementer keeps the epic's plan current.
-      const execPlanNote = epic && repoConfig.execPlansDir
-        ? `\n\nExecution plan: keep \`${repoConfig.execPlansDir}/active/epic-${epic.number}.md\` current in this change (create it from the epic if it is missing: goal, sub-issues with status, decisions, open questions). When the epic's last issue lands, move it to \`${repoConfig.execPlansDir}/completed/\`.`
-        : "";
       const epicContext = epic
-        ? `Epic #${epic.number}: ${epic.title || ""}\n\n${String(epic.body || "").slice(0, 2500)}${execPlanNote}`
+        ? `Epic #${epic.number}: ${epic.title || ""}\n\n${String(epic.body || "").slice(0, 2500)}`
         : "Standalone queued issue.";
 
       let commentsBlock = "";

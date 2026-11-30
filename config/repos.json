@@ -168,23 +168,16 @@
       ],
       "researchOwnedPaths": {
         "paths": [
-          "architecture/**",
           "docs/design-docs/**",
           "docs/product-specs/**"
         ],
         "allow": [
-          "architecture/threat-model/**",
-          "architecture/CODEX_COMPLIANCE.md",
-          "architecture/SECURITY_HARDENING.md",
-          "architecture/OBSERVABILITY.md",
-          "architecture/FRONTEND.md",
-          "docs/SECURITY.md",
-          "docs/RELIABILITY.md",
+          "docs/CODEX_COMPLIANCE.md",
+          "docs/SECURITY_HARDENING.md",
+          "docs/OBSERVABILITY.md",
           "docs/FRONTEND.md",
-          "docs/QUALITY_SCORE.md",
-          "docs/security/threat-model/**",
-          "docs/exec-plans/**",
-          "docs/generated/**"
+          "docs/SECURITY.md",
+          "docs/security/threat-model/**"
         ]
       },
       "mergePolicy": {
@@ -236,8 +229,7 @@
           "match": "\\b(lint|oxlint)\\b",
           "cmd": "pnpm exec vp lint --fix"
         }
-      ],
-      "execPlansDir": "docs/exec-plans"
+      ]
     },
     "verifyx-agentd": {
       "owner": "Tanver-Hasan",
