@@ -48,3 +48,14 @@ test("egress allow-list: on by default for new installs, a fixed network name, a
   const inbox = buildInbox({ selfTest: { checks: [{ name: "egress", ok: true, warn: true, detail: "Egress allow-list is off" }] } });
   assert.deepEqual(inbox.entries.map((e) => e.kind), ["self_test"]);
 });
+
+test("self-update watches real work after an update: the update canary rolls back on factory-caused blocks", () => {
+  const app = fs.readFileSync(new URL("../src/app.ts", import.meta.url), "utf8");
+  assert.match(app, /app\.get\("\/api\/metrics\/update-canary"/);
+  assert.match(app, /healthy: factoryBlocks < limit/);
+  const sh = fs.readFileSync(new URL("../scripts/self-update.sh", import.meta.url), "utf8");
+  assert.match(sh, /update-canary\?since=\$at/);
+  assert.match(sh, /grep -q '"healthy":false'/);
+  const ps = fs.readFileSync(new URL("../scripts/self-update.ps1", import.meta.url), "utf8");
+  assert.match(ps, /\$canary\.healthy -eq \$false/);
+});

@@ -2241,6 +2241,26 @@ app.post("/api/drivers/:driver/oauth/cancel", (c) => {
 // Waste in agent runs (loops, full test suites, generated files, huge outputs, error storms) with a fix for each.
 app.get("/api/metrics/waste", (c) => c.json(wasteReport({ days: Number(c.req.query("days")) || 7 })));
 
+// Update canary: runs started since a factory update and how many failed through the factory's own fault. Self-update
+// rolls back when the new version blocks work it should have done (FACTORY_UPDATE_CANARY_MAX factory blocks).
+app.get("/api/metrics/update-canary", (c) => {
+  const raw = String(c.req.query("since") || "");
+  const sinceMs = /^\d+$/.test(raw) ? Number(raw) * 1000 : Date.parse(raw) || Date.now() - 3_600_000;
+  const config = loadConfig();
+  const rc = getRepoConfig(config, getFocusTarget().repo);
+  const attempts = listAttempts(getSharedStateStore(), { repo: `${rc.owner}/${rc.name}`, limit: 300 }).filter((a: Record<string, any>) => Date.parse(a.updatedAt || a.startedAt) >= sinceMs);
+  const factoryBlocks = attempts.filter((a: Record<string, any>) => a.outcome === "blocked" && a.blockClass === "factory").length;
+  const limit = Number(process.env.FACTORY_UPDATE_CANARY_MAX) || 2;
+  return c.json({
+    since: new Date(sinceMs).toISOString(),
+    runs: attempts.length,
+    factoryBlocks,
+    codeBlocks: attempts.filter((a: Record<string, any>) => a.outcome === "blocked" && a.blockClass === "code").length,
+    shipped: attempts.filter((a: Record<string, any>) => ["merged", "deployed"].includes(a.outcome)).length,
+    healthy: factoryBlocks < limit,
+  });
+});
+
 // Per-stage scorecard: what each stage costs per shipped issue and how good its output is.
 app.get("/api/metrics/scorecard", (c) => {
   const config = loadConfig();
