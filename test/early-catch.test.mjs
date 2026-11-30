@@ -165,7 +165,7 @@ test("a resumed branch that is behind the default branch gets its fixes before t
     assert.equal(git(work, "stash", "list").trim(), "");
     git(work, "add", "-A");
     git(work, "commit", "-q", "-m", "branch edits a");
-    assert.deepEqual(await mergeDefaultBranchIfBehind({ worktreePath: work }), { merged: false, behind: 1, reason: "conflict" });
+    assert.deepEqual(await mergeDefaultBranchIfBehind({ worktreePath: work }), { merged: false, behind: 1, reason: "conflict", conflictedFiles: ["a.txt"] });
     assert.equal(git(work, "status", "--porcelain").trim(), "");
     assert.equal(fs.readFileSync(path.join(work, "a.txt"), "utf8"), "local edit\n");
   } finally {

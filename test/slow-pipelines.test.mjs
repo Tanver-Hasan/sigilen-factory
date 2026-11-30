@@ -121,3 +121,78 @@ test("health: a step that keeps failing is stuck, and a leftover card is not run
   const queued = diagnoseIssue({ item: { issueNumber: 1093, stage: "queued", updatedAt: "2026-11-30T01:45:21.000Z" }, events: [], live: { pipeline: { currentStep: "Gate B-Sec (claude/opus) verifying diff", activeDriver: "claude", updatedAt: "2026-11-30T01:40:00.000Z" } }, now });
   assert.notEqual(queued.state, "running", "a card left at Gate B for a queued issue is not running work");
 });
+
+test("an agent is told when its branch no longer merges with main, with the files", async () => {
+  const { mainConflictPromptNote } = await import("../src/orchestrator.mjs");
+  const { mergeDefaultBranchIfBehind } = await import("../src/worktree.mjs");
+  assert.equal(mainConflictPromptNote({ merged: true, behind: 3 }), "");
+  const note = mainConflictPromptNote({ merged: false, behind: 12, reason: "conflict", conflictedFiles: ["packages/a/x.ts"] }, "main");
+  assert.match(note, /12 commit\(s\) behind origin\/main/);
+  assert.match(note, /- packages\/a\/x\.ts/);
+  assert.match(note, /git merge origin\/main/);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vf-conf-"));
+  try {
+    git(tmp, "init", "-q", "--bare", "-b", "main", "origin.git");
+    const a = path.join(tmp, "a");
+    git(tmp, "clone", "-q", path.join(tmp, "origin.git"), a);
+    fs.writeFileSync(path.join(a, "f.txt"), "one\n");
+    git(a, "add", "-A");
+    git(a, "commit", "-q", "-m", "base");
+    git(a, "push", "-q", "origin", "HEAD:main");
+    git(a, "checkout", "-q", "-b", "work");
+    fs.writeFileSync(path.join(a, "f.txt"), "branch\n");
+    git(a, "commit", "-q", "-am", "branch");
+    const b = path.join(tmp, "b");
+    git(tmp, "clone", "-q", path.join(tmp, "origin.git"), b);
+    fs.writeFileSync(path.join(b, "f.txt"), "main moved\n");
+    git(b, "commit", "-q", "-am", "main");
+    git(b, "push", "-q", "origin", "HEAD:main");
+    const sync = await mergeDefaultBranchIfBehind({ worktreePath: a, defaultBranch: "main" });
+    assert.equal(sync.merged, false);
+    assert.equal(sync.reason, "conflict");
+    assert.deepEqual(sync.conflictedFiles, ["f.txt"]);
+    assert.equal(fs.readFileSync(path.join(a, "f.txt"), "utf8"), "branch\n", "the branch is left as it was");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("a conflict resolution is scoped when nothing outside the conflicted files changed and no marker is left", async () => {
+  const { changesOutside, hasConflictMarkers } = await import("../src/shepherd.mjs");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vf-scope-"));
+  try {
+    git(tmp, "init", "-q", "-b", "main");
+    fs.writeFileSync(path.join(tmp, "c.ts"), "a\n");
+    fs.writeFileSync(path.join(tmp, "other.ts"), "o\n");
+    git(tmp, "add", "-A");
+    git(tmp, "commit", "-q", "-m", "base");
+    const before = await changesOutside(tmp, ["c.ts"]);
+    fs.writeFileSync(path.join(tmp, "c.ts"), "<<<<<<< HEAD\na\n=======\nb\n>>>>>>> origin/main\n");
+    assert.equal(await changesOutside(tmp, ["c.ts"]), before, "an edit to the conflicted file is inside the scope");
+    assert.equal(await hasConflictMarkers(tmp, ["c.ts"]), true);
+    fs.writeFileSync(path.join(tmp, "c.ts"), "a\nb\n");
+    assert.equal(await hasConflictMarkers(tmp, ["c.ts", "gone.ts"]), false);
+    fs.writeFileSync(path.join(tmp, "other.ts"), "changed\n");
+    assert.notEqual(await changesOutside(tmp, ["c.ts"]), before, "an edit elsewhere is outside it");
+    git(tmp, "checkout", "-q", "--", "other.ts");
+    fs.writeFileSync(path.join(tmp, "new.ts"), "n\n");
+    assert.notEqual(await changesOutside(tmp, ["c.ts"]), before, "so is a new file");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("a step failing three times in a row with the same error is reported once; a success starts over", async () => {
+  const { noteStepOutcome } = await import("../src/durable-steps.mjs");
+  const map = new Map();
+  const fail = (error) => noteStepOutcome("o/r#1:PR Pilot pass", { ok: false, error }, map, 3);
+  assert.equal(fail("exit 128: fatal: not a git repository (took 3005 ms)").alert, false);
+  assert.equal(fail("exit 128: fatal: not a git repository (took 2714 ms)").alert, false, "numbers in the text do not make it a new error");
+  const third = fail("exit 128: fatal: not a git repository (took 2800 ms)");
+  assert.deepEqual([third.count, third.alert], [3, true]);
+  assert.equal(fail("exit 128: fatal: not a git repository (took 2801 ms)").alert, false, "reported once");
+  assert.equal(fail("something else").count, 1);
+  noteStepOutcome("o/r#1:PR Pilot pass", { ok: true }, map, 3);
+  assert.equal(fail("something else").count, 1);
+});

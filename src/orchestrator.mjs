@@ -669,9 +669,14 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
   }
   let checkpointTimer = null;
   let restoredNote = "";
+  let mainConflictNote = "";
   if (process.env.FACTORY_MERGE_MAIN_ON_RESUME !== "false") {
     const sync = await mergeDefaultBranchIfBehind({ worktreePath: wt.worktreePath, defaultBranch: repoConfig.defaultBranch }).catch((err) => ({ merged: false, behind: 0, reason: String(err?.message || err).slice(0, 160) }));
     if (sync.merged || sync.reason) log.info("branch_synced_with_default", sync);
+    mainConflictNote = mainConflictPromptNote(sync, repoConfig.defaultBranch || "main");
+    if (sync.reason === "conflict" || state.getItem(repoFull, issue.number)?.mainConflict) {
+      state.upsertItem(repoFull, issue.number, { mainConflict: sync.reason === "conflict" ? { behind: sync.behind, files: sync.conflictedFiles || [], at: new Date().toISOString() } : null });
+    }
     // Also when the merge was undone: setting work aside and putting it back rewrites files as this process's user
     // (root in Docker), and the worker then cannot edit them (EACCES in Gate A codegen on #1041).
     if (sync.merged || sync.reason) await ensureWorkerOwnership(wt.worktreePath, { force: true }).catch(() => {});
@@ -939,7 +944,7 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
           activeDriver: raceDrivers.join(" vs "),
           currentStep: `Implementer race (${raceDrivers.join(" vs ")}): first to pass Gate A wins`,
         });
-        const raced = await raceImplementers({ config, repoConfig, issue, wt, tier, prompt: restoredNote ? `${implPrompt}\n\n${restoredNote}` : implPrompt, state, log, drivers: raceDrivers });
+        const raced = await raceImplementers({ config, repoConfig, issue, wt, tier, prompt: [implPrompt, restoredNote, mainConflictNote].filter(Boolean).join("\n\n"), state, log, drivers: raceDrivers });
         implRes = raced.implRes;
         racedGateA = raced.gateA;
         if (raced.wt !== wt) {
@@ -949,7 +954,7 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
       } else {
         const history = attemptHistoryNote(state.getItem(repoFull, issue.number));
         const previous = await previousWorkNote({ state, repoConfig, repoFull, issueNumber: issue.number, worktreePath: wt.worktreePath, log });
-        const fullPrompt = [implPrompt, restoredNote, previous, history].filter(Boolean).join("\n\n");
+        const fullPrompt = [implPrompt, restoredNote, mainConflictNote, previous, history].filter(Boolean).join("\n\n");
         const cutOff = interruptedImplementerSession(state.getItem(repoFull, issue.number));
         if (cutOff) log.info("implementer_session_resumed", { session: cutOff.id, startedAt: cutOff.at });
         implRes = await invokeAgent({
@@ -1897,6 +1902,23 @@ export function autoRetriedWithoutWork(events = []) {
   const healed = after.some((e) => e.type === "log" && e.data?.event === "self_heal_auto_unblock_blocked_item" && Math.abs((Date.parse(e.at || "") || 0) - at) < 60_000);
   const worked = after.some((e) => e.type === "durable_step" || (e.type === "log" && /^(agent_invoke_|gate_a_|issue_claim)/.test(String(e.data?.event || ""))));
   return healed && !worked;
+}
+
+/**
+ * What an agent is told when its branch no longer merges with the default branch. The merge at the start of a step
+ * was undone on a conflict and nobody was told: in three days 74 of 102 such merges ended that way, the branches
+ * went on from an old base, and the conflict came back at the pull request, where it cost a rebuild from scratch.
+ * @param {{ reason?: string, behind?: number, conflictedFiles?: string[] }} sync
+ * @param {string} defaultBranch
+ */
+export function mainConflictPromptNote(sync, defaultBranch = "main") {
+  if (sync?.reason !== "conflict") return "";
+  const files = (sync.conflictedFiles || []).slice(0, 20);
+  return [
+    `## This branch no longer merges with ${defaultBranch} (do this first)`,
+    `The branch is ${sync.behind || "some"} commit(s) behind origin/${defaultBranch} and merging it gives conflicts${files.length ? ` in:\n${files.map((f) => `- ${f}`).join("\n")}` : "."}`,
+    `Before any other work: commit what is in the worktree, run \`git merge origin/${defaultBranch}\`, and resolve every conflict so that both ${defaultBranch}'s changes and this branch's changes are kept. Do not hand-merge a generated file: take either side and run its generator again. Then run the tests of the packages the conflicts touched, and commit the merge. A branch that does not merge cannot become a pull request.`,
+  ].join("\n");
 }
 
 export function selectAutoUnblockCandidates({

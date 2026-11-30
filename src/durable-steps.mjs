@@ -23,14 +23,49 @@ export function isTransientError(err) {
   return TRANSIENT.test(head);
 }
 
+const stepFailures = new Map();
+
+/**
+ * Count failures of one step of one issue that follow each other with the same error. `alert` is true once, when
+ * the count reaches the limit (FACTORY_STEP_FAILURE_ALERT, default 3); a success starts the count again.
+ * Every step goes through this, so no step can fail on every pass for hours with nobody told (PR #1437: 365 times).
+ * @param {string} key
+ * @param {{ ok: boolean, error?: string }} outcome
+ * @param {Map<string, { text: string, count: number, since: string, alerted: boolean }>} [map]
+ * @param {number} [limit]
+ */
+export function noteStepOutcome(key, { ok, error = "" }, map = stepFailures, limit = Number(process.env.FACTORY_STEP_FAILURE_ALERT) || 3) {
+  if (ok) {
+    map.delete(key);
+    return { count: 0, alert: false, since: null };
+  }
+  const text = String(error).replace(/\d+/g, "#").slice(0, 120);
+  const cur = map.get(key);
+  const next = cur && cur.text === text ? { ...cur, count: cur.count + 1 } : { text, count: 1, since: new Date().toISOString(), alerted: false };
+  const alert = next.count >= limit && !next.alerted;
+  if (alert) next.alerted = true;
+  map.set(key, next);
+  if (map.size > 2000) map.delete(map.keys().next().value);
+  return { count: next.count, alert, since: next.since };
+}
+
 /** Run a step body: record it on the issue timeline (borrowed from LangGraph's state history) and classify failures. */
 export async function asStep(name, input, fn) {
   const started = Date.now();
+  const key = `${input?.repo}#${input?.issue}:${name}`;
   try {
     const result = await fn();
+    noteStepOutcome(key, { ok: true });
     await recordStepEvent(input, name, "completed", started, result?.status || result?.stage || (typeof result === "string" ? result : undefined));
     return result;
   } catch (err) {
+    if (!isTransientError(err)) {
+      const seen = noteStepOutcome(key, { ok: false, error: String(err?.message || err) });
+      if (seen.alert && input?.repo && input?.issue) {
+        await withStore((s) => s.recordEvent(input.repo, input.issue, "step_failing", { step: name, count: seen.count, since: seen.since, error: String(err?.message || err).slice(0, 300) })).catch?.(() => {});
+        void sendFactoryAlert({ event: "step_failing", repo: input.repo, title: `#${input.issue}: "${name}" has failed ${seen.count} times in a row with the same error`, detail: String(err?.message || err).slice(0, 400), severity: "error" }).catch(() => {});
+      }
+    }
     await recordStepEvent(input, name, isTransientError(err) ? "retrying" : "failed", started, String(err?.message || err).slice(0, 200));
     if (isTransientError(err)) throw new RetryableError(String(err?.message || err), { retryAfter: "1m" });
     throw err;

@@ -13,7 +13,7 @@ import { installFakeGh } from "./helpers/fake-gh.mjs";
 
 const silent = { info() {}, warn() {}, error() {}, debug() {}, child() { return silent; } };
 
-test("a PR whose only problem is merge conflicts is rebuilt on the latest main after one failed attempt", async () => {
+test("a PR whose only problem is merge conflicts is rebuilt on the latest main after two failed attempts", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vf-rebuild-"));
   // A real conflict: main and the PR branch change the same line of src/a.ts.
   const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, stdio: "pipe" }).toString();
@@ -45,7 +45,7 @@ test("a PR whose only problem is merge conflicts is rebuilt on the latest main a
   const state = new StateStore(path.join(tmp, "state.json"));
   try {
     state.upsertItem("o/r", 201, {
-      repo: "o/r", stage: "pr_open", prNumber: 21, conflictAttempts: 1, title: "Add thing",
+      repo: "o/r", stage: "pr_open", prNumber: 21, conflictAttempts: 2, title: "Add thing",
       verifierPassed: true, branch: "factory/issue-201-thing", changedFiles: ["src/a.ts"], labels: [], devinReview: { headOid: "2222222222222222222222222222222222222221", cleared: true },
     });
     const outcomes = await shepherdOpenPrs({

@@ -359,9 +359,10 @@ export async function mergeDefaultBranchIfBehind({ worktreePath, defaultBranch =
   const stashed = saved !== "";
   const res = await run("git", [...ident, "merge", "--no-edit", "--no-verify", `origin/${defaultBranch}`], { timeoutMs: 120_000 });
   if (res.code !== 0) {
+    const conflictedFiles = String((await out(["diff", "--name-only", "--diff-filter=U"])) || "").split(/\r?\n/).map((f) => f.trim()).filter(Boolean).slice(0, 40);
     await git(["merge", "--abort"]);
     if (stashed) await putBack();
-    return { merged: false, behind, reason: "conflict" };
+    return { merged: false, behind, reason: "conflict", conflictedFiles };
   }
   if (stashed && !(await putBack())) {
     // The uncommitted work does not fit on the new base: go back to the old one and reapply it there.

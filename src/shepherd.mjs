@@ -136,6 +136,34 @@ export function ownerDecisionComments({ comments = [], since = "", addressed = [
   return out;
 }
 
+/**
+ * Everything that differs from HEAD outside the given files, as text: used to tell whether an agent that was asked to
+ * resolve conflicts changed anything else. Null when git could not say.
+ * @param {string} worktreePath
+ * @param {string[]} files
+ */
+export async function changesOutside(worktreePath, files = []) {
+  const exclude = files.map((f) => `:(exclude)${f}`);
+  const stat = await runCmd("git", ["diff", "HEAD", "--numstat", "--", ".", ...exclude], { cwd: worktreePath, timeoutMs: 60_000 });
+  const untracked = await runCmd("git", ["ls-files", "--others", "--exclude-standard", "--", ".", ...exclude], { cwd: worktreePath, timeoutMs: 60_000 });
+  if (stat.code !== 0 || untracked.code !== 0) return null;
+  return `${stat.stdout}\n--\n${untracked.stdout}`;
+}
+
+/** Is a conflict marker left in any of these files? */
+export async function hasConflictMarkers(worktreePath, files = []) {
+  for (const f of files) {
+    let text = "";
+    try {
+      text = fs.readFileSync(path.join(worktreePath, f), "utf8");
+    } catch {
+      continue; // deleted by the resolution
+    }
+    if (/^(<{7}|>{7}) /m.test(text) || /^={7}$/m.test(text)) return true;
+  }
+  return false;
+}
+
 export function classifyMerge({ code, conflictedFiles = [] }) {
   if (conflictedFiles.length > 0) return "conflict";
   return code === 0 ? "clean" : "failed";
@@ -709,17 +737,21 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
       // conflicts has failed (FACTORY_CONFLICT_REBUILD_AFTER attempts, default 1), not blocked after 3.
       const conflicted = pr.mergeable === "CONFLICTING";
       const onlyConflicts = conflicted && ci.state !== "FAILURE" && totalUnresolvedFeedback === 0;
-      const rebuildAfter = Math.max(0, Number(process.env.FACTORY_CONFLICT_REBUILD_AFTER ?? 1));
+      // Two attempts, not one: a rebuild throws away an implemented and reviewed change and builds it again from
+      // nothing (8 rebuilds in three days, each several hours of agent time).
+      const rebuildAfter = Math.max(0, Number(process.env.FACTORY_CONFLICT_REBUILD_AFTER ?? 2));
       // Still conflicting after the deterministic resolver (threat model, generated files): rebuild on the latest
       // main instead of patching a stale branch, once an attempt has failed, or straight away when the owner
       // asked for a retry. Conflicts plus CI failures or review findings qualify too.
-      const failedAttempts = onlyConflicts ? (saved?.conflictAttempts ?? 0) : (saved?.shepherdRetries ?? 0);
+      // Only failed attempts at the conflict count. A review fix the gates rejected says nothing about the conflict:
+      // PR #1437 (1,700 reviewed lines) was closed and rebuilt after one such rejection.
+      const failedAttempts = saved?.conflictAttempts ?? 0;
       if (conflicted && (saved?.retriedByOwner || failedAttempts >= rebuildAfter || retries > config.budgets.maxFixRetries)) {
         await rebuildPrOnFreshMain({ config, repoConfig, state, repoFull, issueNumber, pr, logger: prLogger });
         outcomes.push({ pr: pr.number, issue: issueNumber, action: "rebuilt_on_main" });
         continue;
       }
-      if (onlyConflicts) state.upsertItem(repoFull, issueNumber, { conflictAttempts: (saved?.conflictAttempts ?? 0) + 1 });
+      if (conflicted) state.upsertItem(repoFull, issueNumber, { conflictAttempts: (saved?.conflictAttempts ?? 0) + 1 });
       if (retries > config.budgets.maxFixRetries) {
         if (saved?.stage === "blocked") {
           outcomes.push({ pr: pr.number, issue: issueNumber, action: "already_blocked" });
@@ -794,7 +826,7 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
             // Git could not merge at all (not a conflict). Nothing was learned about the pull request, so this pass
             // does not count as a failed attempt and must not lead to a rebuild.
             logger.error("shepherd_merge_failed", { repo: repoFull, pr: pr.number, issue: issueNumber, code: mergeRes.code, error: String(mergeRes.stderr || mergeRes.stdout || "").trim().slice(-400) });
-            if (onlyConflicts) state.upsertItem(repoFull, issueNumber, { conflictAttempts: saved?.conflictAttempts ?? 0 });
+            state.upsertItem(repoFull, issueNumber, { conflictAttempts: saved?.conflictAttempts ?? 0 });
             outcomes.push({ pr: pr.number, issue: issueNumber, action: "merge_failed", reason: String(mergeRes.stderr || "").trim().split("\n").pop()?.slice(0, 160) });
             continue;
           }
@@ -1069,6 +1101,8 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
             PREVIOUS_ATTEMPTS: "(none)",
             ISSUE_BODY: researchContext(saved?.body || "", saved),
           });
+          const leaveAlone = [...conflictedFiles, ...(repoConfig.generatedFiles || []).map((g) => (typeof g === "string" ? g : g?.path)).filter(Boolean)];
+          const outsideBefore = await changesOutside(wt.worktreePath, leaveAlone);
           const res = await invokeAgent({
             config,
             state,
@@ -1108,6 +1142,24 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
             changedFiles: diff.changedFiles,
             logger: prLogger,
           });
+          // The change was reviewed before the conflict. When the resolution touched nothing but the conflicted files
+          // and no marker is left, the checks above are the guard and the full review is not run again: it judges the
+          // whole pull request anew, can reject it for something unrelated, and the resolution is then not pushed while
+          // main moves on. GitHub's own checks and review bots still run on the push. FACTORY_CONFLICT_SKIP_REVIEW=false
+          // turns this off.
+          const scoped =
+            gateA.passed &&
+            process.env.FACTORY_CONFLICT_SKIP_REVIEW !== "false" &&
+            outsideBefore !== null &&
+            outsideBefore === (await changesOutside(wt.worktreePath, leaveAlone)) &&
+            !(await hasConflictMarkers(wt.worktreePath, conflictedFiles));
+          if (scoped) {
+            logger.info("shepherd_conflict_fix_scoped", { repo: repoFull, pr: pr.number, issue: issueNumber, files: conflictedFiles.length });
+            await commitAndPush(wt.worktreePath, pr.headRefName, `fix(#${issueNumber}): resolve merge conflicts with ${repoConfig.defaultBranch || "main"}`);
+            state.upsertItem(repoFull, issueNumber, { conflictAttempts: 0 });
+            outcomes.push({ pr: pr.number, issue: issueNumber, action: "conflict_resolved" });
+            continue;
+          }
           if (gateA.passed) {
             updateIssuePipeline(repoFull, issueNumber, {
               phase: "pr_gate_b",
