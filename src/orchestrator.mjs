@@ -3227,7 +3227,7 @@ export async function loadOutsideGroundwork({ config, repoConfig, epicNumbers, i
  * @param {{ interrupted: any[], eligible: any[], groundworkEligible?: any[], epicNumbers: Set<number>, items?: any[], strict?: boolean }} input
  * @returns {{ issue: any | null, resumed: boolean, why: string }}
  */
-export function pickNextClaim({ interrupted = [], eligible = [], groundworkEligible = [], epicNumbers = new Set(), items = [], strict = process.env.FACTORY_FOCUS_STRICT === "true" && process.env.FACTORY_FOCUS_FINISH_STARTED === "false" }) {
+export function pickNextClaim({ interrupted = [], eligible = [], groundworkEligible = [], epicNumbers = new Set(), items = [], focusStrict = process.env.FACTORY_FOCUS_STRICT === "true", strict = focusStrict && process.env.FACTORY_FOCUS_FINISH_STARTED === "false" }) {
   const inside = interrupted.find((i) => epicNumbers.has(i.number));
   if (inside) return { issue: inside, resumed: true, why: "started work in the focus epic" };
   const needed = neededByEpic(epicNumbers, items);
@@ -3235,7 +3235,14 @@ export function pickNextClaim({ interrupted = [], eligible = [], groundworkEligi
   if (groundwork) return { issue: groundwork, resumed: true, why: "started work the focus epic is waiting for" };
   if (groundworkEligible[0]) return { issue: groundworkEligible[0], resumed: false, why: "work the focus epic is waiting for" };
   if (eligible[0]) return { issue: eligible[0], resumed: false, why: "next issue in the focus epic" };
-  const outside = strict ? null : interrupted[0] || null;
+  // With a strict focus, "started" means work was done: an issue that was only approved, outside the epic, is new
+  // work and waits (#457 was started as "finishing started work" with nothing done on it).
+  const byNumber = new Map(items.map((it) => [it.issueNumber, it]));
+  const workDone = (i) => {
+    const it = byNumber.get(i.number);
+    return !it || it.stage !== "approved" || Boolean(it.checkpointSha || it.implCompleted || Number(it.linesChanged) > 0 || it.draftPr);
+  };
+  const outside = strict ? null : interrupted.find((i) => !focusStrict || workDone(i)) || null;
   if (outside) return { issue: outside, resumed: true, why: "the focus epic has nothing to start; finishing started work outside it" };
   return { issue: null, resumed: false, why: interrupted.length ? "only work outside the focus epic is left, and the focus is strict" : "nothing to start" };
 }
