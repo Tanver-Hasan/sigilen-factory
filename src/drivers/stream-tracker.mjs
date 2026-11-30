@@ -174,6 +174,31 @@ export function syncPipelinesWithTrackedItems(items = []) {
   }
 }
 
+const PASSIVE_STAGES = new Set(["new", "queued", "approved", "waiting_dependency", "needs_owner_approval", "blocked"]);
+
+/**
+ * Drop cards that show running work for an issue nothing is working on: the issue's record says it is waiting to
+ * start (or stopped), no agent is running for it, nothing holds a claim on it, and the card has not changed for
+ * `quietMs`. PR Pilot re-runs the gates on an issue's card; when it then closed the pull request and put the issue
+ * back in the queue, the card stayed at "Gate B". An issue with a card is treated as taken, so #1093 was not
+ * started again for nine hours.
+ * @param {{ stageOf: (repo: string, issueNumber: number) => string | undefined, isHeld?: (repo: string, issueNumber: number) => boolean, quietMs?: number, now?: number }} input
+ * @returns {Array<{ repo: string, issueNumber: number, step: string, quietMin: number }>} the cards dropped
+ */
+export function dropQuietCards({ stageOf, isHeld = () => false, quietMs = 30 * 60_000, now = Date.now() }) {
+  const dropped = [];
+  for (const [key, card] of activePipelines) {
+    if (!PASSIVE_STAGES.has(String(stageOf(card.repo, card.issueNumber) || ""))) continue;
+    if ([...activeWorkers.values()].some((w) => w.issueNumber === card.issueNumber && (!w.repo || w.repo === card.repo))) continue;
+    if (isHeld(card.repo, card.issueNumber)) continue;
+    const quiet = now - (Date.parse(card.updatedAt || card.startedAt || "") || 0);
+    if (quiet < quietMs) continue;
+    activePipelines.delete(key);
+    dropped.push({ repo: card.repo, issueNumber: card.issueNumber, step: String(card.currentStep || card.phase || ""), quietMin: Math.round(quiet / 60_000) });
+  }
+  return dropped;
+}
+
 function summarizeToolInput(toolName, input) {
   if (!input || typeof input !== "object") return "";
   if (input.focus) return String(input.focus);

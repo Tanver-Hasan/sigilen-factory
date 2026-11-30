@@ -1721,6 +1721,8 @@ async function rebuildPrOnFreshMain({ config, repoConfig, state, repoFull, issue
     await removeIssueWorktree(path.join(config.runtime.reposDir, repoConfig.name), saved.worktreePath, { force: true }).catch(() => {});
   }
   state.resetItem(repoFull, issueNumber);
+  // The card PR Pilot was working on goes with the pull request: an issue with a card is not started again.
+  finishIssuePipeline(repoFull, issueNumber);
   state.upsertItem(repoFull, issueNumber, {
     repo: repoFull,
     issueNumber,

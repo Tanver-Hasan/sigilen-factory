@@ -124,6 +124,35 @@ export async function ensureBaseRepo(reposDir, repoConfig) {
   return basePath;
 }
 
+/** Is this folder a working git checkout? A folder can be left behind without its git link (see below). */
+export async function isUsableWorktree(worktreePath) {
+  if (!fs.existsSync(path.join(worktreePath, ".git"))) return false;
+  const res = await runCmd("git", ["-C", worktreePath, "rev-parse", "--git-dir"], { timeoutMs: 15_000 });
+  return res.code === 0;
+}
+
+/**
+ * Take a folder that is not a working checkout out of the way, so a fresh one can be made at that path.
+ * A removal that fails half way (a container still writing into node_modules) leaves the folder without its git
+ * link. The folder used to be "resumed" as it was: every git command in it then failed with "not a git repository".
+ * PR #1437 failed that way on every pass for ten hours (365 times), and the four issues waiting for it did not move.
+ * A folder with no git link at all holds no work and is deleted; one with a dead link is kept under a .stale- name.
+ */
+export async function clearBrokenWorktree(basePath, worktreesDir, worktreePath) {
+  const hadLink = fs.existsSync(path.join(worktreePath, ".git"));
+  const aside = path.join(worktreesDir, `.stale-${path.basename(worktreePath)}-${Date.now()}`);
+  let moved = false;
+  try {
+    fs.renameSync(worktreePath, aside);
+    moved = true;
+  } catch {
+    await fs.promises.rm(worktreePath, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
+  }
+  if (moved && !hadLink) void fs.promises.rm(aside, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
+  await runCmd("git", ["-C", basePath, "worktree", "prune"], { timeoutMs: 30_000 });
+  return { aside: moved && hadLink ? aside : null };
+}
+
 export async function createIssueWorktree({ reposDir, worktreesDir, repoConfig, issueNumber, title, variant = "" }) {
   const basePath = await ensureBaseRepo(reposDir, repoConfig);
   fs.mkdirSync(worktreesDir, { recursive: true });
@@ -137,6 +166,10 @@ export async function createIssueWorktree({ reposDir, worktreesDir, repoConfig, 
   const refKey = path.resolve(worktreePath);
   const acquireRef = () => worktreeRefCounts.set(refKey, (worktreeRefCounts.get(refKey) || 0) + 1);
 
+  if (fs.existsSync(worktreePath) && !(await isUsableWorktree(worktreePath))) {
+    const cleared = await clearBrokenWorktree(basePath, worktreesDir, worktreePath);
+    console.warn(JSON.stringify({ level: "warn", event: "worktree_broken_recreated", issue: issueNumber, worktreePath, keptAs: cleared.aside }));
+  }
   if (fs.existsSync(worktreePath)) {
     await ensureWorkerOwnership(worktreePath);
     acquireRef();
@@ -220,6 +253,13 @@ export async function removeIssueWorktree(basePath, worktreePath, { force = fals
   await runCmd("git", ["-C", basePath, "worktree", "remove", "--force", worktreePath], {
     timeoutMs: 60_000,
   });
+  // The removal can stop half way and leave files behind (something was still writing). Finish it, so the path is
+  // either a working checkout or absent, never a folder without its git link.
+  if (fs.existsSync(worktreePath)) {
+    await fs.promises.rm(worktreePath, { recursive: true, force: true, maxRetries: 3 }).catch((err) =>
+      logger?.warn("worktree_remove_incomplete", { worktreePath, error: err instanceof Error ? err.message : String(err) })
+    );
+  }
   await runCmd("git", ["-C", basePath, "worktree", "prune"], { timeoutMs: 30_000 });
   return { removed: true };
 }

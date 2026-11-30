@@ -25,6 +25,7 @@ import {
   getLiveAgentsSnapshot,
   startIssuePipeline,
   syncPipelinesWithTrackedItems,
+  dropQuietCards,
   updateIssuePipeline,
 } from "./drivers/stream-tracker.mjs";
 
@@ -1877,6 +1878,27 @@ async function readBaseBranchSha(config, repoConfig) {
  * `main` (e.g. a broken shared test stub was fixed) OR after 2h for transient infra blocks,
  * while never auto-unblocking policy/approval blocks (`gate-integrity`, `needs_owner_approval`).
  */
+/**
+ * Was this issue moved from "blocked" back to "implementing" by the automatic retry, with nothing done since?
+ * The retry used to do that to issues the research agent had handed to the owner. They kept the label that says
+ * they wait for the owner, so nothing resumed them, and their record said "implementing": #1039 and #1041 sat like
+ * that for nine hours, shown as stuck work and counted as build time.
+ * @param {Array<{ at?: string, type?: string, data?: any }>} events
+ */
+export function autoRetriedWithoutWork(events = []) {
+  const sorted = [...events].sort((a, b) => String(a?.at || "").localeCompare(String(b?.at || "")));
+  let last = -1;
+  for (let i = 0; i < sorted.length; i++) if (sorted[i]?.type === "stage") last = i;
+  if (last < 0) return false;
+  const stage = sorted[last];
+  if (stage.data?.from !== "blocked" || stage.data?.to !== "implementing") return false;
+  const after = sorted.slice(last + 1);
+  const at = Date.parse(stage.at || "") || 0;
+  const healed = after.some((e) => e.type === "log" && e.data?.event === "self_heal_auto_unblock_blocked_item" && Math.abs((Date.parse(e.at || "") || 0) - at) < 60_000);
+  const worked = after.some((e) => e.type === "durable_step" || (e.type === "log" && /^(agent_invoke_|gate_a_|issue_claim)/.test(String(e.data?.event || ""))));
+  return healed && !worked;
+}
+
 export function selectAutoUnblockCandidates({
   repoFull,
   state,
@@ -1891,6 +1913,8 @@ export function selectAutoUnblockCandidates({
     if ((item.autoUnblockCount || 0) >= maxAutoUnblocks) continue;
     const reason = String(item.reason || "");
     if (/gate-integrity|Forbidden gate\/config|needs_owner_approval/i.test(reason)) continue;
+    // The research agent asked the owner a question about it: a new commit on main does not answer the question.
+    if (item.unblock?.action === "needs_owner") continue;
 
     const mainAdvanced =
       Boolean(currentMainSha) &&
@@ -2219,6 +2243,22 @@ export async function runFactoryPass({
 
   const shepherdOutcomes = await shepherdOpenPrs({ config, repoConfig, state, logger });
   syncPipelinesWithTrackedItems(state.listItems?.() || []);
+  {
+    const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+    const dropped = dropQuietCards({ stageOf: (repo, n) => state.getItem(repo, n)?.stage, isHeld: isGloballyClaimed });
+    for (const d of dropped) logger.warn("pipeline_card_dropped", { repo: d.repo, issue: d.issueNumber, step: d.step, quietMin: d.quietMin });
+    // Issues the automatic retry took out of "waits for the owner" go back there.
+    const live = new Set((getLiveAgentsSnapshot().pipelines || []).filter((p) => p.repo === repoFull).map((p) => p.issueNumber));
+    for (const item of state.listItems?.() || []) {
+      if (item.repo !== repoFull || item.stage !== "implementing" || item.unblock?.action !== "needs_owner" || !item.autoUnblockCount) continue;
+      if (live.has(item.issueNumber) || isGloballyClaimed(repoFull, item.issueNumber)) continue;
+      if (!autoRetriedWithoutWork(state.listEvents?.(repoFull, item.issueNumber, 80) || [])) continue;
+      const failures = Array.isArray(item.failures) ? item.failures : [];
+      state.upsertItem(repoFull, item.issueNumber, { stage: "blocked", reason: String(failures[failures.length - 1]?.text || "Waits for the owner's answer to the research agent's question.").slice(0, 4000) });
+      await editIssueLabels(repoConfig.owner, repoConfig.name, item.issueNumber, { add: [config.labels.blocked] }).catch(() => {});
+      logger.warn("owner_wait_restored", { repo: repoFull, issue: item.issueNumber });
+    }
+  }
 
   // Self-healing watchdog: auto-unblock eligible blocked items once after main advances or transient infra cooldown
   if (process.env.FACTORY_SELF_HEAL_BLOCKED !== "false") {

@@ -64,7 +64,23 @@ export function diagnoseIssue({ item, events = [], live = {}, drivers = {}, grou
   }
 
   const working = (live.workers || []).length > 0;
-  if (live.pipeline || working) {
+  // The same step failing again and again is not "running", whatever the card says: PR #1437's pass failed 365
+  // times in ten hours on a broken working folder, and this view showed it as running with activity a minute ago.
+  if (!working) {
+    const steps = events.filter((e) => e.type === "durable_step");
+    let failedInRow = 0;
+    for (const s of steps) {
+      if (s.data?.status !== "failed") break;
+      failedInRow += 1;
+    }
+    if (failedInRow >= 3) {
+      const first = steps[failedInRow - 1];
+      return out("stuck", `The step "${clip(steps[0].data?.step, 60) || "unknown"}" has failed ${failedInRow >= steps.length ? `${failedInRow}+` : failedInRow} times in a row${first?.at ? ` since ${String(first.at).slice(0, 16).replace("T", " ")} UTC` : ""}: ${clip(steps[0].data?.detail, 180) || "no error recorded"}`, null, "It is retried on every pass, but the same error each time means it will not pass by itself.");
+    }
+  }
+  // A card for an issue that is waiting to start, with no agent behind it and nothing happening, is a leftover.
+  const leftoverCard = live.pipeline && !working && !CODING.has(stage) && !PR.has(stage) && !AFTER_MERGE.has(stage) && idleMin !== null && idleMin >= quietMin;
+  if ((live.pipeline && !leftoverCard) || working) {
     const p = live.pipeline || {};
     const who = p.activeDriver ? ` (${p.activeDriver}${p.activeModel ? `/${p.activeModel}` : ""})` : "";
     const step = clip(p.currentStep || `${stage.replace(/_/g, " ")}`, 180);
