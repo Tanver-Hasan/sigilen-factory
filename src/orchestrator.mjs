@@ -390,7 +390,9 @@ export function findInterruptedResumableIssues({
 export async function loadStartedOutsideEpic({ repoConfig, state, knownNumbers = new Set(), limit = 6, fetchIssue = fetchSingleIssue }) {
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const started = (state?.listItems?.() || [])
-    .filter((it) => it.repo === repoFull && !it.deferred && it.stage in RESUMABLE_STAGE_PRIORITY && !it.prNumber && !knownNumbers.has(it.issueNumber))
+    // An early draft pull request is the factory's own work in progress, not a pull request in review: an issue with
+    // one is still started work. Excluding it left #1092 and #1093 in implementing and Gate B rework after a restart.
+    .filter((it) => it.repo === repoFull && !it.deferred && it.stage in RESUMABLE_STAGE_PRIORITY && (!it.prNumber || it.draftPr) && !knownNumbers.has(it.issueNumber))
     .sort((a, b) => String(a.createdAt || "").localeCompare(String(b.createdAt || "")))
     .slice(0, limit);
   const issues = await Promise.all(started.map((it) => Promise.resolve(fetchIssue(repoConfig.owner, repoConfig.name, it.issueNumber)).catch(() => null)));

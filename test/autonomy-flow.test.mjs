@@ -120,6 +120,7 @@ test("finish what is started: by stage, then work already done, then the longest
     { repo: "o/demo", issueNumber: 3, stage: "approved", createdAt: "2026-11-27T08:00:00Z", updatedAt: "2026-11-28T16:00:00Z", linesChanged: 0 },
     { repo: "o/demo", issueNumber: 4, stage: "gate_b_rework", createdAt: "2026-11-28T09:00:00Z", updatedAt: "2026-11-28T09:30:00Z", implCompleted: true },
     { repo: "o/demo", issueNumber: 5, stage: "approved", createdAt: "2026-11-25T08:00:00Z", prNumber: 77 },
+    { repo: "o/demo", issueNumber: 6, stage: "gate_b_rework", createdAt: "2026-11-26T08:00:00Z", prNumber: 78, draftPr: true },
   ];
   const state = { listItems: () => items };
   const issues = [1, 2, 3, 4].map((number) => ({ number, state: "OPEN", labels: [], hasOpenPr: false }));
@@ -129,8 +130,8 @@ test("finish what is started: by stage, then work already done, then the longest
   // Issues of another epic are not in the loaded epic's list: they are fetched so a free slot can finish them.
   const fetched = [];
   const outside = await loadStartedOutsideEpic({ repoConfig, state, knownNumbers: new Set([2, 3, 4]), fetchIssue: async (o, n, num) => (fetched.push(num), { number: num, state: "OPEN", labels: [], hasOpenPr: false }) });
-  assert.deepEqual(fetched, [1], "only started issues without a pull request that the epic's list lacks");
-  assert.deepEqual(outside.map((i) => i.number), [1]);
+  assert.deepEqual(fetched, [6, 1], "started issues the epic's list lacks, without a pull request in review (an early draft is still work in progress)");
+  assert.deepEqual(outside.map((i) => i.number), [6, 1]);
 });
 
 test("an agent's question for the owner goes to the research agent first", async () => {
