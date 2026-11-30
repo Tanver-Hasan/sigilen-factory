@@ -1,3 +1,4 @@
+import { negotiateContract } from "./contract.mjs";
 import { criteriaFromBrief, criteriaPromptBlock, materializeCriteria, mergeStatuses } from "./criteria.mjs";
 import { threatModelPaths } from "./threat-model-merge.mjs";
 import { pullRequestState } from "./github.mjs";
@@ -953,7 +954,21 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
       // routine; agents flip a criterion to passing only with evidence, and Gate B reads the statuses back.
       const criteriaNow = mergeStatuses(criteriaFromBrief(state.getItem(repoFull, issue.number)?.taskBrief), state.getItem(repoFull, issue.number)?.criteriaStatus);
       const criteriaWritten = process.env.FACTORY_CRITERIA_STATUS !== "false" && (await materializeCriteria({ worktreePath: wt.worktreePath, criteria: criteriaNow, progress: state.getItem(repoFull, issue.number)?.progressNotes || "" }).catch(() => false));
-      const criteriaBlock = criteriaWritten ? criteriaPromptBlock(criteriaNow, repoConfig.smokeCommand || "") : "";
+      // Sprint contract (Anthropic's planner/generator/evaluator harness): a plan per criterion, approved by a skeptical
+      // reviewer before any code is written; the implementer and Gate B both work from it.
+      let contract = state.getItem(repoFull, issue.number)?.sprintContract || null;
+      if (!contract && criteriaWritten && process.env.FACTORY_SPRINT_CONTRACT !== "false") {
+        const ask = (role) => async (prompt) => {
+          const r = await invokeAgent({ config, state, logger: log, role, tier: "fast", prompt, readOnly: true, worktreePath: wt.worktreePath, baseRepoPath: wt.basePath, expectJson: true });
+          return r?.ok ? extractFinalJson(r.stdout) : null;
+        };
+        contract = await negotiateContract({ criteria: criteriaNow, issueText: `${issue.title}\n\n${issue.body || ""}`, propose: ask("implementer"), review: ask("verifier"), logger: log }).catch(() => null);
+        if (contract) {
+          state.upsertItem(repoFull, issue.number, { sprintContract: { ...contract, at: new Date().toISOString() } });
+          log.info("sprint_contract_ready", { status: contract.status, items: contract.items.length });
+        }
+      }
+      const criteriaBlock = criteriaWritten ? `${contract?.markdown ? `## Agreed plan (sprint contract)\nBuild to this plan; Gate B checks the change against it.\n${contract.markdown}\n\n` : ""}${criteriaPromptBlock(criteriaNow, repoConfig.smokeCommand || "")}` : "";
       const implPrompt = renderPrompt("implementer", {
         RESEARCH_OWNED: (repoConfig.researchOwnedPaths?.paths || []).join(", ") || "none configured",
         PROJECT_RULES: projectRules({ repoConfig, stateFile: config.runtime.stateFile, worktreePath: wt.worktreePath }),
