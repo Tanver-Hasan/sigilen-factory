@@ -9,7 +9,7 @@ import { ensureWarmWorktrees } from "./worktree.mjs";
 import { failureSummary, recordFailure, shouldStop } from "./fingerprints.mjs";
 import { groundworkActions, groundworkPlan } from "./groundwork.mjs";
 import { ensureMainWorktree } from "./main-worktree.mjs";
-import { parkedLabelsFor } from "./parking.mjs";
+import { parkedBy, parkedLabelsFor } from "./parking.mjs";
 import { checkpointRef, deleteCheckpoint, restoreCheckpoint, saveCheckpoint } from "./checkpoint.mjs";
 import { LEASE_HOLDER } from "./state.mjs";
 import { runCmdOrThrow } from "./exec.mjs";
@@ -2522,12 +2522,15 @@ export async function runFactoryPass({
 
     // Started work is finished first wherever it lives: also issues of other epics, which this epic's list lacks.
     const outside = await loadStartedOutsideEpic({ repoConfig, state, knownNumbers: new Set((loaded.issues || []).map((i) => i.number)) }).catch(() => []);
+    // Parked issues (horizon:next, horizon:later, ...) stay parked, also when they hold started work: a rebuilt
+    // issue counts as started, and #968 and #1248 were started that way while parked.
+    const parkedNow = parkedLabelsFor(repoConfig, config?.runtime?.stateFile);
     const interrupted = findInterruptedResumableIssues({
       repoFull,
       issues: [...(loaded.issues || []), ...outside],
       state,
       labelsConfig: config.labels,
-    }).filter((i) => !isClaimedElsewhere(i.number));
+    }).filter((i) => !isClaimedElsewhere(i.number) && !parkedBy((i.labels || []).map((l) => (typeof l === "string" ? l : l?.name)), parkedNow));
 
     // The epic in focus comes first. Started work outside it used to be resumed before anything in the epic, so a
     // focus on one epic still spent its slots on another epic's unfinished issues.
