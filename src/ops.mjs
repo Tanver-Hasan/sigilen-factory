@@ -86,6 +86,7 @@ export function createWatchdog({ alert = async () => {}, now = () => Date.now(),
 /** Start-up self-test: GitHub access, the queue query, git access to the repo, and each configured CLI. */
 /** @param {{ repoConfig: any, queuedLabel?: string, clis?: string[], run?: Function, fetchQueue?: Function | null, workerImage?: string | null, imageClis?: string[] }} params */
 export async function runSelfTest({ repoConfig, queuedLabel, clis = [], run = runCmd, fetchQueue = null, workerImage = null, imageClis = [] }) {
+  /** @type {Array<{ name: string, ok: boolean, detail: string, warn?: boolean }>} */
   const checks = [];
   const check = async (name, fn) => {
     try {
@@ -100,6 +101,11 @@ export async function runSelfTest({ repoConfig, queuedLabel, clis = [], run = ru
     if (res.code !== 0) throw new Error((res.stderr || res.stdout || `exit ${res.code}`).trim().slice(0, 240));
     return (res.stdout || "").trim().split("\n")[0];
   };
+  // Egress allowlist: workers can reach any host when it is off (prompt injection could exfiltrate code). A warning,
+  // not a failure, so health stays green; it shows in Needs you.
+  if (process.env.FACTORY_EXECUTION_MODE === "docker" && !process.env.FACTORY_EGRESS_PROXY) {
+    checks.push({ name: "egress", ok: true, warn: true, detail: "Egress allow-list is off: agent containers can reach any host. Set FACTORY_WORKER_NETWORK=factory-egress and FACTORY_EGRESS_PROXY=http://egress-proxy:8888 in .env." });
+  }
   await check("github", () => ok("gh", ["api", `repos/${repoConfig.owner}/${repoConfig.name}`, "--jq", ".full_name"]));
   if (fetchQueue) await check("queue", async () => `${(await fetchQueue(repoConfig.owner, repoConfig.name, queuedLabel)).length} queued`);
   // Same credentials as the pipelines (gh's credential helper): a private repo otherwise prompts for a username and fails.
@@ -226,7 +232,7 @@ export function buildInbox({ papercuts = [], items = [], rulesPending = 0, coord
   void coordinator; // questions the coordinator raised appear above as individual needs-owner-approval issues
   for (const w of credentials?.warnings || []) entries.push({ kind: "credentials", detail: `${w.name}: ${w.detail}` });
   for (const a of watchdog?.active || []) entries.push({ kind: "watchdog", detail: `${a.title}: ${a.detail}` });
-  for (const c of (selfTest?.checks || []).filter((x) => !x.ok)) entries.push({ kind: "self_test", detail: `${c.name}: ${c.detail}` });
+  for (const c of (selfTest?.checks || []).filter((x) => !x.ok || x.warn)) entries.push({ kind: "self_test", detail: `${c.name}: ${c.detail}` });
   // Factory problems agents reported more than once (papercuts): fix the environment, not the issue.
   for (const p of papercuts.filter((g) => g.status === "open" && g.count >= 2).slice(0, 5)) {
     entries.push({ kind: "papercut", detail: `${p.kind.replaceAll("_", " ")} (${p.count}x, ${p.issues.length} issue(s)): ${p.detail}${p.suggestion ? ` · Suggested fix: ${p.suggestion}` : ""}`, papercutId: p.id });

@@ -36,3 +36,15 @@ test("autonomy policy: learned decisions, a reversible default after a timeout, 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("egress allow-list: on by default for new installs, a fixed network name, and a Needs-you warning when off", async () => {
+  const env = fs.readFileSync(new URL("../.env.example", import.meta.url), "utf8");
+  assert.match(env, /^FACTORY_WORKER_NETWORK=factory-egress$/m);
+  assert.match(env, /^FACTORY_EGRESS_PROXY=http:\/\/egress-proxy:8888$/m);
+  const compose = fs.readFileSync(new URL("../docker/docker-compose.yml", import.meta.url), "utf8");
+  assert.match(compose, /factory-egress:\n\s+# A fixed name[^\n]*\n\s+name: factory-egress\n\s+internal: true/);
+  assert.equal(/egress-proxy:\n\s+profiles:/.test(compose), false, "the proxy starts with the stack");
+  const { buildInbox } = await import("../src/ops.mjs");
+  const inbox = buildInbox({ selfTest: { checks: [{ name: "egress", ok: true, warn: true, detail: "Egress allow-list is off" }] } });
+  assert.deepEqual(inbox.entries.map((e) => e.kind), ["self_test"]);
+});
