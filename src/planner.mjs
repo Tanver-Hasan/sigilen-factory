@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import path from "node:path";
 import { renderPrompt } from "./config.mjs";
-import { invokeAgent } from "./drivers/index.mjs";
+import { knownDrivers, invokeAgent } from "./drivers/index.mjs";
 import { plannerGuidance, recordPublishedPlan } from "./evals.mjs";
 import { extractFinalJson } from "./gates.mjs";
 import { createIssue, editIssueBody, editIssueLabels, fetchIssueForUpdate, fetchRepoIssuesSnapshot, findIssuesByMarker, linkSubIssue } from "./github.mjs";
@@ -156,7 +156,7 @@ export function buildPlannerRuntimeConfig(config, driver = "auto") {
     .split(",")
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
-  const allDrivers = ["cursor", "antigravity", "claude", "devin"];
+  const allDrivers = ["cursor", "antigravity", "claude", "devin", ...knownDrivers().filter((d) => d === "codex" || d === "gemini")];
   const failoverChain = [...configuredFailover, ...allDrivers].filter(
     (d, idx, arr) => d !== plannerDriver && arr.indexOf(d) === idx
   );

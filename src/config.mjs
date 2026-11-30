@@ -77,6 +77,17 @@ export function loadConfig(configPath = path.join(FACTORY_ROOT, "config", "repos
         standard: process.env.DEVIN_MODEL_STANDARD || "default",
         fast: process.env.DEVIN_MODEL_FAST || "default",
       },
+      // "default" lets the CLI pick its own model; set e.g. CODEX_MODEL_HIGH=gpt-5-codex or GEMINI_MODEL_HIGH=gemini-2.5-pro.
+      codex: {
+        high: process.env.CODEX_MODEL_HIGH || "default",
+        standard: process.env.CODEX_MODEL_STANDARD || "default",
+        fast: process.env.CODEX_MODEL_FAST || "default",
+      },
+      gemini: {
+        high: process.env.GEMINI_MODEL_HIGH || "default",
+        standard: process.env.GEMINI_MODEL_STANDARD || "default",
+        fast: process.env.GEMINI_MODEL_FAST || "default",
+      },
     },
   };
 
