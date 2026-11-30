@@ -64,3 +64,13 @@ test("Gate B does not start while a criterion lacks passing evidence; statuses a
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Gate B's prompt carries the calibration, the agreed plan and the implementer's criterion claims to verify", async () => {
+  const { criteriaStatusSection } = await import("../src/gates.mjs");
+  const state = { getItem: () => ({ sprintContract: { markdown: "C1: add scoped query; verify with tenant-isolation.test.ts" }, criteriaStatus: [{ id: "C1", text: "Tenant A cannot list B", status: "passing", evidence: "tenant-isolation.test.ts" }] }) };
+  const section = criteriaStatusSection({ repoConfig: { owner: "o", name: "r" }, issue: { number: 1 }, state });
+  assert.match(section, /### Agreed plan \(sprint contract\)\nC1: add scoped query/);
+  assert.match(section, /- C1 \[passing\] Tenant A cannot list B \(claimed evidence: tenant-isolation\.test\.ts\)/);
+  const prompt = fs.readFileSync(new URL("../prompts/verifier.md", import.meta.url), "utf8");
+  assert.match(prompt, /## Calibration \(how strict to be\)\n\n\{\{CRITERIA_STATUS\}\}[\s\S]*Assume the change is incomplete[\s\S]*Hard thresholds[\s\S]*Examples of calibrated verdicts/);
+});

@@ -964,6 +964,7 @@ async function runGateBInner({
     SECURITY_REVIEW_GUIDANCE: secReview.promptSection,
     REVIEW_CHECKLIST: reviewChecklist(config, repoConfig),
     PROJECT_RULES: projectRules({ repoConfig, stateFile: config?.runtime?.stateFile, worktreePath }),
+    CRITERIA_STATUS: criteriaStatusSection({ repoConfig, issue, state }),
   });
 
   const repoFull = `${repoConfig?.owner || ""}/${repoConfig?.name || ""}`;
@@ -1462,4 +1463,15 @@ export function criteriaGateFor(args) {
       defects: gap.map((c) => ({ severity: "high", file: CRITERIA_FILE, description: `${c.id} "${c.text}" is ${c.status}${c.evidence ? "" : " with no evidence"}. Implement or verify it, then set status passing with the proof (test name, command and result, or file:line).` })),
     },
   };
+}
+
+/** What the implementer claims about each criterion (and the agreed plan, when there is one), for Gate B to check. */
+export function criteriaStatusSection(args) {
+  const repoFull = args?.repoConfig ? `${args.repoConfig.owner}/${args.repoConfig.name}` : "";
+  const item = repoFull && args?.issue?.number ? args.state?.getItem?.(repoFull, args.issue.number) || {} : {};
+  const criteria = Array.isArray(item.criteriaStatus) ? item.criteriaStatus : [];
+  const out = [];
+  if (item.sprintContract?.markdown) out.push("### Agreed plan (sprint contract)", String(item.sprintContract.markdown).slice(0, 3000), "");
+  if (criteria.length) out.push("### Implementer's criterion statuses (verify each)", ...criteria.map((c) => `- ${c.id} [${c.status}] ${c.text}${c.evidence ? ` (claimed evidence: ${c.evidence})` : ""}`));
+  return out.join("\n") || "(no criterion statuses recorded)";
 }
