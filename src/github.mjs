@@ -954,10 +954,31 @@ export async function fetchRunFailedLogsById(owner, name, runId) {
       ["run", "view", String(runId), "-R", `${owner}/${name}`, "--log-failed"],
       { timeoutMs: 30_000 }
     );
-    return String(stdout || "").trim().slice(-4500);
+    return failedLogExcerpt(String(stdout || ""));
   } catch {
     return "";
   }
+}
+
+/**
+ * The part of a failed run's log that says why it failed. The log of every failed job comes back in one piece, and a
+ * job that always fails on purpose ("Check free hosted runner", FACTORY_DEPLOY_IGNORE_JOBS) used to fill the last
+ * 4,500 characters. The real error ("403 Authentication error" from the email-sending deploy) was cut off, so a
+ * missing Cloudflare token permission was filed as a code fix for agents (#1208, #1519) four times since 26 Nov.
+ * Lines of ignored jobs are dropped; error lines are kept with two lines before each.
+ * @param {string} text
+ */
+export function failedLogExcerpt(text, { max = 4500, ignoreJobs = process.env.FACTORY_DEPLOY_IGNORE_JOBS ?? "Check free hosted runner" } = {}) {
+  const ignored = String(ignoreJobs || "").split(",").map((s) => s.trim()).filter(Boolean);
+  const lines = String(text || "").split(/\r?\n/).filter((l) => !ignored.some((j) => l.startsWith(`${j}\t`)));
+  const ERR = /##\[error\]|\berror\b|\bfailed\b|denied|\b40[13]\b|exception|exit code [1-9]/i;
+  const keep = new Set();
+  lines.forEach((l, i) => {
+    if (ERR.test(l)) for (let k = Math.max(0, i - 2); k <= i; k++) keep.add(k);
+  });
+  const picked = keep.size ? [...keep].sort((a, b) => a - b).map((i) => lines[i]) : lines;
+  const out = picked.join("\n").trim();
+  return out.length > max ? out.slice(-max) : out;
 }
 
 export async function rerunFailedWorkflow(owner, name, runId) {

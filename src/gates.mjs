@@ -1390,8 +1390,12 @@ export function uiCoverageGap({ issueBody = "", changedFiles = [], uiPackages = 
   // A change that only adds or edits tests (browser end-to-end tests name screens because they test them) is not
   // asked to build those screens (#1040 was rejected three times for this).
   const isTest = (f) => /\.(test|spec|e2e)\.[cm]?[jt]sx?$|(^|\/)(e2e|tests?|__tests__|playwright)\//.test(f);
-  const code = files.filter((f) => /\.[cm]?[jt]sx?$/.test(f));
+  // Tool configuration (cloudflare.config.ts, vite.config.ts, playwright.config.ts) is not a screen either: #1039 adds
+  // only browser tests plus one line in packages/server/cloudflare.config.ts, and was failed eleven times for it.
+  const isConfig = (f) => /(^|\/)[\w.-]+\.config\.[cm]?[jt]s$/.test(f);
+  const code = files.filter((f) => /\.[cm]?[jt]sx?$/.test(f) && !isConfig(f));
   if (code.length > 0 && code.every(isTest)) return false;
+  if (code.length === 0 && files.some(isTest)) return false;
   return wantsUi && !files.some((f) => uiPackages.some((p) => f.startsWith(`${p}/`)));
 }
 

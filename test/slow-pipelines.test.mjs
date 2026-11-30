@@ -427,3 +427,25 @@ test("an issue rebuilt on main is started work; a plain queued issue is not", as
   assert.equal(isStartedItem({ stage: "pr_open" }), false);
   assert.equal(isStartedItem(null), false);
 });
+
+test("a tool config file does not turn a test-only change into one that needs screens", async () => {
+  const { uiCoverageGap } = await import("../src/gates.mjs");
+  const issueBody = "## Acceptance criteria\n- The console screens for second factors are covered by browser tests";
+  const uiPackages = ["packages/dashboard"];
+  assert.equal(uiCoverageGap({ issueBody, uiPackages, changedFiles: ["packages/e2e/src/specs/factors/totp.spec.ts", "packages/server/cloudflare.config.ts"] }), false);
+  assert.equal(uiCoverageGap({ issueBody, uiPackages, changedFiles: ["packages/server/src/routes/factors.ts"] }), true, "product code without a screen still needs one");
+});
+
+test("a deploy failure is read from the job that failed, not from a job that always fails", async () => {
+  const { failedLogExcerpt } = await import("../src/github.mjs");
+  const { classifyDeployFailure } = await import("../src/shepherd.mjs");
+  const log = [
+    "Onboard sending domain\tEnsure Email Sending domain\t2026 {\"event\":\"email_sending_list_failed\",\"status\":403,\"error\":\"10000 Authentication error\"}",
+    "Onboard sending domain\tEnsure Email Sending domain\t2026 ##[error]Process completed with exit code 1.",
+    ...Array.from({ length: 60 }, (_, i) => "Check free hosted runner\tRun check\t2026 noise line " + i + " " + "x".repeat(120)),
+  ].join("\n");
+  const excerpt = failedLogExcerpt(log);
+  assert.match(excerpt, /Authentication error/);
+  assert.doesNotMatch(excerpt, /noise line/);
+  assert.equal(classifyDeployFailure(excerpt).category, "auth_or_quota");
+});
