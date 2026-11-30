@@ -13,15 +13,20 @@ $watch = Join-Path ([System.IO.Path]::GetTempPath()) "verifyx-factory-update-wat
 $bad = Join-Path ([System.IO.Path]::GetTempPath()) "verifyx-factory-bad-shas"
 if (git status --porcelain) { Write-Output "self-update: local changes present; commit or stash them first. Skipping."; exit 0 }
 
-# Staged rollout: for 30 minutes after an update, watch health; roll back on failure or repeated errors.
+# Staged rollout: for FACTORY_UPDATE_WATCH_MIN (120) minutes after an update, watch health and real work; roll back on
+# failure, repeated errors, or when the new version blocks work through the factory's own fault (update canary).
+$watchMin = if ($env:FACTORY_UPDATE_WATCH_MIN) { [int]$env:FACTORY_UPDATE_WATCH_MIN } else { 120 }
 if (Test-Path $watch) {
   $prevSha, $newSha, $at = (Get-Content $watch).Split(" ")
-  if (([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [int64]$at) -lt 1800) {
+  if (([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [int64]$at) -lt ($watchMin * 60)) {
     $failing = $false
     try {
       $h = Invoke-RestMethod -TimeoutSec 5 $HealthUrl
       $worst = ($h.watchdog.errors | ForEach-Object { $_.count } | Measure-Object -Maximum).Maximum
       if (-not $h.ok -or $worst -ge 3) { $failing = $true }
+      $canaryUrl = ($HealthUrl -replace '/api/health$', '') + "/api/metrics/update-canary?since=$at"
+      $canary = Invoke-RestMethod -TimeoutSec 5 $canaryUrl -ErrorAction SilentlyContinue
+      if ($canary -and $canary.healthy -eq $false) { $failing = $true }
     } catch { $failing = $true }
     if ($failing) {
       Write-Output "self-update: $($newSha.Substring(0,9)) is failing after the update; rolling back to $($prevSha.Substring(0,9))"
@@ -103,7 +108,7 @@ $changed = git diff --name-only $local $remote
 git merge --ff-only --quiet origin/main
 Deploy $changed
 if (Healthy) {
-  Write-Output "self-update: now on $($remote.Substring(0,9)) (watching for 30 minutes)"
+  Write-Output "self-update: now on $($remote.Substring(0,9)) (watching for $watchMin minutes)"
   Set-Content $watch "$local $remote $([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"
   exit 0
 }

@@ -10,13 +10,15 @@ watch="${TMPDIR:-/tmp}/verifyx-factory-update-watch"
 bad="${TMPDIR:-/tmp}/verifyx-factory-bad-shas"
 [ -z "$(git status --porcelain)" ] || { echo "self-update: local changes present; skipping"; exit 0; }
 
-# Staged rollout: for 30 minutes after an update, watch health; roll back on failure or repeated errors.
+# Staged rollout: for FACTORY_UPDATE_WATCH_MIN (120) minutes after an update, watch health and real work; roll back on
+# failure, repeated errors, or when the new version blocks work through the factory's own fault (update canary).
 if [ -f "$watch" ]; then
   read -r prev_sha new_sha at < "$watch"
-  if [ $(( $(date +%s) - at )) -lt 1800 ]; then
+  if [ $(( $(date +%s) - at )) -lt $(( ${FACTORY_UPDATE_WATCH_MIN:-120} * 60 )) ]; then
     body=$(curl -fsS -m 5 "$HEALTH_URL" 2>/dev/null || echo "")
     worst=$(printf '%s' "$body" | grep -o '"count":[0-9]*' | cut -d: -f2 | sort -n | tail -1)
-    if [ -z "$body" ] || ! printf '%s' "$body" | grep -q '"ok":true' || [ "${worst:-0}" -ge 3 ]; then
+    canary=$(curl -fsS -m 5 "${HEALTH_URL%/api/health}/api/metrics/update-canary?since=$at" 2>/dev/null || echo "")
+    if [ -z "$body" ] || ! printf '%s' "$body" | grep -q '"ok":true' || [ "${worst:-0}" -ge 3 ] || printf '%s' "$canary" | grep -q '"healthy":false'; then
       echo "self-update: ${new_sha:0:9} is failing after the update; rolling back to ${prev_sha:0:9}"
       echo "$new_sha" >> "$bad"; rm -f "$watch"
       git reset --keep "$prev_sha"
@@ -83,7 +85,7 @@ healthy() {
 
 git merge --ff-only --quiet origin/main
 deploy
-if healthy; then echo "self-update: now on ${remote_sha:0:9} (watching for 30 minutes)"; echo "$local_sha $remote_sha $(date +%s)" > "$watch"; exit 0; fi
+if healthy; then echo "self-update: now on ${remote_sha:0:9} (watching for ${FACTORY_UPDATE_WATCH_MIN:-120} minutes)"; echo "$local_sha $remote_sha $(date +%s)" > "$watch"; exit 0; fi
 echo "self-update: ${remote_sha:0:9} is unhealthy; rolling back to ${local_sha:0:9}"
 echo "$remote_sha" >> "$bad"
 git reset --keep "$local_sha"

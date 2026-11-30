@@ -41,6 +41,7 @@ import { bottleneckReport } from "./bottlenecks.mjs";
 import { analyzeWatch, appendSnapshot, buildSnapshot, parseDockerStats, pruneSnapshots, readSnapshots } from "./watch.mjs";
 import { researchBudgetStatus } from "./project-knowledge.mjs";
 import { recordWastePapercuts, wasteReport } from "./waste-report.mjs";
+import { runAutonomyPass } from "./autonomy.mjs";
 import { readFindingStats } from "./finding-check.mjs";
 import { computeLeadTimeStats } from "./lead-time.mjs";
 import { regressionReport } from "./regression-suite.mjs";
@@ -1354,6 +1355,8 @@ async function submitOwnerApproval({
   state.upsertItem(repoFull, issueNumber, {
     stage: prevItem?.prNumber ? "pr_open" : "approved",
     shepherdRetries: 0,
+    // The owner's retry gives the PR fixer a fresh daily budget.
+    prFixRuns: [],
     // A retried PR that still conflicts is rebuilt on the latest main rather than patched again.
     retriedByOwner: Boolean(prevItem?.prNumber),
     // The owner decided: the repeat-failure stop and its history start over.
@@ -2237,6 +2240,26 @@ app.post("/api/drivers/:driver/oauth/cancel", (c) => {
 
 // Waste in agent runs (loops, full test suites, generated files, huge outputs, error storms) with a fix for each.
 app.get("/api/metrics/waste", (c) => c.json(wasteReport({ days: Number(c.req.query("days")) || 7 })));
+
+// Update canary: runs started since a factory update and how many failed through the factory's own fault. Self-update
+// rolls back when the new version blocks work it should have done (FACTORY_UPDATE_CANARY_MAX factory blocks).
+app.get("/api/metrics/update-canary", (c) => {
+  const raw = String(c.req.query("since") || "");
+  const sinceMs = /^\d+$/.test(raw) ? Number(raw) * 1000 : Date.parse(raw) || Date.now() - 3_600_000;
+  const config = loadConfig();
+  const rc = getRepoConfig(config, getFocusTarget().repo);
+  const attempts = listAttempts(getSharedStateStore(), { repo: `${rc.owner}/${rc.name}`, limit: 300 }).filter((a: Record<string, any>) => Date.parse(a.updatedAt || a.startedAt) >= sinceMs);
+  const factoryBlocks = attempts.filter((a: Record<string, any>) => a.outcome === "blocked" && a.blockClass === "factory").length;
+  const limit = Number(process.env.FACTORY_UPDATE_CANARY_MAX) || 2;
+  return c.json({
+    since: new Date(sinceMs).toISOString(),
+    runs: attempts.length,
+    factoryBlocks,
+    codeBlocks: attempts.filter((a: Record<string, any>) => a.outcome === "blocked" && a.blockClass === "code").length,
+    shipped: attempts.filter((a: Record<string, any>) => ["merged", "deployed"].includes(a.outcome)).length,
+    healthy: factoryBlocks < limit,
+  });
+});
 
 // Per-stage scorecard: what each stage costs per shipped issue and how good its output is.
 app.get("/api/metrics/scorecard", (c) => {
@@ -3198,6 +3221,12 @@ if (process.env.FACTORY_MAINTAIN_CRON_ENABLED !== "false") {
       const config = loadConfig();
       const focus = getFocusTarget();
       const repoConfig = getRepoConfig(config, focus.repo);
+      // Autonomy policy: learned and timed-out decisions are taken by the factory (never for alwaysAsk kinds).
+      try {
+        await runAutonomyPass({ config, repoConfig, entries: inboxNow().entries || [], api: { editIssueLabels, commentOnIssue }, logger });
+      } catch {
+        // best effort
+      }
       // Recurring waste in agent runs becomes a papercut (Needs you), with its fix.
       try {
         recordWastePapercuts(config.runtime.stateFile, wasteReport({ days: 3 }));

@@ -276,6 +276,17 @@ From [Running a Software Factory Efficiently at Uber Scale](https://www.uber.com
 | **Cache-friendly prompts, effort by stage** | Prompts put the stable parts first and the issue last; Gate A fixes for lint, format, typecheck and migration numbering use the fast tier, test and threat-model failures the issue's tier. |
 | **Bug triage** | Bug issues get repro steps, suspected files, the likely cause and the test to add first (read-only, posted on the issue) before implementing (`FACTORY_BUG_TRIAGE=false` turns it off). |
 
+## Autonomy and safety controls (from Anthropic, OpenAI, Google, Microsoft and AWS guidance)
+
+| Control | What it does |
+|---|---|
+| **PR fixes are continued, not redone** | A review fix that Gate A or Gate B rejects is saved as a checkpoint tied to the PR head (`factory-checkpoint/issue-N-prfix`) and restored into the next pass, with the agent's own session resumed (Claude) and a note on what is done and what was rejected. A daily budget of PR fixer runs (`FACTORY_PR_FIX_RUNS_PER_DAY`, 6) is not reset by automatic retries; an owner retry gives a fresh budget. |
+| **Autonomy policy** (`"autonomy"` per repo) | Owner decisions are recorded by kind of question; after the same answer 3 times in a row (`learnMinAgreeing`), the next one is answered that way. A question unanswered for 72 hours (`decisionTimeoutHours`) is deferred, reversibly (`timeoutAction`). `alwaysAsk` kinds (crypto, dependency, infrastructure, secrets, scope) always wait. Each automatic decision gets an audit comment and is listed in the daily digest. |
+| **Egress allow-list** | On by default for new installs: workers reach only `docker/egress-proxy/allowlist` hosts (`FACTORY_WORKER_NETWORK=factory-egress`, `FACTORY_EGRESS_PROXY=http://egress-proxy:8888`). The self-test warns in Needs you when it is off. |
+| **Encrypted off-machine backups, tested** | With `FACTORY_BACKUP_REPO` and `FACTORY_BACKUP_KEY`, backups are encrypted (AES-256-GCM) before upload; a weekly restore drill (`FACTORY_RESTORE_DRILL_SCHEDULE`) downloads, decrypts and integrity-checks the newest day. Keep the key off this machine. The self-test warns when backups are missing, unencrypted or untested for 8 days. |
+| **Update canary** | After a self-update, the factory is watched for `FACTORY_UPDATE_WATCH_MIN` (120) minutes: health, repeated errors, and `GET /api/metrics/update-canary` (work blocked through the factory's own fault, `FACTORY_UPDATE_CANARY_MAX` = 2). Any of them rolls the update back. |
+| **More CLI capacity** | Codex CLI (`codex login`, ChatGPT) and Gemini CLI (`gemini`, Google account) are in the worker image. Sign in once in `worker-shell`, set `FACTORY_EXTRA_DRIVERS=codex,gemini`, and add them to `FACTORY_IMPLEMENTER_FAILOVER` / `FACTORY_VERIFIER_FAILOVER`. |
+
 ## Logs and debugging
 
 Everything needed to find and fix a factory bug is kept on the state volume, so it survives restarts and rebuilds:

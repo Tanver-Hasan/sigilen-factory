@@ -13,3 +13,5 @@
 (^|\.)githubusercontent\.com$
 (^|\.)api\.cloudflare\.com$
 (^|\.)semgrep\.dev$
+(^|\.)openai\.com$
+(^|\.)chatgpt\.com$

@@ -82,6 +82,17 @@ export function buildProjectMap({ checkoutPath, repoConfig = {}, curatedFallback
     if (docs.length) out.push("", `## ${docsDir}/ (${docs.length})`, docs.slice(0, 50).map((d) => `\`${d}\``).join(" "));
   }
 
+  // The repository's system of record for agents (OpenAI's harness-engineering layout): ARCHITECTURE.md and the docs/
+  // indexes come first, so research starts from the map the repository keeps instead of rediscovering it.
+  const architecture = read(path.join(checkoutPath, "ARCHITECTURE.md"), 1600).trim();
+  if (architecture) out.push("", "## Architecture (`ARCHITECTURE.md`, start)", architecture);
+  for (const index of ["docs/design-docs/index.md", "docs/product-specs/index.md"]) {
+    const text = read(path.join(checkoutPath, index), 1200).trim();
+    if (text) out.push("", `## \`${index}\` (start)`, text);
+  }
+  const activePlans = ls(path.join(checkoutPath, "docs", "exec-plans", "active")).filter((e) => e.isFile() && /\.md$/.test(e.name)).map((e) => e.name).sort();
+  if (activePlans.length) out.push("", `## Active execution plans (\`docs/exec-plans/active/\`, ${activePlans.length})`, activePlans.slice(0, 30).map((p) => `\`${p}\``).join(" "));
+
   const migrations = ls(path.join(checkoutPath, "migrations")).filter((e) => e.isFile()).map((e) => e.name).sort();
   if (migrations.length) out.push("", "## Migrations", `${migrations.length} files in \`migrations/\`; the latest is \`${migrations.at(-1)}\`.`);
 
