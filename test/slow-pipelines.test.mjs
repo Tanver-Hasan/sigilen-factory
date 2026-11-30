@@ -301,3 +301,15 @@ test("generated files in a conflict are taken from main; the rest go to the agen
   });
   assert.deepEqual(takeGeneratedFromMain(["a.ts"], []), { taken: [], rest: ["a.ts"] });
 });
+
+test("a pull request waiting for the owner's answer is not worked again until something changes", async () => {
+  const { waitingForOwnerAnswer } = await import("../src/shepherd.mjs");
+  const asked = { stage: "needs_owner_approval", decisionAsked: { at: "2026-11-30T02:24:00Z" } };
+  assert.equal(waitingForOwnerAnswer({ saved: asked, ciState: "SUCCESS", mergeable: "MERGEABLE" }), true);
+  assert.equal(waitingForOwnerAnswer({ saved: asked, ownerAnswers: [{ createdAt: "2026-11-30T01:00:00Z" }], ciState: "SUCCESS", mergeable: "MERGEABLE" }), true, "a comment from before the question is not the answer");
+  assert.equal(waitingForOwnerAnswer({ saved: asked, ownerAnswers: [{ createdAt: "2026-11-30T09:00:00Z" }], ciState: "SUCCESS", mergeable: "MERGEABLE" }), false, "the owner answered on the issue");
+  assert.equal(waitingForOwnerAnswer({ saved: asked, ciState: "FAILURE", mergeable: "MERGEABLE" }), false, "a CI failure is fixed without the answer");
+  assert.equal(waitingForOwnerAnswer({ saved: asked, ciState: "SUCCESS", mergeable: "CONFLICTING" }), false, "so is a conflict");
+  assert.equal(waitingForOwnerAnswer({ saved: { ...asked, stage: "pr_open", retriedByOwner: true }, ciState: "SUCCESS", mergeable: "MERGEABLE" }), false, "the owner acted in Needs you");
+  assert.equal(waitingForOwnerAnswer({ saved: { stage: "needs_owner_approval" }, ciState: "SUCCESS", mergeable: "MERGEABLE" }), false, "a stop with no question asked by a fixer is handled elsewhere");
+});

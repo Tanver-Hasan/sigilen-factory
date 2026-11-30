@@ -119,6 +119,20 @@ export function stopVerdict({ saved, head = "", ciState = "", mergeable = "", fe
  * pull request is not merged until a fixer has addressed them.
  * @param {{ comments?: Array<{ author?: string, authorAssociation?: string, createdAt?: string, body?: string }>, since?: string, addressed?: string[], allowedBots?: string[] }} input
  */
+/**
+ * Is this pull request waiting for the owner's answer to a question a fixer asked, with nothing new to work on?
+ * It is not while CI fails or the branch conflicts (those are fixed without the answer), once the owner answered on
+ * the issue after the question, or once the owner acted on it in Needs you (which moves the issue out of
+ * needs_owner_approval).
+ * @param {{ saved: any, ownerAnswers?: Array<{ createdAt?: string }>, ciState?: string, mergeable?: string }} input
+ */
+export function waitingForOwnerAnswer({ saved, ownerAnswers = [], ciState = "", mergeable = "" }) {
+  if (saved?.stage !== "needs_owner_approval" || !saved?.decisionAsked?.at || saved?.retriedByOwner) return false;
+  if (ciState === "FAILURE" || mergeable === "CONFLICTING") return false;
+  const askedAt = Date.parse(saved.decisionAsked.at) || 0;
+  return !ownerAnswers.some((c) => (Date.parse(c?.createdAt || "") || 0) > askedAt);
+}
+
 export function ownerDecisionComments({ comments = [], since = "", addressed = [], allowedBots = [] }) {
   const done = new Set(addressed || []);
   const sinceMs = Date.parse(since || "") || 0;
@@ -597,9 +611,11 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
       { allowedBots: [...(config.reviewBots || []), ...devinReviewerLogins()] }
     );
     // Owner decisions written on the issue since the pull request opened count as feedback to address before merging.
+    let ownerAnswers = [];
     if (prBound && issueNumber) {
       const issueComments = await fetchIssueComments(repoConfig.owner, repoConfig.name, issueNumber, 30).catch(() => []);
       const decisions = ownerDecisionComments({ comments: issueComments, since: pr.createdAt || saved?.createdAt || "", addressed: saved?.addressedFeedbackIds || [], allowedBots: config.reviewBots || [] });
+      ownerAnswers = decisions;
       if (decisions.length > 0) {
         actionableComments.push(...decisions);
         logger.info("owner_decisions_on_issue", { repo: repoFull, pr: pr.number, issue: issueNumber, count: decisions.length });
@@ -740,6 +756,14 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
       if (pr.autoMergeRequest) {
         // Fix commits need a fresh review before merging; GitHub must not merge them on CI alone.
         await disablePrAutoMerge(repoConfig.owner, repoConfig.name, pr.number).catch(() => {});
+      }
+
+      // A fixer asked the owner a question on this pull request and nothing has changed that needs work without the
+      // answer: wait. PR #1492 ran its fixer 40 times in 9 hours (about 3 hours of Opus), each run redoing the same 12
+      // fixes and asking the same question, because a pass did not know the question was still open.
+      if (prBound && issueNumber && waitingForOwnerAnswer({ saved, ownerAnswers, ciState: ci.state, mergeable: pr.mergeable })) {
+        outcomes.push({ pr: pr.number, issue: issueNumber, action: "waiting_for_owner_decision" });
+        continue;
       }
 
       const retries = (saved?.shepherdRetries ?? 0) + 1;
@@ -937,9 +961,13 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
               issueNumber,
               `PR #${pr.number} review thread requires owner approval:\n\n${parsed.decision_needed || parsed.summary}`
             );
-            state.upsertItem(repoFull, issueNumber, { stage: "needs_owner_approval" });
+            state.upsertItem(repoFull, issueNumber, { stage: "needs_owner_approval", decisionAsked: { at: new Date().toISOString() } });
             outcomes.push({ pr: pr.number, issue: issueNumber, action: "needs_owner_approval" });
-            continue;
+            // The other fixes are kept: they go through both gates below and are pushed, and the threads they answer
+            // are resolved. Only the thread that needs the decision stays open. They used to be thrown away with
+            // the worktree, and the next pass made them again.
+            if (!parsed?.made_code_changes || process.env.FACTORY_KEEP_FIXES_WITH_QUESTION === "false") continue;
+            logger.info("shepherd_fixes_kept_with_question", { repo: repoFull, pr: pr.number, issue: issueNumber, threads: (parsed?.thread_actions || []).length });
           }
 
           if (parsed?.made_code_changes || conflictedFiles.length > 0 || ci.state === "FAILURE") {
