@@ -1,6 +1,7 @@
 // Full reconciliation: compare every factory label and record with GitHub and fix contradictions that are safe
 // to fix (stale in-progress markers, blocked labels on work that moved on, queued + deferred/needs-approval).
 
+const CODING_STAGES = new Set(["implementing", "gate_a", "gate_a_passed", "gate_b", "gate_b_rework", "creating_pr"]);
 const names = (labels = []) => labels.map((l) => (typeof l === "string" ? l : l?.name)).filter(Boolean);
 
 /**
@@ -24,6 +25,13 @@ export async function reconcileAll({ config, repoConfig, state, openIssues, live
     // label the issue is invisible in the Blocked list filter on GitHub and can be claimed again by a label search.
     // A queued label is the owner asking for a retry on GitHub: that is left alone.
     if (item?.stage === "blocked" && !labels.has(L.blocked) && !labels.has(L.queued) && !live.has(issue.number)) await fix(issue.number, { add: [L.blocked], remove: [L.inProgress] }, "recorded as blocked without the blocked label");
+    // The record says it is being built, the label says it is stopped, and nothing has touched it for half an hour:
+    // nothing resumes an issue with that label, so it would sit there for good (#1039, #1041). The label wins.
+    if (item && CODING_STAGES.has(item.stage) && (labels.has(L.blocked) || labels.has(L.needsApproval)) && !live.has(issue.number) && Date.now() - (Date.parse(item.updatedAt || "") || 0) >= 30 * 60_000) {
+      const failures = Array.isArray(item.failures) ? item.failures : [];
+      state.upsertItem(repoFull, issue.number, { stage: "blocked", reason: String(item.reason || failures[failures.length - 1]?.text || "Stopped: the issue carries a label that says it waits for a decision.").slice(0, 4000) });
+      fixed.push({ issue: issue.number, why: `recorded as ${item.stage} under a ${labels.has(L.blocked) ? "blocked" : "needs-approval"} label, with nothing running` });
+    }
     if (labels.has(L.queued) && labels.has("deferred")) await fix(issue.number, { remove: [L.queued] }, "queued and deferred");
     if (labels.has(L.queued) && labels.has(L.needsApproval)) await fix(issue.number, { remove: [L.queued] }, "queued while waiting for the owner's approval");
   }

@@ -1,3 +1,4 @@
+import { brokenWorktrees } from "./self-heal.mjs";
 import { keepPlanOffProtectedFiles } from "./finding-check.mjs";
 import { isPaused } from "./pause.mjs";
 import { bestImplementerForPackages, classifyBlock } from "./evals.mjs";
@@ -107,6 +108,7 @@ import { shepherdOpenPrs } from "./shepherd.mjs";
 import { isTrustedAuthor, sanitizeUntrustedText } from "./untrusted-text.mjs";
 import {
   commitAndPush,
+  clearBrokenWorktree,
   createIssueWorktree,
   ensureWorkerOwnership,
   mergeDefaultBranchIfBehind,
@@ -1273,7 +1275,7 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
           FAILURE_DETAILS: gateAFailureDetails(failedSteps, (s) => [failureContext(s.output || ""), remediationSection(repoConfig, s)].filter(Boolean).join("\n\n")),
           PREVIOUS_ATTEMPTS:
             priorAttempts.length > 0 ? priorAttempts.join("\n") : "(none — first attempt)",
-          ISSUE_BODY: issue.body || "",
+          ISSUE_BODY: [issue.body || "", mainConflictNote].filter(Boolean).join("\n\n"),
         });
 
         const fixRes = await invokeAgent({
@@ -1595,7 +1597,7 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
         FAILURE_DETAILS: `${JSON.stringify(reworkVerdict, null, 2)}\n\nFix the cause, not only the cited line: for each defect, search the change for every other place with the same problem and fix those too. Add or correct the tests the reviewer asked for. Every defect listed above is fixed in this pass: none may be left as a follow-up, because the next review fails the change for any that is still there. If you are sure a finding is wrong, do not skip it silently: say which one and show the code that proves it in your summary.${lastReworkPlan ? `\n\n## Fix plan (from a read-only review of the code: follow it and fix every instance, not only the cited line)\n\n${formatReworkPlan(lastReworkPlan)}` : ""}`,
         PREVIOUS_ATTEMPTS:
           priorReworkAttempts.length > 0 ? priorReworkAttempts.join("\n") : "(none — first attempt)",
-        ISSUE_BODY: issue.body || "",
+        ISSUE_BODY: [issue.body || "", mainConflictNote].filter(Boolean).join("\n\n"),
       });
 
       const reworkRes = await invokeAgent({
@@ -2269,6 +2271,13 @@ export async function runFactoryPass({
     const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
     const dropped = dropQuietCards({ stageOf: (repo, n) => state.getItem(repo, n)?.stage, isHeld: isGloballyClaimed });
     for (const d of dropped) logger.warn("pipeline_card_dropped", { repo: d.repo, issue: d.issueNumber, step: d.step, quietMin: d.quietMin });
+    // A working folder that is no longer a checkout is cleared now, not when the next step fails in it.
+    const busy = new Set((getLiveAgentsSnapshot().workers || []).map((w) => w.issueNumber));
+    const broken = await brokenWorktrees({ items: (state.listItems?.() || []).filter((it) => it.repo === repoFull), isBusy: (it) => busy.has(it.issueNumber) || isGloballyClaimed(repoFull, it.issueNumber) }).catch(() => []);
+    for (const b of broken) {
+      await clearBrokenWorktree(path.join(config.runtime.reposDir, repoConfig.name), config.runtime.worktreesDir, b.worktreePath).catch(() => {});
+      logger.warn("worktree_broken_cleared", { repo: repoFull, issue: b.issueNumber, worktreePath: b.worktreePath });
+    }
     // Issues the automatic retry took out of "waits for the owner" go back there.
     const live = new Set((getLiveAgentsSnapshot().pipelines || []).filter((p) => p.repo === repoFull).map((p) => p.issueNumber));
     for (const item of state.listItems?.() || []) {

@@ -98,7 +98,7 @@ import { writeJsonAtomic } from "./atomic-file.mjs";
 import { isCrossSiteWrite } from "./http-guard.ts";
 import { renderControlUiHtml } from "./ui.ts";
 import { ensureBaseRepo } from "./worktree.mjs";
-import { routeGitHubWebhook, senderMayQueue, verifyGitHubWebhookSignature } from "./webhook.ts";
+import { shouldPoll, webhooksAlive, routeGitHubWebhook, senderMayQueue, verifyGitHubWebhookSignature } from "./webhook.ts";
 
 const logger = createLogger({ service: "verifyx-factory-flue" });
 loadCloudflareMcpAuth();
@@ -2984,6 +2984,10 @@ app.get("/api/validate", async (c) => {
   }
 });
 
+// When GitHub last delivered a signed event. While deliveries arrive, the poll below is only a safety net.
+let lastWebhookAt = 0;
+app.get("/api/webhooks/status", (c) => c.json({ lastDeliveryAt: lastWebhookAt ? new Date(lastWebhookAt).toISOString() : null, listening: webhooksAlive(lastWebhookAt) }));
+
 // Verified GitHub webhook ingress -> durably dispatches into FactoryDirector
 app.post("/webhooks/github", async (c) => {
   const secret = process.env.GITHUB_WEBHOOK_SECRET;
@@ -3004,6 +3008,7 @@ app.post("/webhooks/github", async (c) => {
 
   const eventName = c.req.header("x-github-event") || "";
   const deliveryId = c.req.header("x-github-delivery") || "";
+  lastWebhookAt = Date.now();
   // Redeliveries reuse the delivery ID: handle each delivery once.
   // The ID is persisted in SQLite, so a redelivery after a restart is recognised too.
   if (deliveryId && !getSharedStateStore().rememberWebhookDelivery(deliveryId)) {
@@ -3505,7 +3510,11 @@ process.once("SIGINT", () => shutdown("SIGINT"));
 const inflightPollSec = Number.parseInt(process.env.FACTORY_INFLIGHT_POLL_SEC ?? "60", 10);
 if (Number.isFinite(inflightPollSec) && inflightPollSec > 0) {
   const inFlightStages = new Set(["pr_open", "ready_for_review", "merged", "monitoring_deploy"]);
+  let pollTick = 0;
   setInterval(() => {
+    // GitHub is delivering events: poll every fifth time only (FACTORY_INFLIGHT_POLL_SLOW_EVERY), as a safety net.
+    pollTick += 1;
+    if (!shouldPoll(pollTick, lastWebhookAt)) return;
     const repos = new Set(
       getSharedStateStore()
         .listItems()

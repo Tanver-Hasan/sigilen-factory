@@ -106,6 +106,26 @@ export function routeGitHubWebhook(
     );
   }
 
+  // A push to the default branch is the moment open branches start to conflict: check them now, not at the next poll.
+  if (eventName === "push") {
+    const ref = String(payload.ref || "");
+    const defaultBranch = String((payload.repository as { default_branch?: string } | undefined)?.default_branch || "main");
+    if (ref === `refs/heads/${defaultBranch}` && !payload.deleted) {
+      return directive("shepherd", "github.push.default_branch", `${defaultBranch} moved in ${repoName}: open factory pull requests are checked for conflicts.`);
+    }
+    return null;
+  }
+
+  // A plain comment on a pull request (not a review). Comments by apps are left to the review events and the poll,
+  // so the factory's own comments do not wake it.
+  if (eventName === "issue_comment" && payload.action === "created") {
+    const issue = payload.issue as { number?: number; pull_request?: unknown } | undefined;
+    const sender = payload.sender as { type?: string } | undefined;
+    if (issue?.number && issue.pull_request && sender?.type !== "Bot") {
+      return directive("shepherd", "github.pr.comment", `New comment on pull request #${issue.number} in ${repoName}.`, issue.number);
+    }
+  }
+
   if (eventName === "check_suite" && payload.action === "completed") {
     const suite = payload.check_suite as { head_branch?: string; conclusion?: string } | undefined;
     if (isFactoryBranch(suite?.head_branch)) {
@@ -164,4 +184,14 @@ export async function senderMayQueue(
   if (sender?.type === "Bot" || login.endsWith("[bot]")) return login !== "dependabot[bot]";
   const res = await run("gh", ["api", `repos/${repoFull}/collaborators/${encodeURIComponent(login)}/permission`, "--jq", ".permission"], { timeoutMs: 15_000 }).catch(() => ({ code: 1, stdout: "" }));
   return res.code === 0 && ["admin", "maintain", "write", "triage"].includes(String(res.stdout || "").trim());
+}
+
+/** Has GitHub delivered a signed event recently (30 minutes)? */
+export function webhooksAlive(lastDeliveryAt: number, now = Date.now(), windowMs = 30 * 60_000): boolean {
+  return lastDeliveryAt > 0 && now - lastDeliveryAt < windowMs;
+}
+
+/** The in-flight poll runs every tick without webhooks, and every `slowEvery`-th tick while they arrive. */
+export function shouldPoll(tick: number, lastDeliveryAt: number, now = Date.now(), slowEvery = Number(process.env.FACTORY_INFLIGHT_POLL_SLOW_EVERY) || 5): boolean {
+  return !webhooksAlive(lastDeliveryAt, now) || tick % slowEvery === 0;
 }

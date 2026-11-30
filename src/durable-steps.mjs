@@ -3,6 +3,7 @@ import { writeJsonAtomic } from "./atomic-file.mjs";
 import path from "node:path";
 import fs from "node:fs";
 import { sendFactoryAlert } from "./alerts.mjs";
+import { applyCure, cureFor, ladderRung } from "./self-heal.mjs";
 import { getRepoConfig, loadConfig } from "./config.mjs";
 import { StateStore } from "./state.mjs";
 
@@ -41,12 +42,38 @@ export function noteStepOutcome(key, { ok, error = "" }, map = stepFailures, lim
   }
   const text = String(error).replace(/\d+/g, "#").slice(0, 120);
   const cur = map.get(key);
-  const next = cur && cur.text === text ? { ...cur, count: cur.count + 1 } : { text, count: 1, since: new Date().toISOString(), alerted: false };
+  const next = cur && cur.text === text ? { ...cur, count: cur.count + 1 } : { text, count: 1, since: new Date().toISOString(), alerted: false, tried: [] };
   const alert = next.count >= limit && !next.alerted;
   if (alert) next.alerted = true;
   map.set(key, next);
   if (map.size > 2000) map.delete(map.keys().next().value);
-  return { count: next.count, alert, since: next.since };
+  return { count: next.count, alert, since: next.since, tried: next.tried || [] };
+}
+
+/**
+ * Try to repair what made a step fail, once per kind of repair in a run of failures. Returns what was done, or null.
+ * A pull request's working folder holds nothing that is not pushed, so for the PR pass the folder itself may be
+ * dropped; for coding steps only the surroundings are reset (locks, worktree list, ownership).
+ */
+async function repairAfterFailure(name, input, err, seen, key) {
+  if (process.env.FACTORY_STEP_SELF_REPAIR === "false" || !input?.repo || !input?.issue) return null;
+  const text = String(err?.message || err);
+  const cure = cureFor(text);
+  const rung = ladderRung({ count: seen.count, cure, tried: seen.tried });
+  if (rung !== "cure" && rung !== "refresh") return null;
+  const id = rung === "cure" ? cure.id : "refresh";
+  const entry = stepFailures.get(key);
+  if (entry) entry.tried = [...(entry.tried || []), id];
+  try {
+    const { config, repoConfig } = contextFor(input.repo);
+    const item = await withStore((s) => s.getItem(input.repo, input.issue));
+    const worktreePath = item?.worktreePath || path.join(config.runtime.worktreesDir, `${repoConfig.name}-issue-${input.issue}`);
+    const done = await applyCure(id, { basePath: path.join(config.runtime.reposDir, repoConfig.name), worktreesDir: config.runtime.worktreesDir, worktreePath, force: name === "PR Pilot pass" && id === "refresh" });
+    await withStore((s) => s.recordEvent(input.repo, input.issue, "step_repair", { step: name, repair: id, applied: done.applied, ...(done.detail ? { detail: done.detail } : {}), error: text.slice(0, 200) })).catch?.(() => {});
+    return done.applied ? id : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Run a step body: record it on the issue timeline (borrowed from LangGraph's state history) and classify failures. */
@@ -61,6 +88,13 @@ export async function asStep(name, input, fn) {
   } catch (err) {
     if (!isTransientError(err)) {
       const seen = noteStepOutcome(key, { ok: false, error: String(err?.message || err) });
+      // Before giving up on this attempt: a known error has a known cure, and a second failure resets the working
+      // folder's surroundings. When something was repaired the step is tried again in half a minute.
+      const repaired = await repairAfterFailure(name, input, err, seen, key);
+      if (repaired) {
+        await recordStepEvent(input, name, "retrying", started, `repaired (${repaired}): ${String(err?.message || err).slice(0, 150)}`);
+        throw new RetryableError(String(err?.message || err), { retryAfter: "30s" });
+      }
       if (seen.alert && input?.repo && input?.issue) {
         await withStore((s) => s.recordEvent(input.repo, input.issue, "step_failing", { step: name, count: seen.count, since: seen.since, error: String(err?.message || err).slice(0, 300) })).catch?.(() => {});
         void sendFactoryAlert({ event: "step_failing", repo: input.repo, title: `#${input.issue}: "${name}" has failed ${seen.count} times in a row with the same error`, detail: String(err?.message || err).slice(0, 400), severity: "error" }).catch(() => {});

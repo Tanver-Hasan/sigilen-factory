@@ -164,6 +164,16 @@ export async function hasConflictMarkers(worktreePath, files = []) {
   return false;
 }
 
+/**
+ * Split conflicted files into generated ones (which have a generator command in the repository's settings) and the rest.
+ * @param {string[]} conflictedFiles
+ * @param {Array<{ path?: string, command?: string, cmd?: string } | string>} generatedFiles
+ */
+export function takeGeneratedFromMain(conflictedFiles = [], generatedFiles = []) {
+  const known = new Set(generatedFiles.map((g) => (typeof g === "string" ? "" : g?.command || g?.cmd ? g.path : "")).filter(Boolean));
+  return { taken: conflictedFiles.filter((f) => known.has(f)), rest: conflictedFiles.filter((f) => !known.has(f)) };
+}
+
 export function classifyMerge({ code, conflictedFiles = [] }) {
   if (conflictedFiles.length > 0) return "conflict";
   return code === 0 ? "clean" : "failed";
@@ -829,6 +839,17 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
             state.upsertItem(repoFull, issueNumber, { conflictAttempts: saved?.conflictAttempts ?? 0 });
             outcomes.push({ pr: pr.number, issue: issueNumber, action: "merge_failed", reason: String(mergeRes.stderr || "").trim().split("\n").pop()?.slice(0, 160) });
             continue;
+          }
+          // A generated file conflicts whenever both sides regenerated it. Main's copy is taken and the file is
+          // rebuilt from the merged sources by Gate A's codegen step; the agent resolves only the files people wrote.
+          const generated = takeGeneratedFromMain(conflictedFiles, repoConfig.generatedFiles || []);
+          if (generated.taken.length > 0 && generated.rest.length > 0) {
+            for (const f of generated.taken) {
+              await runCmd("git", ["checkout", "--theirs", "--", f], { cwd: wt.worktreePath, timeoutMs: 30_000 });
+              await runCmd("git", ["add", "--", f], { cwd: wt.worktreePath, timeoutMs: 30_000 });
+            }
+            logger.info("shepherd_generated_conflicts_taken_from_main", { repo: repoFull, pr: pr.number, issue: issueNumber, files: generated.taken });
+            conflictedFiles = generated.rest;
           }
           if (merge === "clean" && onlyConflicts) {
             // GitHub said "conflicting" but the default branch merges cleanly here: finish the merge and push it.

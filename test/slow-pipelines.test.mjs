@@ -196,3 +196,108 @@ test("a step failing three times in a row with the same error is reported once; 
   noteStepOutcome("o/r#1:PR Pilot pass", { ok: true }, map, 3);
   assert.equal(fail("something else").count, 1);
 });
+
+test("known errors have a cure, and a failing step climbs the ladder: cure, refresh, report", async () => {
+  const { applyCure, brokenWorktrees, cureFor, ladderRung, removeStaleLocks } = await import("../src/self-heal.mjs");
+  assert.equal(cureFor("exit 128: fatal: not a git repository (or any parent up to mount point /)").id, "recreate_worktree");
+  assert.equal(cureFor("fatal: Unable to create '/data/repos/r/.git/index.lock': File exists.").id, "remove_stale_lock");
+  assert.equal(cureFor("fatal: 'factory/issue-7' is already checked out at '/data/worktrees/r-issue-7'").id, "prune_worktrees");
+  assert.equal(cureFor("EACCES: permission denied, open '/data/worktrees/r-issue-7/a.ts'").id, "fix_ownership");
+  assert.equal(cureFor("error: cannot lock ref 'refs/remotes/origin/x': unable to resolve reference").id, "prune_refs");
+  assert.equal(cureFor("AssertionError: expected 200 to equal 500"), null);
+
+  const cure = cureFor("not a git repository");
+  assert.equal(ladderRung({ count: 1, cure, tried: [] }), "cure");
+  assert.equal(ladderRung({ count: 2, cure, tried: ["recreate_worktree"] }), "refresh", "the cure did not help: reset the surroundings");
+  assert.equal(ladderRung({ count: 3, cure, tried: ["recreate_worktree", "refresh"] }), "report");
+  assert.equal(ladderRung({ count: 1, cure: null, tried: [] }), "retry");
+  assert.equal(ladderRung({ count: 2, cure: null, tried: [] }), "refresh");
+  assert.equal(ladderRung({ count: 4, cure: null, tried: ["refresh"] }), "report");
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vf-cure-"));
+  try {
+    const base = path.join(tmp, "repos", "r");
+    fs.mkdirSync(base, { recursive: true });
+    git(base, "init", "-q", "-b", "main");
+    fs.writeFileSync(path.join(base, "a.txt"), "a\n");
+    git(base, "add", "-A");
+    git(base, "commit", "-q", "-m", "base");
+    const worktreesDir = path.join(tmp, "wt");
+    // A lock nobody has touched for an hour goes; a fresh one stays.
+    const old = path.join(base, ".git", "index.lock");
+    fs.writeFileSync(old, "");
+    fs.utimesSync(old, new Date(Date.now() - 3_600_000), new Date(Date.now() - 3_600_000));
+    fs.writeFileSync(path.join(base, ".git", "HEAD.lock"), "");
+    assert.deepEqual(removeStaleLocks([path.join(base, ".git")]).map((f) => path.basename(f)), ["index.lock"]);
+    fs.rmSync(path.join(base, ".git", "HEAD.lock"));
+
+    // A folder without a git link is removed; a working checkout is left alone.
+    const brokenDir = path.join(worktreesDir, "r-issue-9");
+    fs.mkdirSync(path.join(brokenDir, "node_modules"), { recursive: true });
+    const good = path.join(worktreesDir, "r-issue-10");
+    git(base, "worktree", "add", "-q", "-b", "w10", good, "HEAD");
+    const found = await brokenWorktrees({ items: [{ issueNumber: 9, worktreePath: brokenDir }, { issueNumber: 10, worktreePath: good }, { issueNumber: 11, worktreePath: path.join(worktreesDir, "gone") }, { issueNumber: 12, worktreePath: brokenDir }], isBusy: (it) => it.issueNumber === 12 });
+    assert.deepEqual(found, [{ issueNumber: 9, worktreePath: brokenDir }]);
+    assert.equal((await applyCure("recreate_worktree", { basePath: base, worktreesDir, worktreePath: good })).applied, false);
+    assert.equal(fs.existsSync(good), true);
+    assert.equal((await applyCure("recreate_worktree", { basePath: base, worktreesDir, worktreePath: brokenDir })).applied, true);
+    assert.equal(fs.existsSync(brokenDir), false);
+    // The refresh for a pull request pass drops even a working checkout: its branch is on GitHub.
+    assert.equal((await applyCure("refresh", { basePath: base, worktreesDir, worktreePath: good, force: true })).applied, true);
+    assert.equal(fs.existsSync(good), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("a record that says being built under a label that says stopped is corrected", async () => {
+  const { reconcileAll } = await import("../src/reconcile.mjs");
+  const old = new Date(Date.now() - 3 * 3_600_000).toISOString();
+  const items = new Map([
+    [1039, { repo: "o/r", issueNumber: 1039, stage: "implementing", updatedAt: old, failures: [{ text: "Gate A failed (ci-test)" }] }],
+    [5, { repo: "o/r", issueNumber: 5, stage: "implementing", updatedAt: new Date().toISOString() }],
+    [6, { repo: "o/r", issueNumber: 6, stage: "implementing", updatedAt: old }],
+  ]);
+  const state = { getItem: (r, n) => items.get(n), upsertItem: (r, n, patch) => items.set(n, { ...items.get(n), ...patch }) };
+  const res = await reconcileAll({
+    config: { labels: { queued: "factory:queued", inProgress: "factory:in-progress", blocked: "factory:blocked", needsApproval: "needs-owner-approval" } },
+    repoConfig: { owner: "o", name: "r" },
+    state,
+    openIssues: [{ number: 1039, labels: ["needs-owner-approval"] }, { number: 5, labels: ["needs-owner-approval"] }, { number: 6, labels: ["factory:in-progress"] }],
+    editLabels: async () => {},
+  });
+  assert.equal(items.get(1039).stage, "blocked");
+  assert.equal(items.get(1039).reason, "Gate A failed (ci-test)");
+  assert.equal(items.get(5).stage, "implementing", "touched a moment ago: left alone");
+  assert.equal(items.get(6).stage, "implementing", "no stopping label: left alone");
+  assert.deepEqual(res.fixed.map((f) => f.issue), [1039]);
+});
+
+test("webhooks: a push to main and a comment by a person on a pull request wake PR Pilot; polling slows while events arrive", async () => {
+  const { routeGitHubWebhook, shouldPoll, webhooksAlive } = await import("../src/webhook.ts");
+  const repository = { name: "VerifyX", default_branch: "main" };
+  assert.equal(routeGitHubWebhook("push", { ref: "refs/heads/main", repository })?.signalType, "github.push.default_branch");
+  assert.equal(routeGitHubWebhook("push", { ref: "refs/heads/factory/issue-1-x", repository }), null);
+  assert.equal(routeGitHubWebhook("push", { ref: "refs/heads/main", deleted: true, repository }), null);
+  const comment = (sender, pull) => routeGitHubWebhook("issue_comment", { action: "created", issue: { number: 1437, labels: [], ...(pull ? { pull_request: {} } : {}) }, sender, repository });
+  assert.deepEqual([comment({ type: "User" }, true)?.action, comment({ type: "User" }, true)?.prNumber], ["shepherd", 1437]);
+  assert.equal(comment({ type: "Bot" }, true), null, "comments by apps do not wake it");
+  assert.equal(comment({ type: "User" }, false), null, "a comment on an issue that is not waiting is not a pull request event");
+
+  const now = Date.parse("2026-11-30T12:00:00Z");
+  assert.equal(webhooksAlive(0, now), false);
+  assert.equal(webhooksAlive(now - 5 * 60_000, now), true);
+  assert.equal(webhooksAlive(now - 45 * 60_000, now), false);
+  assert.deepEqual([1, 2, 3, 4, 5].map((t) => shouldPoll(t, 0, now, 5)), [true, true, true, true, true], "no webhooks: every tick");
+  assert.deepEqual([1, 2, 3, 4, 5].map((t) => shouldPoll(t, now - 60_000, now, 5)), [false, false, false, false, true]);
+});
+
+test("generated files in a conflict are taken from main; the rest go to the agent", async () => {
+  const { takeGeneratedFromMain } = await import("../src/shepherd.mjs");
+  const generated = [{ path: "packages/cp/src/lib/tenant-migrations.generated.ts", command: "node scripts/gen.mjs" }, { path: "docs/no-command.md" }];
+  assert.deepEqual(takeGeneratedFromMain(["packages/cp/src/lib/tenant-migrations.generated.ts", "packages/server/src/a.ts", "docs/no-command.md"], generated), {
+    taken: ["packages/cp/src/lib/tenant-migrations.generated.ts"],
+    rest: ["packages/server/src/a.ts", "docs/no-command.md"],
+  });
+  assert.deepEqual(takeGeneratedFromMain(["a.ts"], []), { taken: [], rest: ["a.ts"] });
+});
