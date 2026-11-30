@@ -449,3 +449,21 @@ test("a deploy failure is read from the job that failed, not from a job that alw
   assert.doesNotMatch(excerpt, /noise line/);
   assert.equal(classifyDeployFailure(excerpt).category, "auth_or_quota");
 });
+
+test("a queued record under the owner-decision label is shown as waiting for the owner", async () => {
+  const { reconcileAll } = await import("../src/reconcile.mjs");
+  const items = new Map([
+    [1092, { repo: "o/r", issueNumber: 1092, stage: "queued", rebuiltFromPr: 1505 }],
+    [7, { repo: "o/r", issueNumber: 7, stage: "queued" }],
+  ]);
+  const state = { getItem: (r, n) => items.get(n), upsertItem: (r, n, patch) => items.set(n, { ...items.get(n), ...patch }) };
+  await reconcileAll({
+    config: { labels: { queued: "factory:queued", inProgress: "factory:in-progress", blocked: "factory:blocked", needsApproval: "needs-owner-approval" } },
+    repoConfig: { owner: "o", name: "r" },
+    state,
+    openIssues: [{ number: 1092, labels: ["needs-owner-approval"] }, { number: 7, labels: ["factory:queued"] }],
+    editLabels: async () => {},
+  });
+  assert.equal(items.get(1092).stage, "needs_owner_approval");
+  assert.equal(items.get(7).stage, "queued");
+});

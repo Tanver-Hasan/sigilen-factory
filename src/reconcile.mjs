@@ -32,6 +32,14 @@ export async function reconcileAll({ config, repoConfig, state, openIssues, live
       state.upsertItem(repoFull, issue.number, { stage: "blocked", reason: String(item.reason || failures[failures.length - 1]?.text || "Stopped: the issue carries a label that says it waits for a decision.").slice(0, 4000) });
       fixed.push({ issue: issue.number, why: `recorded as ${item.stage} under a ${labels.has(L.blocked) ? "blocked" : "needs-approval"} label, with nothing running` });
     }
+    // The record says "in the queue", the label says it waits for the owner's decision: nothing starts an issue with
+    // that label, so the record must say so too. A rebuild put #1092, #1099, #457 and #392 back to "queued" while
+    // the coordinator or a fixer had asked the owner a question; Mission Control showed them as queued work while
+    // every slot stood idle for four hours.
+    if (item && ["queued", "approved"].includes(item.stage) && labels.has(L.needsApproval) && !live.has(issue.number)) {
+      state.upsertItem(repoFull, issue.number, { stage: "needs_owner_approval", reason: String(item.reason || "Waits for your decision: see the latest question on the issue.").slice(0, 4000) });
+      fixed.push({ issue: issue.number, why: `recorded as ${item.stage} while labelled ${L.needsApproval}` });
+    }
     if (labels.has(L.queued) && labels.has("deferred")) await fix(issue.number, { remove: [L.queued] }, "queued and deferred");
     if (labels.has(L.queued) && labels.has(L.needsApproval)) await fix(issue.number, { remove: [L.queued] }, "queued while waiting for the owner's approval");
   }
