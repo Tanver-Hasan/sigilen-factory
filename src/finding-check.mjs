@@ -163,3 +163,36 @@ export function keepPlanOffProtectedFiles(plan, isProtected) {
     removed: files,
   };
 }
+
+const MOVED_OUT = /split[\s_-]?off|out of scope (?:for|of|in) this|explicitly out of scope|moved (?:to|into) (?:the |an? )?(?:owner|follow-?up|separate|other|rollout|later)|\bre-?scop(?:e|ed|ing)\b|(?:deferred|tracked|moved) (?:to|in) #\d+/i;
+
+/**
+ * A criterion the task brief or the research agent moved to another issue (split off, or re-scoped to a follow-up)
+ * is not this change's to meet. Reviewers marked such criteria FAIL ("explicitly out of scope for this PR, split off
+ * per the brief"), and the combined verdict failed a change both reviewers called complete: #1099 three times, #1155
+ * twice. A criterion counts as moved when its evidence says so and the move is on record: the factory recorded a
+ * split-off for the issue, or the evidence names the issue it went to.
+ * @param {{ verdict: any, hasSplitOff?: boolean }} input
+ */
+export function acceptMovedCriteria({ verdict, hasSplitOff = false }) {
+  const criteria = Array.isArray(verdict?.criteria) ? verdict.criteria : [];
+  const moved = [];
+  const next = criteria.map((c) => {
+    const st = String(c?.status || "").toUpperCase();
+    if (st === "PASS") return c;
+    const text = `${c?.evidence || ""} ${c?.note || ""}`;
+    if (!MOVED_OUT.test(text) || !(hasSplitOff || /#\d+/.test(text))) return c;
+    moved.push(String(c?.criterion || ""));
+    return { ...c, status: "SPLIT_OFF" };
+  });
+  if (moved.length === 0) return { verdict, moved, flippedToPass: false };
+  const failing = next.some((c) => !["PASS", "DEFERRED", "SPLIT_OFF"].includes(String(c?.status || "").toUpperCase()));
+  const serious = (Array.isArray(verdict?.defects) ? verdict.defects : []).some((d) => SERIOUS.has(String(d?.severity || "major").toLowerCase()));
+  const flippedToPass = String(verdict?.verdict || "").toUpperCase() !== "PASS" && !failing && !serious;
+  const note = `${moved.length} criterion/criteria belong to work moved to another issue and were not counted against this change`;
+  return {
+    verdict: { ...verdict, criteria: next, verdict: flippedToPass ? "PASS" : verdict.verdict, summary: `${verdict.summary || ""}${verdict.summary ? " " : ""}(${note})`.slice(0, 4000) },
+    moved,
+    flippedToPass,
+  };
+}

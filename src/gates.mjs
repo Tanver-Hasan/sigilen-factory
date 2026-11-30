@@ -1,7 +1,7 @@
 import { captureUiScreenshots, screenshotsSection } from "./ui-screenshots.mjs";
 import { appCheckSection, runAppCheck } from "./app-check.mjs";
 import { holdoutSection, runHoldoutScenarios } from "./holdout.mjs";
-import { categorizeFinding, checkFindings, citedSnippets, dropUnfixableFindings, recordFindingStats } from "./finding-check.mjs";
+import { acceptMovedCriteria, categorizeFinding, checkFindings, citedSnippets, dropUnfixableFindings, recordFindingStats } from "./finding-check.mjs";
 import { findUnwiredExports } from "./wiring-check.mjs";
 import { projectRules, semgrepRuleCount } from "./project-rules.mjs";
 import { recordRuleActivity, retiredSemgrepIds, semgrepRuleIdsFromOutput, suppressedRuleIds } from "./rule-store.mjs";
@@ -332,7 +332,12 @@ export async function runGateA({
 
   // Size budget on the first build: one PR stays reviewable; the rest becomes follow-up issues (split_off).
   if (enforceSize && worktreePath) {
-    const sizeLimit = Number(process.env.FACTORY_PR_MAX_LINES ?? 1200);
+    // After a review cycle the limit is higher (FACTORY_PR_MAX_LINES_REWORK_FACTOR, default 1.5): what a reviewer asked
+    // to be added or restored must not be cut again to fit. #1093 went round for a day: the size fix removed the
+    // invite form's organization fields, the review failed the change for the missing fields, the rework restored
+    // them, and the size check failed it again.
+    const baseLimit = Number(process.env.FACTORY_PR_MAX_LINES ?? 1200);
+    const sizeLimit = cycle > 1 ? Math.round(baseLimit * (Number(process.env.FACTORY_PR_MAX_LINES_REWORK_FACTOR) || 1.5)) : baseLimit;
     const lines = sizeLimit > 0 && !(issue.labels || []).includes("large-change-ok") ? await countChangedLines(worktreePath, repoConfig) : 0;
     if (sizeLimit > 0 && lines > sizeLimit) {
       return {
@@ -342,7 +347,7 @@ export async function runGateA({
             name: "change-size",
             passed: false,
             durationMs: 0,
-            output: `This change is ${lines} lines (limit ${sizeLimit}, not counting tests, docs, generated and lock files). Keep the first shippable part in this PR and list the rest in "split_off" so it becomes follow-up issues.`,
+            output: `This change is ${lines} lines (limit ${sizeLimit}, not counting tests, docs, generated and lock files). Keep the first shippable part in this PR and list the rest in "split_off" so it becomes follow-up issues. Move whole acceptance criteria to split_off and name them there; never remove or weaken behaviour that a criterion kept in this PR requires, or that a reviewer asked for: the review fails the change for it.`,
           },
         ],
       };
@@ -792,12 +797,22 @@ export function previousReviewSection(verdict) {
  * @param {Parameters<typeof runGateBInner>[0]} args
  */
 export async function runGateB(args) {
-  const res = await runGateBInner(args);
+  let res = await runGateBInner(args);
   if (!res || res.passed || !res.verdict || ["security-gate", "wiring-check", "ui-coverage", "tests-first"].includes(res.driver)) return res;
   const filtered = dropUnfixableFindings({ verdict: res.verdict, isProtected: protectedForIssue(args.repoConfig, args.issue?.labels || []) });
-  if (filtered.followUps.length === 0) return res;
-  args.logger?.warn?.("gate_b_unfixable_findings_dropped", { issue: args.issue?.number, files: [...new Set(filtered.followUps.map((f) => f.file))], count: filtered.followUps.length, flippedToPass: filtered.flippedToPass });
-  return { ...res, verdict: filtered.verdict, passed: filtered.flippedToPass ? true : res.passed };
+  if (filtered.followUps.length > 0) {
+    args.logger?.warn?.("gate_b_unfixable_findings_dropped", { issue: args.issue?.number, files: [...new Set(filtered.followUps.map((f) => f.file))], count: filtered.followUps.length, flippedToPass: filtered.flippedToPass });
+    res = { ...res, verdict: filtered.verdict, passed: filtered.flippedToPass ? true : res.passed };
+  }
+  if (res.passed) return res;
+  // Criteria moved to another issue (split off by the brief, or re-scoped by the research agent) do not count.
+  const repoFull = args.repoConfig ? `${args.repoConfig.owner}/${args.repoConfig.name}` : "";
+  const item = repoFull && args.issue?.number ? args.state?.getItem?.(repoFull, args.issue.number) : null;
+  const hasSplitOff = Boolean(item?.splitOffCreated || (Array.isArray(item?.implSplitOff) && item.implSplitOff.length) || item?.unblock?.action === "retry_with_plan");
+  const moved = acceptMovedCriteria({ verdict: res.verdict, hasSplitOff });
+  if (moved.moved.length === 0) return res;
+  args.logger?.warn?.("gate_b_moved_criteria_not_counted", { issue: args.issue?.number, count: moved.moved.length, flippedToPass: moved.flippedToPass });
+  return { ...res, verdict: moved.verdict, passed: moved.flippedToPass ? true : res.passed };
 }
 
 async function runGateBInner({

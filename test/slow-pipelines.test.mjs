@@ -313,3 +313,50 @@ test("a pull request waiting for the owner's answer is not worked again until so
   assert.equal(waitingForOwnerAnswer({ saved: { ...asked, stage: "pr_open", retriedByOwner: true }, ciState: "SUCCESS", mergeable: "MERGEABLE" }), false, "the owner acted in Needs you");
   assert.equal(waitingForOwnerAnswer({ saved: { stage: "needs_owner_approval" }, ciState: "SUCCESS", mergeable: "MERGEABLE" }), false, "a stop with no question asked by a fixer is handled elsewhere");
 });
+
+test("criteria moved to another issue do not fail the change", async () => {
+  const { acceptMovedCriteria } = await import("../src/finding-check.mjs");
+  const verdict = {
+    verdict: "FAIL",
+    criteria: [
+      { criterion: "Part 1: inbound receiver revokes tokens", status: "FAIL", evidence: "[devin/default] Explicitly out of scope for this PR, listed in split_off by the task brief." },
+      { criterion: "Part 2: organization events reach the organization's stream", status: "PASS", evidence: "event-publisher.ts:78" },
+      { criterion: "7-day block watch and deployed probes", status: "DEFERRED", evidence: "Moved to the owner rollout issues under #1128 by the re-scope." },
+    ],
+    defects: [{ severity: "minor", issue: "org-event branches skip recordTenantEvent" }],
+  };
+  const out = acceptMovedCriteria({ verdict, hasSplitOff: true });
+  assert.equal(out.flippedToPass, true);
+  assert.equal(out.verdict.verdict, "PASS");
+  assert.deepEqual(out.verdict.criteria.map((c) => c.status), ["SPLIT_OFF", "PASS", "SPLIT_OFF"]);
+
+  // Without a recorded split-off, "split off" alone is not enough; naming the issue it went to is.
+  assert.equal(acceptMovedCriteria({ verdict: { ...verdict, criteria: [verdict.criteria[0]] }, hasSplitOff: false }).moved.length, 0);
+  assert.equal(acceptMovedCriteria({ verdict: { ...verdict, criteria: [verdict.criteria[2]] }, hasSplitOff: false }).flippedToPass, true);
+
+  // A real failure, or a serious defect, still fails it.
+  const real = { ...verdict, criteria: [...verdict.criteria, { criterion: "Console shows the organization", status: "FAIL", evidence: "The rework deleted the Organization select." }] };
+  assert.equal(acceptMovedCriteria({ verdict: real, hasSplitOff: true }).flippedToPass, false);
+  assert.equal(acceptMovedCriteria({ verdict: { ...verdict, defects: [{ severity: "major", issue: "tenant not scoped" }] }, hasSplitOff: true }).flippedToPass, false);
+  assert.equal(acceptMovedCriteria({ verdict: { verdict: "FAIL", criteria: [{ criterion: "x", status: "FAIL", evidence: "missing" }] }, hasSplitOff: true }).moved.length, 0);
+});
+
+test("a worktree's git admin folder is found from its .git file", async () => {
+  const { worktreeAdminDir } = await import("../src/worktree.mjs");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vf-admin-"));
+  try {
+    git(tmp, "init", "-q", "-b", "main");
+    fs.writeFileSync(path.join(tmp, "a.txt"), "a\n");
+    git(tmp, "add", "-A");
+    git(tmp, "commit", "-q", "-m", "base");
+    const wt = path.join(tmp, "wt");
+    git(tmp, "worktree", "add", "-q", "-b", "w", wt, "HEAD");
+    const admin = worktreeAdminDir(wt);
+    assert.ok(admin && fs.existsSync(path.join(admin, "HEAD")), String(admin));
+    assert.equal(path.basename(path.dirname(admin)), "worktrees");
+    assert.equal(worktreeAdminDir(tmp), null, "a plain repository has a .git folder, not a file");
+    assert.equal(worktreeAdminDir(path.join(tmp, "missing")), null);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

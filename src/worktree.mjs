@@ -77,6 +77,25 @@ export async function ensureWorkerOwnership(targetPath, { force = false } = {}) 
     }
   }
   await runCmd("chown", ["-R", `${uid}:${gid}`, targetPath], { timeoutMs: 120_000 });
+  // A worktree keeps its index, HEAD and merge state in <repo>/.git/worktrees/<name>, outside the folder. Git
+  // commands the factory runs there as root (merging main in at the start of a step) leave those files owned by
+  // root, and the agent's own git fetch and merge then fail with "Permission denied" (#490 stopped on it).
+  const admin = worktreeAdminDir(targetPath);
+  if (admin) await runCmd("chown", ["-R", `${uid}:${gid}`, admin], { timeoutMs: 60_000 });
+}
+
+/** The folder git keeps a worktree's own state in, read from the worktree's ".git" file; null for a plain repo. */
+export function worktreeAdminDir(worktreePath) {
+  try {
+    const dotGit = path.join(worktreePath, ".git");
+    if (!fs.statSync(dotGit).isFile()) return null;
+    const m = fs.readFileSync(dotGit, "utf8").match(/^gitdir:\s*(.+)\s*$/m);
+    if (!m) return null;
+    const dir = path.resolve(worktreePath, m[1].trim());
+    return fs.existsSync(dir) ? dir : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
