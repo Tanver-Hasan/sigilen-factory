@@ -25,7 +25,22 @@ test("started work outside the epic goes ahead when an issue of the epic is wait
   assert.deepEqual([pick.issue.number, pick.why], [1336, "started work the focus epic is waiting for"], "found through two steps of waiting");
 });
 
-test("other started work runs only when the epic has nothing to start, and never when the focus is strict", () => {
+test("other started work runs only when the epic has nothing to start; a strict focus finishes it unless told not to", async () => {
+  const { pickNextClaim: pick } = await import("../src/orchestrator.mjs");
+  const saved = [process.env.FACTORY_FOCUS_STRICT, process.env.FACTORY_FOCUS_FINISH_STARTED];
+  try {
+    process.env.FACTORY_FOCUS_STRICT = "true";
+    delete process.env.FACTORY_FOCUS_FINISH_STARTED;
+    const finished = pick({ interrupted: [issue(1092)], eligible: [], epicNumbers: EPIC });
+    assert.deepEqual([finished.issue?.number, finished.resumed], [1092, true], "work a restart interrupted is finished");
+    process.env.FACTORY_FOCUS_FINISH_STARTED = "false";
+    assert.equal(pick({ interrupted: [issue(1092)], eligible: [], epicNumbers: EPIC }).issue, null);
+  } finally {
+    for (const [k, v] of [["FACTORY_FOCUS_STRICT", saved[0]], ["FACTORY_FOCUS_FINISH_STARTED", saved[1]]]) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
   const idle = pickNextClaim({ interrupted: [issue(1041)], eligible: [], epicNumbers: EPIC });
   assert.deepEqual([idle.issue.number, idle.resumed], [1041, true]);
   assert.match(idle.why, /focus epic has nothing to start/);

@@ -3217,13 +3217,15 @@ export async function loadOutsideGroundwork({ config, repoConfig, epicNumbers, i
  *  1. started work inside the epic (finish what is started);
  *  2. started work outside the epic that an issue of the epic is waiting for (its groundwork);
  *  3. new work inside the epic;
- *  4. other started work outside the epic, only when the epic has nothing to start
- *     (never, with FACTORY_FOCUS_STRICT=true).
+ *  4. other started work outside the epic, only when the epic has nothing to start.
+ *     A strict focus (FACTORY_FOCUS_STRICT=true) stops new work outside the epic, not started work: an issue a
+ *     restart interrupted half way is finished (#1092 and #1093 sat idle with every slot free after a restart).
+ *     FACTORY_FOCUS_FINISH_STARTED=false leaves started work outside the epic waiting as well.
  * Groundwork the epic waits for that has not been started yet (`groundworkEligible`) goes between 2 and 3.
  * @param {{ interrupted: any[], eligible: any[], groundworkEligible?: any[], epicNumbers: Set<number>, items?: any[], strict?: boolean }} input
  * @returns {{ issue: any | null, resumed: boolean, why: string }}
  */
-export function pickNextClaim({ interrupted = [], eligible = [], groundworkEligible = [], epicNumbers = new Set(), items = [], strict = process.env.FACTORY_FOCUS_STRICT === "true" }) {
+export function pickNextClaim({ interrupted = [], eligible = [], groundworkEligible = [], epicNumbers = new Set(), items = [], strict = process.env.FACTORY_FOCUS_STRICT === "true" && process.env.FACTORY_FOCUS_FINISH_STARTED === "false" }) {
   const inside = interrupted.find((i) => epicNumbers.has(i.number));
   if (inside) return { issue: inside, resumed: true, why: "started work in the focus epic" };
   const needed = neededByEpic(epicNumbers, items);
