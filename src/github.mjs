@@ -577,6 +577,13 @@ export async function linkSubIssue(owner, name, parentNumber, childNumber) {
 }
 
 /** @param {string} owner @param {string} name @param {{ base: string, head: string, title: string, body: string, draft?: boolean }} pr */
+/** "OPEN", "CLOSED" or "MERGED"; null when GitHub could not say. */
+export async function pullRequestState(owner, name, prNumber) {
+  const res = await runCmd("gh", ["pr", "view", String(prNumber), "-R", `${owner}/${name}`, "--json", "state", "--jq", ".state"], { timeoutMs: 30_000 }).catch(() => null);
+  const state = res?.code === 0 ? String(res.stdout || "").trim().toUpperCase() : "";
+  return ["OPEN", "CLOSED", "MERGED"].includes(state) ? state : null;
+}
+
 export async function createPullRequest(owner, name, { base, head, title, body, draft = false }) {
   const repo = `${owner}/${name}`;
   const issue = Number(String(head).match(/issue-(\d+)/)?.[1]);
@@ -592,7 +599,14 @@ export async function createPullRequest(owner, name, { base, head, title, body, 
   }
   // A retry reopens the draft that was closed when the issue blocked, so its review history stays in one PR.
   const closed = (await list("closed")).find((pr) => !pr.mergedAt);
-  if (closed?.number && (await ghRun("gh", ["pr", "reopen", String(closed.number), "-R", repo], { timeoutMs: 30_000 }).then(() => true, () => false))) {
+  // The reopen is checked: GitHub refuses it when the branch was deleted and pushed again (a rebuild), and the
+  // closed number was then recorded as the open draft. Publishing #1092 failed on "pull request #1437 is closed"
+  // and its implementer ran again for nothing. When it is not open afterwards, a new pull request is created.
+  if (
+    closed?.number &&
+    (await ghRun("gh", ["pr", "reopen", String(closed.number), "-R", repo], { timeoutMs: 30_000 }).then(() => true, () => false)) &&
+    (await pullRequestState(owner, name, closed.number)) !== "CLOSED"
+  ) {
     await ghRun("gh", ["pr", "edit", String(closed.number), "-R", repo, "--title", title, "--body", body], { timeoutMs: 30_000 }).catch(() => {});
     reportAction(owner, name, issue, "pr_reopened", { number: closed.number });
     return { number: closed.number, url: closed.url, reused: true, reopened: true };

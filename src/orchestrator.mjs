@@ -1,3 +1,4 @@
+import { pullRequestState } from "./github.mjs";
 import { brokenWorktrees } from "./self-heal.mjs";
 import { keepPlanOffProtectedFiles } from "./finding-check.mjs";
 import { isPaused } from "./pause.mjs";
@@ -550,6 +551,12 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
     title: issue.title,
   });
   let draftPrNumber = priorState?.draftPr && priorState?.prNumber ? priorState.prNumber : null;
+  // A draft on record that is closed or merged is not a draft to publish into.
+  if (draftPrNumber && ["CLOSED", "MERGED"].includes((await pullRequestState(repoConfig.owner, repoConfig.name, draftPrNumber).catch(() => null)) || "")) {
+    log.warn("draft_pr_not_open_dropped", { pr: draftPrNumber });
+    state.upsertItem(repoFull, issue.number, { prNumber: null, prUrl: null, draftPr: false });
+    draftPrNumber = null;
+  }
   // Push Gate-A-verified work as a draft PR so GitHub CI runs while Gate B reviews it. The
   // deterministic secret/supply-chain scan runs first, so nothing unscanned leaves the sandbox.
   const publishEarlyDraft = async (summary) => {
@@ -2603,6 +2610,16 @@ export async function runFactoryPass({
       }
 
       // 3. Cross-Epic Backfill (when slots are idle) or Auto-Advance (when primary Epic is empty)
+      // With FACTORY_FOCUS_STRICT=true, work outside the focus epic is not started to fill an idle slot: it waits
+      // until the focus epic is finished. (The focus epic's own groundwork in other epics is still picked, above.)
+      const focusDone = issues.length > 0 && issues.every((i) => String(i.state || "").toUpperCase() === "CLOSED");
+      if (process.env.FACTORY_FOCUS_STRICT === "true" && !focusDone) {
+        if (activeIssues.length === 0 && lastPickWhy.get(0) !== "strict") {
+          lastPickWhy.set(0, "strict");
+          logger.info("focus_strict_slot_left_idle", { repo: repoFull, epic: activeEpicNumber, skippedCount: plan.skipped.length });
+        }
+        return null;
+      }
       if ((autoAdvanceEpic || backfillEnabled) && activeEpicNumber) {
         const openEpics = await fetchOpenEpics(repoConfig.owner, repoConfig.name).catch(() => []);
         const candidates = openEpics.filter(
