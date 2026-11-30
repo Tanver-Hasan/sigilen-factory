@@ -702,6 +702,12 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
       actionableComments: actionableComments.length,
     });
 
+    // Failed conflict attempts count toward a rebuild only while the conflict lasts. The count used to stay after a
+    // conflict was resolved, so the next, unrelated conflict rebuilt the pull request on sight (#1099's #1486).
+    if (prBound && issueNumber && pr.mergeable === "MERGEABLE" && Number(saved?.conflictAttempts) > 0) {
+      state.upsertItem(repoFull, issueNumber, { conflictAttempts: 0 });
+      saved.conflictAttempts = 0;
+    }
     // The factory pushes only to its own branches (assertPushableBranch). A pull request on any other branch (opened
     // by a person or by Devin) is left to its author: running a fixer on it ended in "Refusing to push", which
     // failed the whole PR Pilot pass, so the other pull requests in it were not looked at.
