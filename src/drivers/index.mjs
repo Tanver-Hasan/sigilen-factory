@@ -11,6 +11,8 @@ import { buildAntigravityInvocation } from "./antigravity.mjs";
 import { buildClaudeInvocation } from "./claude.mjs";
 import { buildCursorInvocation } from "./cursor.mjs";
 import { buildDevinInvocation } from "./devin.mjs";
+import { buildCodexInvocation } from "./codex.mjs";
+import { buildGeminiInvocation } from "./gemini.mjs";
 import { assessDevinQuota, devinQuotaDetail, readDevinQuota } from "./devin-quota.mjs";
 import { quotaCooldownUntil } from "./quota-reset.mjs";
 import { runInSandbox } from "./sandbox.mjs";
@@ -158,9 +160,20 @@ export function isDriverMissingError(result) {
   return /exec:\s*\S+:\s*not found|command not found|\bENOENT\b/i.test(`${cliErrorText(result)}\n${result.error || ""}`);
 }
 
+/**
+ * Every CLI the factory may use: the four built in, plus Codex and Gemini once signed in and listed in
+ * FACTORY_EXTRA_DRIVERS (e.g. "codex,gemini"), so a CLI that is not set up is never tried.
+ */
+export function knownDrivers(env = process.env) {
+  const extra = String(env.FACTORY_EXTRA_DRIVERS || "").split(",").map((d) => normalizeDriverName(d)).filter((d) => d === "codex" || d === "gemini");
+  return [...new Set(["claude", "antigravity", "cursor", "devin", ...extra])];
+}
+
 function normalizeDriverName(name) {
   const trimmed = String(name || "").trim().toLowerCase();
   if (trimmed === "agy") return "antigravity";
+  if (trimmed === "openai" || trimmed === "codex-cli") return "codex";
+  if (trimmed === "gemini-cli") return "gemini";
   return trimmed;
 }
 
@@ -170,8 +183,10 @@ export function buildDriverInvocation(driverName, params) {
   if (normalized === "cursor") return buildCursorInvocation(params);
   if (normalized === "antigravity") return buildAntigravityInvocation(params);
   if (normalized === "devin") return buildDevinInvocation(params);
+  if (normalized === "codex") return buildCodexInvocation(params);
+  if (normalized === "gemini") return buildGeminiInvocation(params);
   throw new Error(
-    `Unsupported driver "${driverName}". Expected "claude", "cursor", "antigravity", or "devin".`
+    `Unsupported driver "${driverName}". Expected "claude", "cursor", "antigravity", "devin", "codex", or "gemini".`
   );
 }
 
@@ -900,7 +915,7 @@ export async function probeDrivers({
   logger,
   worktreePath,
   baseRepoPath,
-  drivers = ["claude", "antigravity", "cursor", "devin"],
+  drivers = knownDrivers(),
   sandboxRunner = runInSandbox,
 }) {
   const checkedAt = new Date().toISOString();

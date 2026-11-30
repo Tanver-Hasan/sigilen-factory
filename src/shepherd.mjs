@@ -1,3 +1,5 @@
+import { deleteCheckpoint, restoreCheckpoint, saveCheckpoint } from "./checkpoint.mjs";
+import { continuationNote, prFixBudget, prFixKey, recordPrFixRun, wipRecord } from "./pr-fix-memory.mjs";
 import { isPaused } from "./pause.mjs";
 import { writeJsonAtomic } from "./atomic-file.mjs";
 import { failureContext } from "./failure-context.mjs";
@@ -820,6 +822,20 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
         continue;
       }
 
+      // Daily fixer budget per pull request: automatic resets (unblock research, a lifted stop) cannot loop past it.
+      const fixBudget = prFixBudget(saved);
+      if (prBound && issueNumber && !fixBudget.allowed && (totalUnresolvedFeedback > 0 || ci.state === "FAILURE" || pr.mergeable === "CONFLICTING")) {
+        if (saved?.stage !== "blocked") {
+          const reason = `PR #${pr.number}: the fixer ran ${fixBudget.runs} times in 24 hours (budget ${fixBudget.limit}) and the gates still reject the result. Stopped to save agent time; retry with instructions, or raise FACTORY_PR_FIX_RUNS_PER_DAY.`;
+          state.upsertItem(repoFull, issueNumber, { stage: "blocked", reason });
+          await editIssueLabels(repoConfig.owner, repoConfig.name, issueNumber, { add: [config.labels.blocked], remove: [config.labels.inProgress] }).catch(() => {});
+          await commentOnIssue(repoConfig.owner, repoConfig.name, issueNumber, `### Factory Blocked\n\n${reason}`).catch(() => {});
+          logger.warn("pr_fix_budget_used", { repo: repoFull, pr: pr.number, issue: issueNumber, runs: fixBudget.runs });
+        }
+        outcomes.push({ pr: pr.number, issue: issueNumber, action: "fix_budget_used" });
+        continue;
+      }
+
       const wt = await createIssueWorktree({
         reposDir: config.runtime.reposDir,
         worktreesDir: config.runtime.worktreesDir,
@@ -830,6 +846,12 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
 
       try {
         await checkoutPrBranch(wt.worktreePath, pr.headRefName);
+        // A saved attempt for an older head is stale (someone pushed): drop it.
+        if (saved?.prFixWip && saved.prFixWip.head !== pr.headRefOid) {
+          state.upsertItem(repoFull, issueNumber, { prFixWip: null });
+          await deleteCheckpoint({ basePath: wt.basePath, issueNumber: prFixKey(issueNumber) }).catch(() => {});
+          saved = state.getItem(repoFull, issueNumber);
+        }
 
         let conflictedFiles = [];
         if (pr.mergeable === "CONFLICTING") {
@@ -909,7 +931,12 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
             const ciLogs = await ciFailureExcerpt(repoConfig, pr.headRefOid);
             ciFailureNote = `\n\n## GitHub Actions CI Failures\nAlso fix these failing CI checks in the same pass:\n${ci.failedChecks.join("\n")}${ciLogs ? `\n\n${ciLogs}` : ""}`;
           }
-          const priorFeedbackNote = saved?.lastShepherdFeedback
+          // Continue the attempt the gates rejected last pass (same head): its changes are restored, not redone.
+          const wip = saved?.prFixWip?.head === pr.headRefOid ? saved.prFixWip : null;
+          const restoredWip = wip ? await restoreCheckpoint({ worktreePath: wt.worktreePath, issueNumber: prFixKey(issueNumber) }).catch(() => ({ restored: false })) : null;
+          const continueNote = continuationNote(wip, restoredWip);
+          if (restoredWip?.restored) prLogger.info("pr_fix_continued", { pr: pr.number, files: restoredWip.files, failedAt: wip.failedAt, resumed: Boolean(wip.sessionId) });
+          const priorFeedbackNote = continueNote ? "" : saved?.lastShepherdFeedback
             ? `\n\n## Previous Attempt Failure (MUST FIX THIS TIME)\nYour previous shepherd attempt was rejected with the following feedback — address every item below in addition to the PR comments:\n${saved.lastShepherdFeedback}`
             : "";
           // The fixer follows the same project rules as the implementer: a fix that breaks one costs another round.
@@ -920,9 +947,10 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
             ISSUE_NUMBER: issueNumber,
             ISSUE_TITLE: saved?.title || prSummary.title,
             REVIEW_THREADS_JSON:
-              JSON.stringify(feedbackPayload, null, 2) + conflictNote + ciFailureNote + priorFeedbackNote + rulesNote + researchContext("", saved),
+              (continueNote ? `${continueNote}\n` : "") + JSON.stringify(feedbackPayload, null, 2) + conflictNote + ciFailureNote + priorFeedbackNote + rulesNote + researchContext("", saved),
           });
 
+          recordPrFixRun(state, repoFull, issueNumber);
           const res = await invokeAgent({
             config,
             state,
@@ -933,6 +961,8 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
             worktreePath: wt.worktreePath,
             baseRepoPath: wt.basePath,
             readOnly: false,
+            // Same agent session as the rejected attempt (Claude): it remembers what it did and why.
+            resumeSessionId: restoredWip?.restored ? wip.sessionId || null : null,
             onDriverStart: ({ driver, model, role }) =>
               updateIssuePipeline(repoFull, issueNumber, {
                 phase: "pr_review",
@@ -993,6 +1023,9 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
                 shepherdRetries: retries,
                 lastShepherdFeedback: gateAFailNote,
               });
+              // Keep the rejected attempt: the next pass continues it instead of redoing every fix.
+              const ckA = await saveCheckpoint({ worktreePath: wt.worktreePath, issueNumber: prFixKey(issueNumber) }).catch(() => null);
+              if (ckA?.saved) state.upsertItem(repoFull, issueNumber, { prFixWip: wipRecord({ head: pr.headRefOid, sha: ckA.sha, failedAt: "gate_a", feedback: gateAFailNote, threadActions: parsed?.thread_actions, res }) });
               outcomes.push({ pr: pr.number, issue: issueNumber, action: "shepherd_gate_a_failed" });
               continue;
             }
@@ -1021,6 +1054,8 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
               outcomes.push({ pr: pr.number, issue: issueNumber, action: "rate_limited" });
               continue;
             }
+            // The rework fixer's result (its session is the one to continue if the gates reject this pass).
+            let reworkRes = null;
             if (!gateB.passed && !gateB.malformed) {
               // Run 1 immediate in-worktree Gate B rework turn so we don't discard valid progress
               prLogger.warn("shepherd_gate_b_rework_start", {
@@ -1040,7 +1075,8 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
                 PREVIOUS_ATTEMPTS: "(in-worktree shepherd rework)",
                 ISSUE_BODY: researchContext(saved?.body || "", saved),
               });
-              const reworkRes = await invokeAgent({
+              recordPrFixRun(state, repoFull, issueNumber);
+              reworkRes = await invokeAgent({
                 config,
                 state,
                 logger: prLogger,
@@ -1098,6 +1134,8 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
                 shepherdRetries: retries,
                 lastShepherdFeedback: JSON.stringify(gateB.verdict || {}, null, 2).slice(0, 3500),
               });
+              const ckB = await saveCheckpoint({ worktreePath: wt.worktreePath, issueNumber: prFixKey(issueNumber) }).catch(() => null);
+              if (ckB?.saved) state.upsertItem(repoFull, issueNumber, { prFixWip: wipRecord({ head: pr.headRefOid, sha: ckB.sha, failedAt: "gate_b", feedback: JSON.stringify({ summary: gateB.verdict?.summary, defects: gateB.verdict?.defects }, null, 2), threadActions: parsed?.thread_actions, res: reworkRes?.sessionId ? reworkRes : res }) });
               outcomes.push({ pr: pr.number, issue: issueNumber, action: "shepherd_gate_b_failed" });
               continue;
             }
@@ -1110,6 +1148,10 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
               pr.headRefName,
               `fix(#${issueNumber}): address PR #${pr.number} review feedback`
             );
+            if (saved?.prFixWip) {
+              state.upsertItem(repoFull, issueNumber, { prFixWip: null });
+              await deleteCheckpoint({ basePath: wt.basePath, issueNumber: prFixKey(issueNumber) }).catch(() => {});
+            }
             state.upsertItem(repoFull, issueNumber, { lastShepherdFeedback: "" });
           }
 

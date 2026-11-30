@@ -49,7 +49,7 @@ RUN mkdir -p -m 755 /etc/apt/keyrings \
 RUN curl -fsSL "https://deb.nodesource.com/setup_${NODE_MAJOR}.x" | bash - \
   && apt-get install -y --no-install-recommends nodejs \
   && rm -rf /var/lib/apt/lists/* \
-  && npm install -g corepack vite-plus cf wrangler @anthropic-ai/claude-code playwright @playwright/mcp \
+  && npm install -g corepack vite-plus cf wrangler @anthropic-ai/claude-code @openai/codex @google/gemini-cli playwright @playwright/mcp \
   && corepack enable \
   && corepack prepare pnpm@latest --activate
 

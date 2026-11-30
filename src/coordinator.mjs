@@ -1,3 +1,4 @@
+import { classifyQuestion, recordOwnerDecision } from "./autonomy.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { renderPrompt } from "./config.mjs";
@@ -325,6 +326,8 @@ export async function readOwnerDecisions({ config, repoConfig, store, agent, api
       await api.closeIssue(repoConfig.owner, repoConfig.name, b.issue.number, `### Closed, per your decision\n\n${why || "Closed as you asked."}`).catch(() => {});
     } else continue;
     applied.push({ issue: b.issue.number, decision: d.decision });
+    // What the autonomy policy learns from: this kind of question, answered this way.
+    recordOwnerDecision(config.runtime.stateFile, { repo: repoFull, issue: b.issue.number, category: classifyQuestion(`${b.issue.title || ""}\n${b.issue.body || ""}`), decision: d.decision });
   }
   store.save();
   if (applied.length) logger?.info?.("owner_decisions_applied", { repo: repoFull, applied });

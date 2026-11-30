@@ -22,6 +22,8 @@ import { downtimeWindows, issueTime, readWindow, summarizeTime } from "./time-re
 import { usedBuildSlots } from "./drivers/stream-tracker.mjs";
 import { SWITCHES, isOn, readSwitches, setSwitch } from "./switches.mjs";
 import { listPapercuts, resolvePapercut } from "./papercuts.mjs";
+import { recentAutomaticDecisions } from "./autonomy.mjs";
+import { recordUpload, restoreDrill } from "./offsite-backup.mjs";
 import { backupState, buildBlockedList, buildInbox, buildIssueContext, checkCredentials, cliVersions, createWatchdog, digestText, freeDiskGb, latestBackupDir, parseSuggestion, runSelfTest, uploadBackup, validateRepoConfig, verifyBackup, weeklyReport } from "./ops.mjs";
 import fs from "node:fs";
 import { driverAvailability, helperDriverOrder, invokeAgent } from "./drivers/index.mjs";
@@ -147,6 +149,13 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
     void credentialsNow().catch(() => {});
     void selfTestNow().catch(() => {});
   });
+  // Weekly restore drill: the newest off-machine backup is downloaded, decrypted and integrity-checked.
+  new Cron(process.env.FACTORY_RESTORE_DRILL_SCHEDULE || "45 3 * * 0", { protect: true }, () => {
+    if (!process.env.FACTORY_BACKUP_REPO) return;
+    void restoreDrill({ stateDir: path.dirname(loadConfig().runtime.stateFile) })
+      .then((d) => logger[d.ok ? "info" : "warn"]("restore_drill", { ok: d.ok, problems: d.problems?.slice(0, 5) }))
+      .catch(() => {});
+  });
   new Cron(process.env.FACTORY_BACKUP_SCHEDULE || "15 2 * * *", { protect: true }, () => {
     try {
       getSharedStateStore().pruneEvents?.(90);
@@ -164,6 +173,7 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
       if (process.env.FACTORY_BACKUP_REPO) {
         void uploadBackup({ dir: res.dir, repo: process.env.FACTORY_BACKUP_REPO })
           .then((up) => {
+            recordUpload(path.dirname(loadConfig().runtime.stateFile), { day: path.basename(res.dir), uploaded: up.uploaded, skipped: up.skipped, encrypted: Boolean(process.env.FACTORY_BACKUP_KEY) });
             logger.info("state_backup_uploaded", { repo: process.env.FACTORY_BACKUP_REPO, ...up });
             if (up.skipped.length) watchdog.recordError("state_backup_upload_partial", new Error(`not uploaded: ${up.skipped.join(", ")}`));
           })
@@ -182,7 +192,9 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
   new Cron(process.env.FACTORY_DIGEST_SCHEDULE || "0 8 * * *", { protect: true }, async () => {
     await refreshWaiting(true);
     const inbox = inboxNow();
-    void opsAlert({ event: "daily_digest", title: "Factory daily digest", detail: digestText(inbox), severity: "info" });
+    const auto = recentAutomaticDecisions(loadConfig().runtime.stateFile);
+    const autoNote = auto.length ? `\n\nDecided automatically in the last day:\n${auto.map((a: { issue: number; action: string; why: string }) => `- #${a.issue}: ${a.action} (${a.why})`).join("\n")}` : "";
+    void opsAlert({ event: "daily_digest", title: "Factory daily digest", detail: `${digestText(inbox)}${autoNote}`, severity: "info" });
   });
   function weeklyReportNow() {
     const config = loadConfig();

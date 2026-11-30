@@ -250,7 +250,7 @@ export class SecurityAuditLog {
   }
 }
 
-const VALID_SECURITY_DRIVERS = ["claude", "antigravity", "cursor", "devin"];
+const VALID_SECURITY_DRIVERS = ["claude", "antigravity", "cursor", "devin", "codex", "gemini"];
 
 /**
  * Resolve the list of independent LLM drivers to combine for a security review.

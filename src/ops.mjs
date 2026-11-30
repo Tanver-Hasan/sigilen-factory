@@ -86,6 +86,7 @@ export function createWatchdog({ alert = async () => {}, now = () => Date.now(),
 /** Start-up self-test: GitHub access, the queue query, git access to the repo, and each configured CLI. */
 /** @param {{ repoConfig: any, queuedLabel?: string, clis?: string[], run?: Function, fetchQueue?: Function | null, workerImage?: string | null, imageClis?: string[] }} params */
 export async function runSelfTest({ repoConfig, queuedLabel, clis = [], run = runCmd, fetchQueue = null, workerImage = null, imageClis = [] }) {
+  /** @type {Array<{ name: string, ok: boolean, detail: string, warn?: boolean }>} */
   const checks = [];
   const check = async (name, fn) => {
     try {
@@ -100,6 +101,13 @@ export async function runSelfTest({ repoConfig, queuedLabel, clis = [], run = ru
     if (res.code !== 0) throw new Error((res.stderr || res.stdout || `exit ${res.code}`).trim().slice(0, 240));
     return (res.stdout || "").trim().split("\n")[0];
   };
+  // Egress allowlist: workers can reach any host when it is off (prompt injection could exfiltrate code). A warning,
+  // not a failure, so health stays green; it shows in Needs you.
+  // Off-machine backups: missing, unencrypted, or never proven restorable.
+  for (const w of offsiteBackupWarnings()) checks.push({ name: "offsite-backup", ok: true, warn: true, detail: w });
+  if (process.env.FACTORY_EXECUTION_MODE === "docker" && !process.env.FACTORY_EGRESS_PROXY) {
+    checks.push({ name: "egress", ok: true, warn: true, detail: "Egress allow-list is off: agent containers can reach any host. Set FACTORY_WORKER_NETWORK=factory-egress and FACTORY_EGRESS_PROXY=http://egress-proxy:8888 in .env." });
+  }
   await check("github", () => ok("gh", ["api", `repos/${repoConfig.owner}/${repoConfig.name}`, "--jq", ".full_name"]));
   if (fetchQueue) await check("queue", async () => `${(await fetchQueue(repoConfig.owner, repoConfig.name, queuedLabel)).length} queued`);
   // Same credentials as the pipelines (gh's credential helper): a private repo otherwise prompts for a username and fails.
@@ -226,7 +234,7 @@ export function buildInbox({ papercuts = [], items = [], rulesPending = 0, coord
   void coordinator; // questions the coordinator raised appear above as individual needs-owner-approval issues
   for (const w of credentials?.warnings || []) entries.push({ kind: "credentials", detail: `${w.name}: ${w.detail}` });
   for (const a of watchdog?.active || []) entries.push({ kind: "watchdog", detail: `${a.title}: ${a.detail}` });
-  for (const c of (selfTest?.checks || []).filter((x) => !x.ok)) entries.push({ kind: "self_test", detail: `${c.name}: ${c.detail}` });
+  for (const c of (selfTest?.checks || []).filter((x) => !x.ok || x.warn)) entries.push({ kind: "self_test", detail: `${c.name}: ${c.detail}` });
   // Factory problems agents reported more than once (papercuts): fix the environment, not the issue.
   for (const p of papercuts.filter((g) => g.status === "open" && g.count >= 2).slice(0, 5)) {
     entries.push({ kind: "papercut", detail: `${p.kind.replaceAll("_", " ")} (${p.count}x, ${p.issues.length} issue(s)): ${p.detail}${p.suggestion ? ` · Suggested fix: ${p.suggestion}` : ""}`, papercutId: p.id });
@@ -361,20 +369,24 @@ export function parseSuggestion(json) {
  * Copy a backup off the machine: every file goes to a private GitHub repo (FACTORY_BACKUP_REPO, owner/name) under
  * backups/<day>/, through a request file (no argument-size limits). Files over ~45 MB are skipped and reported.
  */
-export async function uploadBackup({ dir, repo, run = runCmd, maxBytes = 45 * 1024 * 1024 }) {
+export async function uploadBackup({ dir, repo, run = runCmd, maxBytes = 45 * 1024 * 1024, passphrase = process.env.FACTORY_BACKUP_KEY || "" }) {
   const day = path.basename(dir);
   const uploaded = [];
   const skipped = [];
-  for (const f of fs.readdirSync(dir)) {
-    const file = path.join(dir, f);
+  // With FACTORY_BACKUP_KEY each file is encrypted before it leaves the machine (stored as <file>.enc).
+  const { encryptBuffer } = passphrase ? await import("./offsite-backup.mjs") : { encryptBuffer: null };
+  for (const f0 of fs.readdirSync(dir)) {
+    const file = path.join(dir, f0);
     if (!fs.statSync(file).isFile() || fs.statSync(file).size > maxBytes) {
-      skipped.push(f);
+      skipped.push(f0);
       continue;
     }
+    const f = encryptBuffer ? `${f0}.enc` : f0;
+    const content = encryptBuffer ? encryptBuffer(fs.readFileSync(file), passphrase) : fs.readFileSync(file);
     const target = `repos/${repo}/contents/backups/${day}/${f}`;
     const existing = await run("gh", ["api", target, "--jq", ".sha"], { timeoutMs: 60_000 });
     const body = path.join(os.tmpdir(), `vf-backup-${process.pid}-${f}.json`);
-    fs.writeFileSync(body, JSON.stringify({ message: `factory backup ${day} ${f}`, content: fs.readFileSync(file).toString("base64"), ...(existing.code === 0 && existing.stdout.trim() ? { sha: existing.stdout.trim() } : {}) }));
+    fs.writeFileSync(body, JSON.stringify({ message: `factory backup ${day} ${f}`, content: content.toString("base64"), ...(existing.code === 0 && existing.stdout.trim() ? { sha: existing.stdout.trim() } : {}) }));
     try {
       const res = await run("gh", ["api", "-X", "PUT", target, "--input", body], { timeoutMs: 300_000 });
       (res.code === 0 ? uploaded : skipped).push(f);
@@ -451,5 +463,22 @@ export function cliVersions(selfTest) {
       if (cli && v.length) out[cli] = v.join(" ");
     }
   }
+  return out;
+}
+
+/**
+ * Off-machine backup warnings for the self-test: none configured, uploaded unencrypted, or no successful restore drill
+ * in 8 days (status written by offsite-backup.mjs to <state>/offsite-backup.json). Shown in Needs you.
+ */
+export function offsiteBackupWarnings({ env = process.env, now = Date.now(), stateDir = path.dirname(env.FACTORY_STATE_FILE || path.join(process.cwd(), "state", "state.json")) } = {}) {
+  if (!env.FACTORY_BACKUP_REPO) return ["No off-machine backup: set FACTORY_BACKUP_REPO (a private repo) and FACTORY_BACKUP_KEY. State lives only on this machine."];
+  const out = [];
+  if (!env.FACTORY_BACKUP_KEY) out.push("Off-machine backups are uploaded unencrypted: set FACTORY_BACKUP_KEY (keep it off this machine).");
+  let drill = null;
+  try {
+    drill = JSON.parse(fs.readFileSync(path.join(stateDir, "offsite-backup.json"), "utf8")).lastDrill || null;
+  } catch {}
+  if (drill && !drill.ok) out.push(`The last restore drill failed: ${(drill.problems || []).slice(0, 3).join("; ")}`);
+  else if (!drill || now - Date.parse(drill.at) > 8 * 86_400_000) out.push("No successful restore drill in the last 8 days.");
   return out;
 }
