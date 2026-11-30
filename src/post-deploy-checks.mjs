@@ -51,6 +51,65 @@ export async function measureHttpProbe(probe, { tenants = {}, env = process.env,
 }
 
 /**
+ * A functional check on the live test tenant (postDeploy.journeys): get a management token with the test tenant's
+ * client credentials, then create a custom role, give it a scope, read both back, and delete it. Everything it
+ * creates carries a "factory-probe-" id and is removed again, also when a step fails. Secrets come from the
+ * environment and are never logged or returned.
+ * @param {{ base: string, clientId?: string, clientSecret?: string, fetchImpl?: typeof fetch, now?: number }} input
+ */
+export async function runCustomRoleJourney({ base, clientId, clientSecret, fetchImpl = fetch, now = Date.now() }) {
+  const name = "custom role: create, set scopes, read back, delete";
+  if (!clientId || !clientSecret) return { name, skipped: "missing FACTORY_TEST_TENANT_CLIENT_ID / FACTORY_TEST_TENANT_CLIENT_SECRET" };
+  const steps = [];
+  const step = async (label, method, path, body, token) => {
+    const res = await fetchImpl(`${base}${path}`, {
+      method,
+      headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...(body ? { "content-type": typeof body === "string" ? "application/x-www-form-urlencoded" : "application/json" } : {}) },
+      body: body ? (typeof body === "string" ? body : JSON.stringify(body)) : undefined,
+      signal: AbortSignal.timeout(15_000),
+    });
+    const json = await res.json().catch(() => null);
+    steps.push({ step: label, status: res.status, ...(json?.error ? { error: String(json.error) } : {}) });
+    return { res, json };
+  };
+  const t = await step("token (audience urn:management)", "POST", "/token", new URLSearchParams({ grant_type: "client_credentials", client_id: clientId, client_secret: clientSecret, audience: "urn:management", scope: "management:roles:read management:roles:write" }).toString());
+  const token = t.json?.access_token;
+  if (!token) {
+    const why = t.json?.error === "invalid_scope" ? "the test tenant's app is not granted management:roles:read and management:roles:write" : `no management token (HTTP ${t.res.status})`;
+    return { name, ok: false, skipped: why, steps };
+  }
+  const id = `factory-probe-${now}`;
+  let ok = false;
+  try {
+    const created = await step("create role", "POST", "/management/roles", { id, name: `Factory probe ${now}`, description: "Created and removed by the factory's after-deploy check" }, token);
+    if (created.res.status >= 300) return { name, ok, steps };
+    await step("set role scopes", "PUT", `/management/roles/${encodeURIComponent(id)}/scopes`, { scopes: ["openid"] }, token);
+    const role = await step("read role", "GET", `/management/roles/${encodeURIComponent(id)}`, null, token);
+    const scopes = await step("read role scopes", "GET", `/management/roles/${encodeURIComponent(id)}/scopes`, null, token);
+    ok = role.res.status === 200 && scopes.res.status === 200 && Array.isArray(scopes.json?.scopes) && scopes.json.scopes.includes("openid");
+  } finally {
+    await step("delete role", "DELETE", `/management/roles/${encodeURIComponent(id)}`, null, token).catch(() => {});
+  }
+  return { name, ok, steps };
+}
+
+/** Journeys configured for this repository, run against the test tenant. */
+export async function runJourneys(pd, { env = process.env, fetchImpl = fetch } = {}) {
+  const tenant = env.FACTORY_TEST_TENANT || pd?.testTenant || "";
+  const out = [];
+  for (const j of pd?.journeys || []) {
+    if (!tenant) {
+      out.push({ name: j, skipped: "no test tenant (FACTORY_TEST_TENANT)" });
+      continue;
+    }
+    const base = String(pd.testTenantUrl || "https://{tenant}.verifyx.tanver.xyz").replaceAll("{tenant}", tenant);
+    if (j === "custom-role") out.push(await runCustomRoleJourney({ base, clientId: env.FACTORY_TEST_TENANT_CLIENT_ID, clientSecret: env.FACTORY_TEST_TENANT_CLIENT_SECRET, fetchImpl }));
+    else out.push({ name: j, skipped: "unknown journey" });
+  }
+  return out;
+}
+
+/**
  * Worker wall time before vs after the deploy from Cloudflare's own analytics, per Cloudflare location when
  * the dataset offers it (falls back to the whole Worker). Needs a read-only token (Account Analytics: Read).
  */
@@ -110,7 +169,8 @@ export async function runPostDeployChecks({ config, repoConfig, state, item, log
     windowMin: Number(pd.delayMin) || 30,
     fetchImpl,
   });
-  const measurements = { probes, cloudflare };
+  const journeys = await runJourneys(pd, { fetchImpl }).catch((err) => [{ name: "journeys", error: String(err?.message || err).slice(0, 200) }]);
+  const measurements = { probes, journeys, cloudflare };
   const cwd = path.join(config.runtime.reposDir, repoConfig.name);
   const prompt = renderPrompt("post-deploy-judge", {
     ISSUE_NUMBER: item.issueNumber,

@@ -138,19 +138,23 @@
         "delayMin": 30,
         "maxRequests": 60,
         "testTenants": {
-          "apac": ""
+          "apac": "",
+          "test": "test3"
         },
+        "testTenant": "test3",
+        "testTenantUrl": "https://{tenant}.verifyx.tanver.xyz",
+        "journeys": ["custom-role"],
         "probes": [
           {
-            "name": "/token (client credentials) on the APAC test tenant",
-            "tenant": "apac",
+            "name": "/token (client credentials) on the test tenant",
+            "tenant": "test",
             "url": "https://{tenant}.verifyx.tanver.xyz/token",
             "method": "POST",
             "requests": 20,
             "auth": {
               "grant": "client_credentials",
-              "clientIdEnv": "FACTORY_POSTDEPLOY_APAC_CLIENT_ID",
-              "clientSecretEnv": "FACTORY_POSTDEPLOY_APAC_CLIENT_SECRET"
+              "clientIdEnv": "FACTORY_TEST_TENANT_CLIENT_ID",
+              "clientSecretEnv": "FACTORY_TEST_TENANT_CLIENT_SECRET"
             }
           }
         ],

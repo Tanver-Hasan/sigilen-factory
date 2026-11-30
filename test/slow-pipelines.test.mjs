@@ -467,3 +467,30 @@ test("a queued record under the owner-decision label is shown as waiting for the
   assert.equal(items.get(1092).stage, "needs_owner_approval");
   assert.equal(items.get(7).stage, "queued");
 });
+
+test("the custom-role journey creates, checks and always deletes its role, and says why it cannot run", async () => {
+  const { runCustomRoleJourney } = await import("../src/post-deploy-checks.mjs");
+  const calls = [];
+  const roles = new Map();
+  const reply = (status, json) => ({ status, json: async () => json });
+  const fetchImpl = async (url, init) => {
+    const u = new URL(url);
+    calls.push(`${init.method} ${u.pathname}`);
+    if (u.pathname === "/token") return reply(200, { access_token: "t" });
+    const m = u.pathname.match(/^\/management\/roles(?:\/([^/]+))?(\/scopes)?$/);
+    if (init.method === "POST") { const b = JSON.parse(init.body); roles.set(b.id, { id: b.id, scopes: [] }); return reply(201, roles.get(b.id)); }
+    const id = decodeURIComponent(m[1]);
+    if (init.method === "PUT") { roles.get(id).scopes = JSON.parse(init.body).scopes; return reply(200, {}); }
+    if (init.method === "DELETE") { roles.delete(id); return reply(204, null); }
+    return m[2] ? reply(200, { scopes: roles.get(id).scopes }) : reply(200, roles.get(id));
+  };
+  const res = await runCustomRoleJourney({ base: "https://test3.example", clientId: "c", clientSecret: "s", fetchImpl, now: 1 });
+  assert.equal(res.ok, true);
+  assert.equal(roles.size, 0, "the role it created is gone");
+  assert.deepEqual(calls, ["POST /token", "POST /management/roles", "PUT /management/roles/factory-probe-1/scopes", "GET /management/roles/factory-probe-1", "GET /management/roles/factory-probe-1/scopes", "DELETE /management/roles/factory-probe-1"]);
+
+  const noScope = await runCustomRoleJourney({ base: "https://test3.example", clientId: "c", clientSecret: "s", fetchImpl: async () => reply(400, { error: "invalid_scope" }) });
+  assert.match(noScope.skipped, /not granted management:roles:read/);
+  assert.equal(JSON.stringify(noScope).includes('"s"'), false, "no secret in the result");
+  assert.match((await runCustomRoleJourney({ base: "https://x" })).skipped, /missing FACTORY_TEST_TENANT_CLIENT_ID/);
+});
