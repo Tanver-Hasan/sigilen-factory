@@ -45,6 +45,10 @@ export function selectUnblockCandidates({ items = [], repoFull, live = new Set()
     .sort((a, b) => (b.holdsUp?.length || 0) - (a.holdsUp?.length || 0) || String(a.updatedAt || "").localeCompare(String(b.updatedAt || "")));
 }
 
+const inFlight = new Set();
+/** Issues the research agent is working on at this moment. */
+export const researchInFlight = () => new Set(inFlight);
+
 let cachedBuildId = null;
 /** Which build of the factory is running: changes with every deploy (FACTORY_BUILD_ID overrides it). */
 export function factoryBuildId(env = process.env) {
@@ -250,7 +254,9 @@ export async function researchBlockedIssues({ config, repoConfig, state, logger 
       EVIDENCE: buildEvidence({ item, ...evidenceFor(item) }),
     });
     logger?.info?.("unblock_research_start", { repo: repoFull, issue: n });
+    inFlight.add(n);
     const res = await Promise.resolve(invoke({ config, state, logger, role: "verifier", tier: "high", prompt, worktreePath: basePath, baseRepoPath: basePath, readOnly: true, allowGithubCli: false })).catch((err) => ({ ok: false, stderr: String(err?.message || err) }));
+    inFlight.delete(n);
     if (!res?.ok) {
       // The run itself failed (a paused CLI, a crash): the block is not marked as researched, so a later pass tries again.
       logger?.warn?.("unblock_research_failed", { issue: n, error: String(res?.stderr || res?.stdout || "").slice(0, 200) });

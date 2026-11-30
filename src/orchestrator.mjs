@@ -1567,7 +1567,7 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
         ISSUE_NUMBER: issue.number,
         ISSUE_TITLE: issue.title,
         FAILURE_STAGE: "Gate B (Independent Verifier)",
-        FAILURE_DETAILS: `${JSON.stringify(reworkVerdict, null, 2)}\n\nFix the cause, not only the cited line: for each defect, search the change for every other place with the same problem and fix those too. Add or correct the tests the reviewer asked for.${lastReworkPlan ? `\n\n## Fix plan (from a read-only review of the code: follow it and fix every instance, not only the cited line)\n\n${formatReworkPlan(lastReworkPlan)}` : ""}`,
+        FAILURE_DETAILS: `${JSON.stringify(reworkVerdict, null, 2)}\n\nFix the cause, not only the cited line: for each defect, search the change for every other place with the same problem and fix those too. Add or correct the tests the reviewer asked for. Every defect listed above is fixed in this pass: none may be left as a follow-up, because the next review fails the change for any that is still there. If you are sure a finding is wrong, do not skip it silently: say which one and show the code that proves it in your summary.${lastReworkPlan ? `\n\n## Fix plan (from a read-only review of the code: follow it and fix every instance, not only the cited line)\n\n${formatReworkPlan(lastReworkPlan)}` : ""}`,
         PREVIOUS_ATTEMPTS:
           priorReworkAttempts.length > 0 ? priorReworkAttempts.join("\n") : "(none — first attempt)",
         ISSUE_BODY: issue.body || "",

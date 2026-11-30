@@ -23,6 +23,8 @@ interface BlockedEntry {
   ageDays: number | null;
   tracked: boolean;
   research?: ResearchFinding | null;
+  /** "waiting" or "running": the research agent has this issue; nothing is asked of the owner yet. */
+  withResearch?: string | null;
 }
 
 type Action = "retry" | "requeue" | "close" | "defer" | "merge";
@@ -36,14 +38,17 @@ export function BlockedView({
   repoFull,
   onDiscuss,
   onShowCard,
+  onOpenResearch,
   flash,
 }: {
   repo: string;
   repoFull: string;
   onDiscuss: (issue: number) => void;
   onShowCard: (issue: number) => void;
+  onOpenResearch?: () => void;
   flash: (message: string) => void;
 }) {
+  const [showResearch, setShowResearch] = useState(false);
   const [data, setData] = useState<{ total: number; causes: Record<string, number>; entries: BlockedEntry[] } | null>(null);
   const [error, setError] = useState("");
   const [cause, setCause] = useState("all");
@@ -110,7 +115,9 @@ export function BlockedView({
     }
   };
 
-  const entries = (data?.entries || []).filter((e) => cause === "all" || e.cause === cause);
+  // Issues the research agent is handling are listed in the Research queue, not here: nothing is asked of you yet.
+  const withResearch = (data?.entries || []).filter((e) => e.withResearch).length;
+  const entries = (data?.entries || []).filter((e) => (showResearch || !e.withResearch) && (cause === "all" || e.cause === cause));
   const toggle = (set: Set<number>, n: number) => {
     const next = new Set(set);
     if (next.has(n)) next.delete(n);
@@ -135,6 +142,19 @@ export function BlockedView({
         )}
       </div>
       <p className="mt-1 text-[12px] text-slate-400">Work the factory stopped on, oldest first. Saved progress is kept when you retry or return an issue to the queue.</p>
+      {withResearch > 0 && (
+        <p className="mt-2 rounded-lg border border-violet-500/25 bg-violet-500/[0.06] px-3 py-2 text-[12px] text-violet-100">
+          {withResearch} stopped issue{withResearch === 1 ? " is" : "s are"} with the research agent and {showResearch ? "shown below" : "not listed here"}: nothing is asked of you for {withResearch === 1 ? "it" : "them"} yet.{" "}
+          {onOpenResearch && (
+            <button type="button" className="font-semibold text-violet-200 underline hover:text-white" onClick={onOpenResearch}>
+              Open the Research queue
+            </button>
+          )}{" "}
+          <button type="button" className="text-violet-300 underline hover:text-white" onClick={() => setShowResearch((v) => !v)}>
+            {showResearch ? "Hide them here" : "Show them here too"}
+          </button>
+        </p>
+      )}
       {data && data.total > 0 && (
         <div className="mt-3 flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter by cause">
           {[["all", data.total] as const, ...Object.entries(data.causes)].map(([k, n]) => (

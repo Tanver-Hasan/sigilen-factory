@@ -12,6 +12,9 @@ import { listAttempts } from "./evals.mjs";
 import { closeIssue, closePullRequest, commentOnIssue, editIssueLabels, fetchIssueComments, fetchOpenIssues, fetchOpenIssuesByLabel, fetchPrDetails, fetchSingleIssue } from "./github.mjs";
 import { reconcileAll } from "./reconcile.mjs";
 import { groundworkPlan } from "./groundwork.mjs";
+import { buildResearchQueue, researchState } from "./research-queue.mjs";
+import { researchInFlight } from "./unblock-research.mjs";
+import { researchBudgetStatus } from "./project-knowledge.mjs";
 import { diagnoseIssue, summarizeHealth } from "./diagnose.mjs";
 import { getLogDirectory, readLogs } from "./logger.mjs";
 import { downtimeWindows, issueTime, readWindow, summarizeTime } from "./time-report.mjs";
@@ -361,6 +364,7 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
         groundwork: { roots: rootsOf.get(item.issueNumber), rootStatus, holdsUp: holdsUp.get(item.issueNumber) || [] },
         slots,
         claimsOn: isOn(config.runtime.stateFile, "claims"),
+        researchPending: researchState(item, { running: researchInFlight() }),
       });
     return { repoFull, state, one, slots };
   }
@@ -431,7 +435,18 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
       if (issues) blockedCache = { at: Date.now(), repo: repoFull, issues };
     }
     const items = (getSharedStateStore().listItems?.() || []).filter((it: Record<string, any>) => it.repo === repoFull);
-    return c.json({ repo: repoFull, ...buildBlockedList({ items, labelledIssues: blockedCache.repo === repoFull ? blockedCache.issues : [] }) });
+    const running = researchInFlight();
+    return c.json({ repo: repoFull, ...buildBlockedList({ items, labelledIssues: blockedCache.repo === repoFull ? blockedCache.issues : [], withResearch: (it: Record<string, any>) => researchState(it, { running }) }) });
+  });
+
+  // The research agent's queue: what waits for it, what it is researching, what it decided and what became of it.
+  app.get("/api/research/queue", (c) => {
+    const config = loadConfig();
+    const repoConfig = getRepoConfig(config, getFocusTarget().repo);
+    const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+    const items = (getSharedStateStore().listItems?.() || []).filter((it: Record<string, any>) => it.repo === repoFull);
+    const hours = Math.max(1, Math.min(Number(c.req.query("hours")) || 72, 14 * 24));
+    return c.json({ repo: repoFull, at: new Date().toISOString(), ...buildResearchQueue({ items, repoFull, running: researchInFlight(), budget: researchBudgetStatus(config.runtime.stateFile), recentHours: hours }) });
   });
 
   // Per-issue decision help for "Needs you": the full context (no model), and a quick AI summary + suggestion.

@@ -18,13 +18,13 @@ const clip = (s, n = 220) => String(s || "").replace(/\s+/g, " ").trim().slice(0
 /**
  * @param {{ item: any, events?: any[], live?: { pipeline?: any, workers?: any[] }, drivers?: Record<string, { until?: string, reason?: string }>,
  *           groundwork?: { roots?: number[], rootStatus?: Record<string, string>, holdsUp?: number[] }, slots?: { used: number, max: number },
- *           claimsOn?: boolean, quietMin?: number, now?: number }} input
+ *           claimsOn?: boolean, quietMin?: number, now?: number, researchPending?: string | null }} input
  *   `events`: the issue's event log, in any order (state.listEvents returns it oldest first; it is sorted here).
  * @returns {{ issue: number, title: string, stage: string, state: "running" | "waiting" | "stuck" | "blocked" | "needs_owner" | "done",
  *             headline: string, waitingFor: string | null, next: string | null, lastActivityAt: string | null, idleMin: number | null,
  *             lastProblem: { at: string, event: string, detail: string } | null, facts: string[], severity: number }}
  */
-export function diagnoseIssue({ item, events = [], live = {}, drivers = {}, groundwork = {}, slots = null, claimsOn = true, quietMin = 20, now = Date.now() }) {
+export function diagnoseIssue({ item, events = [], live = {}, drivers = {}, groundwork = {}, slots = null, claimsOn = true, quietMin = 20, now = Date.now(), researchPending = null }) {
   const stage = String(item?.stage || "unknown");
   const facts = [];
   // Newest first, whatever order the caller had: "the last problem" must be the latest one, not the first ever.
@@ -71,6 +71,8 @@ export function diagnoseIssue({ item, events = [], live = {}, drivers = {}, grou
     return out("running", p.activeDriver && step.includes(p.activeDriver) ? step : `${step}${who}`, null, null);
   }
 
+  if (researchPending === "running") return out("waiting", `With the research agent now: it is working out why this stopped (${clip(item?.reason, 160) || "no reason recorded"}).`, "the research agent", "It sends the work back with a plan, or asks you one question.");
+  if (researchPending === "waiting") return out("waiting", `Handed to the research agent: ${clip(item?.reason, 200) || "stopped"}`, "the research agent (next pass)", "It sends the work back with a plan, or asks you one question.");
   if (stage === "blocked") {
     const research = item?.unblock?.action;
     const next =

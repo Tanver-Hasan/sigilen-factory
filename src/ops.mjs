@@ -282,8 +282,8 @@ export function blockCause(reason) {
 }
 
 /** Blocked issues for the Blocked screen: tracked runs plus issues only labelled on GitHub, oldest first. */
-/** @param {{ items?: any[], labelledIssues?: any[], now?: number }} params */
-export function buildBlockedList({ items = [], labelledIssues = [], now = Date.now() }) {
+/** @param {{ items?: any[], labelledIssues?: any[], now?: number, withResearch?: (item: any) => string | null }} params */
+export function buildBlockedList({ items = [], labelledIssues = [], now = Date.now(), withResearch = () => null }) {
   const age = (iso) => (Number.isFinite(Date.parse(iso || "")) ? Math.floor((now - Date.parse(iso)) / 86_400_000) : null);
   const blocked = items.filter((it) => it.stage === "blocked" && !it.deferred);
   const tracked = new Set(blocked.map((it) => it.issueNumber));
@@ -300,6 +300,8 @@ export function buildBlockedList({ items = [], labelledIssues = [], now = Date.n
       ageDays: age(it.updatedAt),
       tracked: true,
       research: researchNote(it),
+      // "waiting" or "running": the research agent has it; the owner need not act yet.
+      withResearch: withResearch(it),
     })),
     ...labelledIssues
       .filter((i) => !tracked.has(i.number))
@@ -307,7 +309,7 @@ export function buildBlockedList({ items = [], labelledIssues = [], now = Date.n
   ].sort((a, b) => (b.ageDays ?? -1) - (a.ageDays ?? -1));
   const causes = {};
   for (const e of entries) causes[e.cause] = (causes[e.cause] || 0) + 1;
-  return { total: entries.length, causes, entries };
+  return { total: entries.length, causes, entries, withResearch: entries.filter((e) => e.withResearch).length };
 }
 
 const clip = (t, n) => String(t || "").replace(/<[^>]*>/g, "").replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim().slice(0, n);

@@ -7,6 +7,7 @@ import { CoordinatorBar } from "./components/CoordinatorBar";
 import { DecisionBar, type LinkedIssue } from "./components/DecisionBar";
 import { BlockedView } from "./components/BlockedView";
 import { PipelineHealth } from "./components/PipelineHealth";
+import { ResearchQueue } from "./components/ResearchQueue";
 import { InboxView } from "./components/InboxView";
 import { RulesView } from "./components/RulesView";
 import { EvalQualityPanel } from "./components/EvalQualityPanel";
@@ -42,7 +43,7 @@ import { ReadableDetails } from "./components/ReadableDetails";
 import { SecurityCenterView } from "./components/SecurityCenterView";
 import { getModelContextWindow } from "./components/model-meta";
 
-type ViewId = "overview" | "backlog" | "agents" | "planner" | "sdlc" | "security" | "subscriptions" | "shell" | "capabilities" | "rules" | "inbox" | "blocked" | "health";
+type ViewId = "overview" | "backlog" | "agents" | "planner" | "sdlc" | "security" | "subscriptions" | "shell" | "capabilities" | "rules" | "inbox" | "blocked" | "health" | "research";
 
 interface EpicSummary {
   number: number;
@@ -1226,6 +1227,7 @@ export function App() {
     { id: "capabilities", label: "Skills & MCP", icon: Wrench, count: (status?.skills?.length ?? 0) + (status?.mcp?.length ?? 0) },
     { id: "rules", label: "Rules", icon: BookCheck, count: status?.rulesPending ?? 0 },
     { id: "health", label: "Pipeline health", icon: Activity, count: 0, hint: "What each issue is doing and, if nothing, why; with its full trace" },
+    { id: "research", label: "Research queue", icon: Sparkles, count: 0, hint: "Stopped issues the research agent is handling: what waits, what it decided, what is left for you" },
     {
       id: "inbox",
       label: "Needs you",
@@ -1244,7 +1246,7 @@ export function App() {
   // Grouped by what you do: the work first, then watching it, then setting it up. A count is shown only where it is
   // something to act on.
   const NAV_LAYOUT: Array<{ title: string; ids: string[] }> = [
-    { title: "Work", ids: ["inbox", "backlog", "blocked", "planner"] },
+    { title: "Work", ids: ["inbox", "backlog", "blocked", "research", "planner"] },
     { title: "Monitor", ids: ["health", "agents", "sdlc", "overview"] },
     { title: "Configure", ids: ["rules", "security", "subscriptions", "capabilities", "shell"] },
   ];
@@ -4018,6 +4020,7 @@ export function App() {
           {/* VIEW 8: SKILLS & MCP SERVERS */}
           {view === "rules" && <RulesView repo={repo} />}
           {view === "health" && <PipelineHealth repoFull={repoFull} />}
+          {view === "research" && <ResearchQueue repoFull={repoFull} onDiscuss={(issue) => void startDiscussion(issue)} onOpenBlocked={() => changeView("blocked")} />}
           {view === "inbox" && (
             <InboxView
               repoFull={repoFull}
@@ -4033,6 +4036,7 @@ export function App() {
             <BlockedView
               repo={repo}
               repoFull={repoFull}
+              onOpenResearch={() => changeView("research")}
               flash={flash}
               onDiscuss={(issue) => void startDiscussion(issue)}
               onShowCard={(issue) => {
