@@ -108,3 +108,58 @@ export function citedSnippets(worktreePath, defects = []) {
     return { index, severity: d?.severity, file, line: d?.line, issue: String(d?.issue || "").slice(0, 400), snippet: snippet.slice(0, 2500) };
   });
 }
+
+const PATH_IN_TEXT = /(?:[\w.-]+\/)+[\w.-]+\.(?:md|mdx|json|ya?ml|toml|ts|tsx|js|mjs|cjs|sql|tf)\b|\b(?:AGENTS|CLAUDE)\.md\b|\.mcp\.json\b/g;
+
+/**
+ * Findings that ask for a change to a file this issue is not allowed to change (a research-owned design document,
+ * an agent guide) can never be fixed by the implementer: the deterministic gates put any such edit back. Leaving
+ * them in the verdict made the review and those gates contradict each other, and the issue went round until it
+ * blocked (#997 over AGENTS.md, #1130 over a design document, three and four times). They are taken out of the
+ * verdict here, by rule, and returned as follow-ups for someone who may make them.
+ * A finding is taken out when the file it cites is protected, or, when it cites none, when every file its text
+ * names is protected. If no blocker or major finding is left, the verdict passes.
+ * @param {{ verdict: any, isProtected: (file: string) => boolean }} input
+ */
+export function dropUnfixableFindings({ verdict, isProtected }) {
+  const defects = Array.isArray(verdict?.defects) ? verdict.defects : [];
+  const kept = [];
+  const followUps = [];
+  for (const d of defects) {
+    const cited = String(d?.file || "").replace(/^\.?\//, "").split(":")[0].trim();
+    const named = [...new Set(String(`${d?.issue || ""} ${d?.fix || ""}`).match(PATH_IN_TEXT) || [])];
+    const unfixable = cited ? isProtected(cited) : named.length > 0 && named.every((p) => isProtected(p));
+    if (unfixable) followUps.push({ ...d, file: cited || named[0], droppedBecause: `${cited || named.join(", ")} may not be changed by this issue` });
+    else kept.push(d);
+  }
+  if (followUps.length === 0) return { verdict, followUps, flippedToPass: false };
+  const keptSerious = kept.some((d) => SERIOUS.has(String(d?.severity || "major").toLowerCase()));
+  const flippedToPass = String(verdict?.verdict || "").toUpperCase() !== "PASS" && !keptSerious;
+  const note = `${followUps.length} finding(s) concern files this issue may not change (${[...new Set(followUps.map((f) => f.file))].join(", ")}) and were recorded as follow-ups instead of blocking it`;
+  return {
+    verdict: { ...verdict, defects: kept, verdict: flippedToPass ? "PASS" : verdict.verdict, summary: `${verdict.summary || ""}${verdict.summary ? " " : ""}(${note})`.slice(0, 4000), followUpFindings: followUps },
+    followUps,
+    flippedToPass,
+  };
+}
+
+/**
+ * Plan steps that would edit a protected file are replaced by one step that says not to.
+ * @param {string[]} plan
+ * @param {(file: string) => boolean} isProtected
+ */
+export function keepPlanOffProtectedFiles(plan, isProtected) {
+  const steps = Array.isArray(plan) ? plan : [];
+  const touched = new Set();
+  const kept = steps.filter((step) => {
+    const named = (String(step).match(PATH_IN_TEXT) || []).filter((p) => isProtected(p));
+    for (const p of named) touched.add(p);
+    return named.length === 0;
+  });
+  if (touched.size === 0) return { plan: steps, removed: [] };
+  const files = [...touched];
+  return {
+    plan: [`Do not edit ${files.join(", ")}: this issue may not change ${files.length === 1 ? "that file" : "those files"}, and the checks put any edit back. What they should say is recorded as a follow-up.`, ...(kept.length ? kept : ["Change nothing else: keep the code, tests and threat-model entries as they are on the branch, so the change can be reviewed again."])],
+    removed: files,
+  };
+}

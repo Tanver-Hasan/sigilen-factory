@@ -231,7 +231,7 @@ export function formatDiagnosis(diagnosis, decision) {
  *   onLesson?: (repoFull: string, issue: number, lesson: string) => void, onHarnessGap?: (repoFull: string, issue: number, gap: any) => void,
  *   live?: Set<number>, limit?: number, projectKnowledge?: string, takeBudget?: () => boolean, build?: string }} params
  */
-export async function researchBlockedIssues({ config, repoConfig, state, logger = null, basePath, invoke, extractJson, api, deferForPrerequisites = null, evidenceFor = () => ({}), onLesson = () => {}, onHarnessGap = () => {}, live = new Set(), limit = Number(process.env.FACTORY_UNBLOCK_RESEARCH_BATCH) || 1, projectKnowledge = "", takeBudget = () => true, build = "" }) {
+export async function researchBlockedIssues({ config, repoConfig, state, logger = null, basePath, invoke, extractJson, api, deferForPrerequisites = null, evidenceFor = () => ({}), planGuard = (plan) => ({ plan, removed: [] }), onLesson = () => {}, onHarnessGap = () => {}, live = new Set(), limit = Number(process.env.FACTORY_UNBLOCK_RESEARCH_BATCH) || 1, projectKnowledge = "", takeBudget = () => true, build = "" }) {
   if (!unblockResearchEnabled()) return [];
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const L = config.labels;
@@ -265,6 +265,13 @@ export async function researchBlockedIssues({ config, repoConfig, state, logger 
       continue;
     }
     const diagnosis = normalizeDiagnosis(extractJson(String(res.stdout || "")));
+    if (diagnosis?.plan?.length) {
+      const guarded = planGuard(diagnosis.plan, item);
+      if (guarded.removed.length > 0) {
+        logger?.warn?.("unblock_plan_kept_off_protected_files", { issue: n, files: guarded.removed });
+        diagnosis.plan = guarded.plan;
+      }
+    }
     let openIssues = null;
     if (diagnosis?.action === "wait_for" && diagnosis.waitFor.length && api.fetchIssueStates) {
       const states = await Promise.resolve(api.fetchIssueStates(repoConfig.owner, repoConfig.name, diagnosis.waitFor)).catch(() => null);

@@ -1,3 +1,4 @@
+import { keepPlanOffProtectedFiles } from "./finding-check.mjs";
 import { isPaused } from "./pause.mjs";
 import { bestImplementerForPackages, classifyBlock } from "./evals.mjs";
 import os from "node:os";
@@ -57,6 +58,7 @@ import {
   runGateB,
   semgrepRuleSummary,
   revertProtectedGuides,
+  protectedForIssue,
 } from "./gates.mjs";
 import {
   createIssue,
@@ -1410,6 +1412,22 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
           previousReview: verifyCycle > 1 ? state.getItem(repoFull, issue.number)?.gateBVerdict || null : null,
         });
 
+        // By rule, not by prompt: a finding about a file this issue may not change cannot block it.
+        // (runGateB has already taken them out of the verdict; here they are kept on the record and on the issue.)
+        {
+          const filtered = { followUps: Array.isArray(gateB.verdict?.followUpFindings) ? gateB.verdict.followUpFindings : [] };
+          if (filtered.followUps.length > 0) {
+            const prior = state.getItem(repoFull, issue.number)?.reviewFollowUps || [];
+            const lines = filtered.followUps.map((f) => `${f.file}: ${String(f.issue || "").replace(/\s+/g, " ").slice(0, 300)}`);
+            state.upsertItem(repoFull, issue.number, { reviewFollowUps: [...new Set([...prior, ...lines])].slice(-12) });
+            await commentOnIssue(
+              repoConfig.owner,
+              repoConfig.name,
+              issue.number,
+              `### Follow-ups from the review (not part of this change)\n\nThe reviewer asked for changes to files this issue may not edit. They do not block it; someone who may edit those files should make them:\n\n${lines.map((l) => `- ${l}`).join("\n")}`
+            ).catch(() => {});
+          }
+        }
         if (gateB.rateLimited) return await pauseForRateLimit();
         updateAttempt(state, repoFull, issue.number, (a) => {
           a.verdicts.push({ passed: Boolean(gateB.passed), defects: gateB.verdict?.defects?.length ?? 0, driver: gateB.driver || null });
@@ -1895,13 +1913,18 @@ async function markBlocked(config, repoConfig, issueNumber, state, detail, baseS
   // (selectAutoUnblockCandidates) can retry once after main advances.
   const observedBaseSha = baseSha || (await readBaseBranchSha(config, repoConfig));
   if (item?.draftPr && item?.prNumber) {
-    // A blocked issue must not leave an early draft PR open; the branch stays for resumption.
-    await closePullRequest(
-      repoConfig.owner,
-      repoConfig.name,
-      item.prNumber,
-      "Closing this factory draft: the issue is blocked. The branch is kept so work can resume."
-    ).catch(() => {});
+    // The draft pull request stays open. A block is now researched within minutes and the work usually goes on, and
+    // closing the draft each time meant closing and reopening the same pull request over and over (#1130: four
+    // times in a day). The record lets go of it, so the next attempt finds and reuses the open draft by its branch.
+    // FACTORY_CLOSE_DRAFT_ON_BLOCK=true closes it as before.
+    if (process.env.FACTORY_CLOSE_DRAFT_ON_BLOCK === "true") {
+      await closePullRequest(
+        repoConfig.owner,
+        repoConfig.name,
+        item.prNumber,
+        "Closing this factory draft: the issue is blocked. The branch is kept so work can resume."
+      ).catch(() => {});
+    }
     state.upsertItem(repoFull, issueNumber, { prNumber: null, prUrl: null, draftPr: false });
   }
   // A block that repeats the same failure (or uses up the attempt budget) also asks the owner, with a summary.
@@ -1985,6 +2008,8 @@ export function startUnblockResearch({ config, repoConfig, state, logger = null,
     basePath,
     projectKnowledge,
     build: factoryBuildId(),
+    // A plan may not send the next attempt to edit a file the issue is not allowed to change.
+    planGuard: (plan, item) => keepPlanOffProtectedFiles(plan, protectedForIssue(repoConfig, item?.labels || [])),
     takeBudget: () => takeResearchBudget(config.runtime.stateFile, "unblock"),
     invoke,
     extractJson: extractFinalJson,

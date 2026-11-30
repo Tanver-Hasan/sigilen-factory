@@ -1,7 +1,7 @@
 import { captureUiScreenshots, screenshotsSection } from "./ui-screenshots.mjs";
 import { appCheckSection, runAppCheck } from "./app-check.mjs";
 import { holdoutSection, runHoldoutScenarios } from "./holdout.mjs";
-import { categorizeFinding, checkFindings, citedSnippets, recordFindingStats } from "./finding-check.mjs";
+import { categorizeFinding, checkFindings, citedSnippets, dropUnfixableFindings, recordFindingStats } from "./finding-check.mjs";
 import { findUnwiredExports } from "./wiring-check.mjs";
 import { projectRules, semgrepRuleCount } from "./project-rules.mjs";
 import { recordRuleActivity, retiredSemgrepIds, semgrepRuleIdsFromOutput, suppressedRuleIds } from "./rule-store.mjs";
@@ -750,6 +750,23 @@ export async function revertProtectedGuides({ worktreePath, repoConfig, issue, c
   return reverted;
 }
 
+/**
+ * May this issue change this file? Not when it is a research-owned design document (without the research-approved
+ * label) or an agent guide (without the ci, tooling or security-config label).
+ * @param {any} repoConfig
+ * @param {string[]} [issueLabels]
+ * @returns {(file: string) => boolean} true when the file is protected for this issue
+ */
+export function protectedForIssue(repoConfig, issueLabels = []) {
+  const labels = issueLabels || [];
+  return (file) => {
+    const f = String(file || "").replace(/^\.?\//, "").trim();
+    if (!f) return false;
+    if (!labels.includes("research-approved") && researchOwnedViolations(repoConfig, [f]).length > 0) return true;
+    return protectedGuideEdits({ changedFiles: [f], issueLabels: labels }).length > 0;
+  };
+}
+
 export function previousReviewSection(verdict) {
   const defects = Array.isArray(verdict?.defects) ? verdict.defects : [];
   if (defects.length === 0) return "";
@@ -768,7 +785,22 @@ export function previousReviewSection(verdict) {
   ].join("\n");
 }
 
-export async function runGateB({
+/**
+ * The independent review, with one rule applied to whatever verdict comes back (a single reviewer, the security
+ * ensemble, a review of a pull request fix): a finding about a file the issue may not change cannot block it.
+ * The deterministic gates inside the review (secrets, wiring, UI coverage) are left as they are.
+ * @param {Parameters<typeof runGateBInner>[0]} args
+ */
+export async function runGateB(args) {
+  const res = await runGateBInner(args);
+  if (!res || res.passed || !res.verdict || ["security-gate", "wiring-check", "ui-coverage", "tests-first"].includes(res.driver)) return res;
+  const filtered = dropUnfixableFindings({ verdict: res.verdict, isProtected: protectedForIssue(args.repoConfig, args.issue?.labels || []) });
+  if (filtered.followUps.length === 0) return res;
+  args.logger?.warn?.("gate_b_unfixable_findings_dropped", { issue: args.issue?.number, files: [...new Set(filtered.followUps.map((f) => f.file))], count: filtered.followUps.length, flippedToPass: filtered.flippedToPass });
+  return { ...res, verdict: filtered.verdict, passed: filtered.flippedToPass ? true : res.passed };
+}
+
+async function runGateBInner({
   config,
   repoConfig = null,
   state,
