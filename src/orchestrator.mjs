@@ -1,3 +1,4 @@
+import { threatModelPaths } from "./threat-model-merge.mjs";
 import { pullRequestState } from "./github.mjs";
 import { brokenWorktrees } from "./self-heal.mjs";
 import { keepPlanOffProtectedFiles } from "./finding-check.mjs";
@@ -267,7 +268,7 @@ export function formatReworkPlan(plan) {
 export function threatModelConsistencyDefects(worktreePath, verdict) {
   let doc;
   try {
-    doc = JSON.parse(fs.readFileSync(path.join(worktreePath, "architecture", "threat-model", "threats.json"), "utf8"));
+    doc = JSON.parse(fs.readFileSync(path.join(worktreePath, threatModelPaths(worktreePath).json), "utf8"));
   } catch {
     return [];
   }
@@ -280,7 +281,7 @@ export function threatModelConsistencyDefects(worktreePath, verdict) {
     .filter((e) => cited.has(String(e?.id || "")) && /^mitigated$/i.test(String(e?.status || "")) && !(Array.isArray(e?.gaps) ? e.gaps.length : String(e?.gaps || "").trim()))
     .map((e) => ({
       severity: "major",
-      file: "architecture/threat-model/threats.json",
+      file: threatModelPaths(worktreePath).json,
       issue: `${e.id} is marked mitigated with no gaps, but the verifier says it is not mitigated: list the remaining gap, or fix the code and prove it with a test`,
     }));
 }
@@ -323,7 +324,20 @@ const RESUMABLE_STAGE_PRIORITY = {
   implementing: 2,
   paused_rate_limit: 3,
   approved: 4,
+  queued: 5,
 };
+
+/**
+ * Started work to finish. An issue whose pull request was closed to be rebuilt on the latest main goes back to
+ * "queued", but it is not new work: it has a reviewed change kept on an archive branch. With a strict focus it was
+ * treated as new work outside the epic and never started (five Org and platform issues sat idle with every slot
+ * free after the rebuilds of 30 Nov). A plain queued issue is not started work.
+ */
+export function isStartedItem(item) {
+  if (!item || !(item.stage in RESUMABLE_STAGE_PRIORITY)) return false;
+  if (item.stage === "queued") return Boolean(item.rebuiltFromPr || item.previousWork);
+  return true;
+}
 
 /**
  * Find interrupted / paused items that are NOT currently running in a live pipeline
@@ -351,7 +365,7 @@ export function findInterruptedResumableIssues({
   for (const item of state?.listItems?.() || []) {
     if (repoFull && item.repo !== repoFull) continue;
     if (item.deferred) continue;
-    if (!(item.stage in RESUMABLE_STAGE_PRIORITY)) continue;
+    if (!isStartedItem(item)) continue;
     if (runningSet.has(item.issueNumber)) continue;
 
     const ghIssue = issueByNumber.get(item.issueNumber);
@@ -392,7 +406,7 @@ export async function loadStartedOutsideEpic({ repoConfig, state, knownNumbers =
   const started = (state?.listItems?.() || [])
     // An early draft pull request is the factory's own work in progress, not a pull request in review: an issue with
     // one is still started work. Excluding it left #1092 and #1093 in implementing and Gate B rework after a restart.
-    .filter((it) => it.repo === repoFull && !it.deferred && it.stage in RESUMABLE_STAGE_PRIORITY && (!it.prNumber || it.draftPr) && !knownNumbers.has(it.issueNumber))
+    .filter((it) => it.repo === repoFull && !it.deferred && isStartedItem(it) && (!it.prNumber || it.draftPr) && !knownNumbers.has(it.issueNumber))
     .sort((a, b) => String(a.createdAt || "").localeCompare(String(b.createdAt || "")))
     .slice(0, limit);
   const issues = await Promise.all(started.map((it) => Promise.resolve(fetchIssue(repoConfig.owner, repoConfig.name, it.issueNumber)).catch(() => null)));
@@ -406,7 +420,7 @@ export function selectBootResumeItems(items = [], limit = 1) {
       (item) =>
         !item?.deferred &&
         Number.isInteger(item?.issueNumber) &&
-        item.stage in RESUMABLE_STAGE_PRIORITY &&
+        isStartedItem(item) &&
         item.stage !== "approved"
     )
     .sort(

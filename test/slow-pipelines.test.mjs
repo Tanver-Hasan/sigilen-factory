@@ -402,3 +402,28 @@ test("a date in a branch name is not an issue number", async () => {
   assert.equal(parseIssueNumberFromPr("docs/threat-model-refresh-2026-11-30", "Refresh for #1290"), 1290);
   assert.equal(parseIssueNumberFromPr("feat/wildcard-default", ""), null);
 });
+
+test("the threat model is found where the repository keeps it now, or where it used to", async () => {
+  const { threatModelPaths } = await import("../src/threat-model-merge.mjs");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vf-tm-"));
+  try {
+    assert.equal(threatModelPaths(tmp).json, "docs/security/threat-model/threats.json", "the current place when neither exists");
+    fs.mkdirSync(path.join(tmp, "architecture", "threat-model"), { recursive: true });
+    fs.writeFileSync(path.join(tmp, "architecture", "threat-model", "threats.json"), "{}");
+    assert.equal(threatModelPaths(tmp).json, "architecture/threat-model/threats.json", "an older branch still has it in architecture/");
+    fs.mkdirSync(path.join(tmp, "docs", "security", "threat-model"), { recursive: true });
+    fs.writeFileSync(path.join(tmp, "docs", "security", "threat-model", "threats.json"), "{}");
+    assert.deepEqual(threatModelPaths(tmp), { dir: "docs/security/threat-model", json: "docs/security/threat-model/threats.json", md: "docs/security/threat-model/REGISTER.md" });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("an issue rebuilt on main is started work; a plain queued issue is not", async () => {
+  const { isStartedItem } = await import("../src/orchestrator.mjs");
+  assert.equal(isStartedItem({ stage: "queued", rebuiltFromPr: 1502, previousWork: { branch: "factory-archive/issue-1093-pr-1502" } }), true);
+  assert.equal(isStartedItem({ stage: "queued" }), false);
+  assert.equal(isStartedItem({ stage: "implementing" }), true);
+  assert.equal(isStartedItem({ stage: "pr_open" }), false);
+  assert.equal(isStartedItem(null), false);
+});

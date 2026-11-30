@@ -3,9 +3,19 @@ import path from "node:path";
 import { runCmd } from "./exec.mjs";
 import { gitAuthArgs } from "./worktree.mjs";
 
-export const THREAT_MODEL_JSON_PATH = "architecture/threat-model/threats.json";
-export const THREAT_MODEL_MD_PATH = "architecture/threat-model/REGISTER.md";
-const ALLOWED_CONFLICT_FILES = new Set([THREAT_MODEL_JSON_PATH, THREAT_MODEL_MD_PATH]);
+// VerifyX moved its threat model from architecture/threat-model/ to docs/security/threat-model/ on 30 Nov. The
+// merger only knew the old place, so after the move every pull request that adds a threat entry conflicted on it,
+// nothing resolved it, and five reviewed pull requests were closed and rebuilt within half an hour.
+export const THREAT_MODEL_DIRS = ["docs/security/threat-model", "architecture/threat-model"];
+export const THREAT_MODEL_JSON_PATH = `${THREAT_MODEL_DIRS[0]}/threats.json`;
+export const THREAT_MODEL_MD_PATH = `${THREAT_MODEL_DIRS[0]}/REGISTER.md`;
+const ALLOWED_CONFLICT_FILES = new Set(THREAT_MODEL_DIRS.flatMap((d) => [`${d}/threats.json`, `${d}/REGISTER.md`]));
+
+/** Where this checkout keeps its threat model (the first location that exists), as repository paths. */
+export function threatModelPaths(worktreePath) {
+  const dir = THREAT_MODEL_DIRS.find((d) => fs.existsSync(path.join(worktreePath, d, "threats.json"))) || THREAT_MODEL_DIRS[0];
+  return { dir, json: `${dir}/threats.json`, md: `${dir}/REGISTER.md` };
+}
 
 function stableJson(value) {
   return JSON.stringify(value);
@@ -231,6 +241,7 @@ export async function tryResolveThreatModelConflict({
   logger,
   generatedFiles = [],
 }) {
+  const { json: TM_JSON, md: TM_MD } = threatModelPaths(worktreePath);
   const fetchRes = await runCmd(
     "git",
     [...gitAuthArgs(), "fetch", "origin", `+refs/heads/${baseBranch}:refs/remotes/origin/${baseBranch}`],
@@ -311,11 +322,11 @@ export async function tryResolveThreatModelConflict({
 
   try {
     let stats = null;
-    if (conflictedFiles.includes(THREAT_MODEL_JSON_PATH)) {
+    if (conflictedFiles.includes(TM_JSON)) {
       const [s1, s2, s3] = await Promise.all([
-        runCmd("git", ["show", `:1:${THREAT_MODEL_JSON_PATH}`], { cwd: worktreePath }),
-        runCmd("git", ["show", `:2:${THREAT_MODEL_JSON_PATH}`], { cwd: worktreePath }),
-        runCmd("git", ["show", `:3:${THREAT_MODEL_JSON_PATH}`], { cwd: worktreePath }),
+        runCmd("git", ["show", `:1:${TM_JSON}`], { cwd: worktreePath }),
+        runCmd("git", ["show", `:2:${TM_JSON}`], { cwd: worktreePath }),
+        runCmd("git", ["show", `:3:${TM_JSON}`], { cwd: worktreePath }),
       ]);
       if (s1.code !== 0 || s2.code !== 0 || s3.code !== 0) {
         await runCmd("git", ["merge", "--abort"], { cwd: worktreePath });
@@ -334,11 +345,11 @@ export async function tryResolveThreatModelConflict({
 
       stats = mergeOut.stats;
       fs.writeFileSync(
-        path.join(worktreePath, THREAT_MODEL_JSON_PATH),
+        path.join(worktreePath, TM_JSON),
         JSON.stringify(mergeOut.merged, null, 2) + "\n",
         "utf8"
       );
-      await runCmd("git", ["add", THREAT_MODEL_JSON_PATH], { cwd: worktreePath });
+      await runCmd("git", ["add", TM_JSON], { cwd: worktreePath });
     }
 
     // Regenerate REGISTER.md deterministically from merged threats.json
@@ -350,7 +361,7 @@ export async function tryResolveThreatModelConflict({
       await runCmd("git", ["merge", "--abort"], { cwd: worktreePath });
       return { resolved: false, reason: `render_failed:${renderRes.stderr.slice(0, 200)}` };
     }
-    await runCmd("git", ["add", THREAT_MODEL_MD_PATH], { cwd: worktreePath });
+    await runCmd("git", ["add", TM_MD], { cwd: worktreePath });
 
     // Validate threat model integrity before committing
     const checkRes = await runCmd("node", ["scripts/threat-model.mjs", "check"], {

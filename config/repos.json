@@ -125,7 +125,8 @@
         "pnpm-lock.yaml",
         "package.json",
         "SECURITY.md",
-        "architecture/threat-model/"
+        "architecture/threat-model/",
+        "docs/security/threat-model/"
       ],
       "serializePathPrefixes": [
         "migrations/"

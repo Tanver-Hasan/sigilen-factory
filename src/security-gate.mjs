@@ -33,6 +33,7 @@ const SECURITY_SENSITIVE_PREFIXES = [
   "packages/rebac/",
   "migrations/",
   "architecture/threat-model/",
+  "docs/security/threat-model/",
 ];
 
 const SECURITY_SENSITIVE_LABELS = new Set([
