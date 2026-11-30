@@ -59,7 +59,7 @@ export function diagnoseIssue({ item, events = [], live = {}, drivers = {}, grou
 
   if (DONE.has(stage)) return out("done", stage === "deployed" ? "Deployed and verified." : `Finished (${stage.replace(/_/g, " ")}).`);
   // Paused by the owner: nothing that needs an agent moves, and that is intended.
-  if (paused && (CODING.has(stage) || PR.has(stage) || ["queued", "approved", "paused_rate_limit"].includes(stage))) {
+  if (paused && !item?.deferred && (CODING.has(stage) || PR.has(stage) || ["queued", "approved", "paused_rate_limit"].includes(stage))) {
     return out("waiting", `Paused by you${CODING.has(stage) ? `: its work is saved (it was at ${stage.replace(/_/g, " ")})` : ""}.`, "you to resume work", "Continues from where it stopped when you resume.");
   }
 

@@ -38,7 +38,7 @@ export async function saveWorkInProgress({ items, worktreeFor, exists, save, rec
     }
     const r = await save({ worktreePath, issueNumber: it.issueNumber }).catch((err) => ({ saved: false, error: String(err?.message || err) }));
     if (r?.saved) record(it, { checkpointSha: r.sha, checkpointAt: now(), checkpointOnGithub: Boolean(r.pushed) });
-    out.push({ issue: it.issueNumber, saved: Boolean(r?.saved), onGithub: Boolean(r?.pushed), why: r?.saved ? "" : r?.reason || r?.error || r?.blocked || "nothing to save" });
+    out.push({ issue: it.issueNumber, saved: Boolean(r?.saved), onGithub: Boolean(r?.pushed), why: r?.saved ? (r.pushed ? "" : `saved on this machine only (${r.blocked ? `not pushed: ${r.blocked}` : "the push to GitHub failed"})`) : r?.reason || r?.error || r?.blocked || "nothing to save" });
   }
   return out;
 }
