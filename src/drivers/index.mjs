@@ -1,3 +1,4 @@
+import { isPaused, pausedError } from "../pause.mjs";
 import { saveAgentOutput } from "../logger.mjs";
 import { extractPapercuts, recordPapercuts } from "../papercuts.mjs";
 import { runCmd as runGitCmd } from "../exec.mjs";
@@ -389,6 +390,9 @@ async function invokeAgentInner(params) {
     signal = null,
     resumeSessionId = null,
   } = params;
+  // Paused by the owner: no agent starts for pipeline work (a chat with the planner has no issue and still runs).
+  const pauseApplies = logger?.fields?.issue !== undefined && logger?.fields?.issue !== null;
+  if (pauseApplies && isPaused(config?.runtime?.stateFile)) throw pausedError();
   const isVerifier = role === "verifier";
   const primary = isVerifier ? config.runtime.verifierDriver : config.runtime.implementerDriver;
   const failover = isVerifier
@@ -740,6 +744,12 @@ async function invokeAgentInner(params) {
     // The factory is shutting down and has removed (or is removing) the worker container: exit 137 or 143 here says
     // nothing about the CLI or the issue. Stop at once, without trying the next CLI and without any cooldown. Each
     // redeploy used to turn this into "Every implementer CLI failed (exit 137)" and block the issue.
+    // The same for a pause: its container was stopped on purpose. The throw unwinds whatever loop called this
+    // (fixer rounds, review cycles) without counting anything against the issue or the CLI.
+    if (pauseApplies && result.code !== 0 && isPaused(config?.runtime?.stateFile)) {
+      logger?.info?.("agent_stopped_by_pause", { driver: driverName, role, code: result.code });
+      throw pausedError();
+    }
     if (factoryStopping && result.code !== 0) {
       logger?.info?.("agent_interrupted_by_shutdown", { driver: driverName, role, code: result.code });
       return { ok: false, rateLimited: false, interrupted: true, ...lastResult };

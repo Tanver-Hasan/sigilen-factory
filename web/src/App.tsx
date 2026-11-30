@@ -8,6 +8,7 @@ import { DecisionBar, type LinkedIssue } from "./components/DecisionBar";
 import { BlockedView } from "./components/BlockedView";
 import { PipelineHealth } from "./components/PipelineHealth";
 import { ResearchQueue } from "./components/ResearchQueue";
+import { PauseControl } from "./components/PauseControl";
 import { InboxView } from "./components/InboxView";
 import { RulesView } from "./components/RulesView";
 import { EvalQualityPanel } from "./components/EvalQualityPanel";
@@ -1501,6 +1502,7 @@ export function App() {
                 <option value="devin">Provider: Devin</option>
               </select>
 
+              <PauseControl flash={flash} />
               <button
                 type="button"
                 onClick={handleShepherd}

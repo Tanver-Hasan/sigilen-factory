@@ -7,6 +7,7 @@ import path from "node:path";
 
 export const SWITCHES = {
   claims: "Start new work (claim queued issues)",
+  work: "Agents working (off = all work is paused and saved; nothing runs until it is resumed)",
   coordinator: "Coordinator runs (dependencies, prerequisites, duplicates, splits)",
   decisions: "Read the owner's decisions on waiting issues",
   triage: "Backlog triage (propose issues ready to queue)",

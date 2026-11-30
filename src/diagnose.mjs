@@ -18,13 +18,13 @@ const clip = (s, n = 220) => String(s || "").replace(/\s+/g, " ").trim().slice(0
 /**
  * @param {{ item: any, events?: any[], live?: { pipeline?: any, workers?: any[] }, drivers?: Record<string, { until?: string, reason?: string }>,
  *           groundwork?: { roots?: number[], rootStatus?: Record<string, string>, holdsUp?: number[] }, slots?: { used: number, max: number },
- *           claimsOn?: boolean, quietMin?: number, now?: number, researchPending?: string | null }} input
+ *           claimsOn?: boolean, quietMin?: number, now?: number, researchPending?: string | null, paused?: boolean }} input
  *   `events`: the issue's event log, in any order (state.listEvents returns it oldest first; it is sorted here).
  * @returns {{ issue: number, title: string, stage: string, state: "running" | "waiting" | "stuck" | "blocked" | "needs_owner" | "done",
  *             headline: string, waitingFor: string | null, next: string | null, lastActivityAt: string | null, idleMin: number | null,
  *             lastProblem: { at: string, event: string, detail: string } | null, facts: string[], severity: number }}
  */
-export function diagnoseIssue({ item, events = [], live = {}, drivers = {}, groundwork = {}, slots = null, claimsOn = true, quietMin = 20, now = Date.now(), researchPending = null }) {
+export function diagnoseIssue({ item, events = [], live = {}, drivers = {}, groundwork = {}, slots = null, claimsOn = true, quietMin = 20, now = Date.now(), researchPending = null, paused = false }) {
   const stage = String(item?.stage || "unknown");
   const facts = [];
   // Newest first, whatever order the caller had: "the last problem" must be the latest one, not the first ever.
@@ -58,6 +58,10 @@ export function diagnoseIssue({ item, events = [], live = {}, drivers = {}, grou
   if (item?.unblock?.action) facts.push(`research agent: ${item.unblock.action}${item.unblock.rootCause ? ` (${clip(item.unblock.rootCause, 140)})` : ""}`);
 
   if (DONE.has(stage)) return out("done", stage === "deployed" ? "Deployed and verified." : `Finished (${stage.replace(/_/g, " ")}).`);
+  // Paused by the owner: nothing that needs an agent moves, and that is intended.
+  if (paused && (CODING.has(stage) || PR.has(stage) || ["queued", "approved", "paused_rate_limit"].includes(stage))) {
+    return out("waiting", `Paused by you${CODING.has(stage) ? `: its work is saved (it was at ${stage.replace(/_/g, " ")})` : ""}.`, "you to resume work", "Continues from where it stopped when you resume.");
+  }
 
   const working = (live.workers || []).length > 0;
   if (live.pipeline || working) {

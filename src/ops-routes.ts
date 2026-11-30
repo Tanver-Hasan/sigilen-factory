@@ -13,6 +13,7 @@ import { closeIssue, closePullRequest, commentOnIssue, editIssueLabels, fetchIss
 import { reconcileAll } from "./reconcile.mjs";
 import { groundworkPlan } from "./groundwork.mjs";
 import { buildResearchQueue, researchState } from "./research-queue.mjs";
+import { isPaused } from "./pause.mjs";
 import { researchInFlight } from "./unblock-research.mjs";
 import { researchBudgetStatus } from "./project-knowledge.mjs";
 import { diagnoseIssue, summarizeHealth } from "./diagnose.mjs";
@@ -365,6 +366,7 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
         slots,
         claimsOn: isOn(config.runtime.stateFile, "claims"),
         researchPending: researchState(item, { running: researchInFlight() }),
+        paused: isPaused(config.runtime.stateFile),
       });
     return { repoFull, state, one, slots };
   }

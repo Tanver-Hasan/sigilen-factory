@@ -1,3 +1,4 @@
+import { isPaused } from "./pause.mjs";
 import { writeJsonAtomic } from "./atomic-file.mjs";
 import path from "node:path";
 import fs from "node:fs";
@@ -143,6 +144,9 @@ async function _runIssuePipelineStep(input, { stopAfter = null, startCycle = 1 }
   } catch {}
   if (attempt > 1) await withStore((s) => s.upsertItem(input.repo, input.issue, { interruptedAt: new Date().toISOString() }));
   const { config, repoConfig } = contextFor(input.repo);
+  // Paused by the owner: the step ends at once and the run with it; the issue keeps its stage and its saved work,
+  // and is picked up again in the normal order when work is resumed.
+  if (isPaused(config.runtime.stateFile)) return { status: "paused", issue: input.issue };
   Object.assign(config.runtime, input.runtime || {});
   const { fetchSingleIssue } = await import("./github.mjs");
   const { processSingleIssue } = await import("./orchestrator.mjs");
@@ -257,6 +261,7 @@ export async function pilotPrOnce(input) {
 }
 async function _pilotPrOnce(input) {
   const { config, repoConfig } = contextFor(input.repo);
+  if (isPaused(config.runtime.stateFile)) return "open";
   const { shepherdOpenPrs } = await import("./shepherd.mjs");
   const { fetchPrDetails } = await import("./github.mjs");
   const { createLogger } = await import("./logger.mjs");

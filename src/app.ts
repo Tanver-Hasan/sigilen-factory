@@ -66,6 +66,7 @@ import { isOn, setSwitch } from "./switches.mjs";
 import { startAppIdentity } from "./github-app.mjs";
 import { bootDurable, durableAfterMergeRunStatus, durableEnabled, durableIssueRunStatus, durablePrPilotRunStatus, ensureAfterMergeWorkflow, ensureDecisionWorkflow, ensurePrPilotWorkflow, mountDurableAdminRoutes, mountDurableRoutes, resolveDecision, runIssueDurably, startDurableSelfTest, wakeDurableFromWebhook } from "./durable.ts";
 import { durableWanted } from "./durable-flag.mjs";
+import { isPaused, saveWorkInProgress, setPaused } from "./pause.mjs";
 import { setDurableIssueRunner } from "./orchestrator.mjs";
 import { durablyOwnedItems, mergedAwaitingFollowUp, openPrsAwaitingPilot, ownerRunIsGone, selfTestStatus, waitingForOwner } from "./durable-steps.mjs";
 import { findStuckItems } from "./stuck.mjs";
@@ -581,6 +582,7 @@ function scheduleRateLimitSlotRefill(state: StateStore, config: ReturnType<typeo
 }
 
 function scheduleImmediateSlotRefill(reason: string, { force = false }: { force?: boolean } = {}) {
+  if (isPaused(loadConfig().runtime.stateFile)) return;
   // `force`: an explicit owner signal (an issue labeled factory:queued) starts work even when the cron is off.
   if (shuttingDown || (!force && process.env.FACTORY_CRON_ENABLED !== "true")) return;
   if (slotRefillTimer) return;
@@ -3414,6 +3416,47 @@ app.post("/api/drain", (c) => {
   return c.json({ draining: true, activeAgents: drainNow() });
 });
 
+// Pause: the owner stops all agent work and keeps it; the server stays up. Resume continues every issue from its
+// saved work. The order matters: work is switched off first (so nothing new starts and a stopped agent is read as
+// "paused", not as a failure), then the worker containers are stopped, then every worktree is saved.
+let pauseInfo: { at: string; saved: Array<Record<string, unknown>>; stopped: number } | null = null;
+app.get("/api/pause", (c) => {
+  const config = loadConfig();
+  const paused = isPaused(config.runtime.stateFile);
+  return c.json({ paused, ...(paused && pauseInfo ? pauseInfo : {}), running: drainNow() });
+});
+app.post("/api/pause", async (c) => {
+  const config = loadConfig();
+  const state = getSharedStateStore();
+  setPaused(config.runtime.stateFile, true);
+  logger.warn("factory_paused_by_owner", { running: drainNow() });
+  const stopped = config.runtime.executionMode === "docker" ? await cleanupOrphanWorkerContainers(logger).catch(() => 0) : 0;
+  // A moment for the stopped runs to unwind before their worktrees are read.
+  await new Promise((r) => setTimeout(r, 1500));
+  const saved = await saveWorkInProgress({
+    items: state.listItems?.() || [],
+    worktreeFor: (it: Record<string, any>) => path.join(config.runtime.worktreesDir, `${getRepoConfig(config, String(it.repo).split("/").pop()).name}-issue-${it.issueNumber}`),
+    exists: (dir: string) => fs.existsSync(dir),
+    save: saveCheckpoint,
+    record: (it: Record<string, any>, patch: Record<string, unknown>) => state.upsertItem(it.repo, it.issueNumber, patch),
+  });
+  pauseInfo = { at: new Date().toISOString(), saved, stopped: Number(stopped) || 0 };
+  invalidateInboxRef();
+  logger.warn("factory_paused_work_saved", { stopped: pauseInfo.stopped, issues: saved.map((s) => s.issue), saved: saved.filter((s) => s.saved).length });
+  return c.json({ paused: true, ...pauseInfo });
+});
+app.post("/api/resume-work", (c) => {
+  const config = loadConfig();
+  setPaused(config.runtime.stateFile, false);
+  setSwitch(config.runtime.stateFile, "claims", true);
+  pauseInfo = null;
+  logger.warn("factory_resumed_by_owner", {});
+  const repo = getFocusTarget().repo;
+  requestShepherd(repo, "resumed_by_owner");
+  scheduleImmediateSlotRefill("resumed_by_owner", { force: true });
+  return c.json({ paused: false });
+});
+
 // Flue's server entry has its own SIGTERM handler that exits as soon as Flue has stopped. Any exit during shutdown
 // waits for the factory's own shutdown work (checkpointing active agents) first, so redeploys never lose agent work.
 const realExit = process.exit.bind(process);
@@ -3540,6 +3583,10 @@ if (process.env.FACTORY_AUTO_PROBE !== "false") {
             const epic = await fetchEpicWithSubIssues(fr.owner, fr.name, Number(focus.epic)).catch(() => null);
             const subs = (epic as { subIssues?: Array<{ number: number }> } | null)?.subIssues;
             if (Array.isArray(subs)) focusNumbers = new Set(subs.map((s) => Number(s.number)));
+          }
+          if (isPaused(config.runtime.stateFile)) {
+            logger.info("boot_resume_skipped_paused", {});
+            return;
           }
           const interrupted = selectBootResumeItems(focusNumbers ? resumable.filter((it: Record<string, any>) => focusNumbers!.has(Number(it.issueNumber))) : resumable, freeSlots);
 

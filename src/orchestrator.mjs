@@ -1,3 +1,4 @@
+import { isPaused } from "./pause.mjs";
 import { bestImplementerForPackages, classifyBlock } from "./evals.mjs";
 import os from "node:os";
 import { ensureWarmWorktrees } from "./worktree.mjs";
@@ -2134,6 +2135,11 @@ export async function runFactoryPass({
       ).getEvalSummary().byModel
     : null;
 
+  // Paused by the owner: no pass does anything until work is resumed.
+  if (isPaused(config?.runtime?.stateFile)) {
+    logger?.info?.("factory_paused_pass_skipped", {});
+    return { shepherdOutcomes: [], results: [], hitRateLimit: false, paused: true };
+  }
   // Direct owner-triggered resume/approval for a specific issue runs immediately without waiting on unrelated PR deploys
   if (Number.isInteger(targetIssueNumber) && targetIssueNumber > 0) {
     const issue = await fetchSingleIssue(repoConfig.owner, repoConfig.name, targetIssueNumber);
@@ -2936,7 +2942,7 @@ function resetHealed(state, repoFull, it) {
 }
 
 // Errors that say nothing about the issue: the process is being stopped, or the network blinked.
-const NOT_THE_ISSUES_FAULT = /abort|SIGTERM|SIGKILL|shutting down|interrupted|exit(?:ed with)? (?:code )?(?:137|143)\b|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up|fetch failed|rate limit/i;
+const NOT_THE_ISSUES_FAULT = /abort|SIGTERM|SIGKILL|shutting down|interrupted|paused by the owner|exit(?:ed with)? (?:code )?(?:137|143)\b|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up|fetch failed|rate limit/i;
 
 /**
  * A pipeline that throws (a worktree that cannot be added, a rejected push) leaves the issue in a resumable stage,

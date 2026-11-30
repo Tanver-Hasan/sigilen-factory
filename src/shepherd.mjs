@@ -1,3 +1,4 @@
+import { isPaused } from "./pause.mjs";
 import { writeJsonAtomic } from "./atomic-file.mjs";
 import { failureContext } from "./failure-context.mjs";
 import { durableReady } from "./durable-flag.mjs";
@@ -442,7 +443,7 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
   const lessonsStore = config?.runtime?.stateFile
     ? new LessonsAndEvalsStore(path.join(path.dirname(config.runtime.stateFile), "lessons.json"))
     : null;
-  let openPrs = await listOpenFactoryPrs(repoConfig.owner, repoConfig.name);
+  let openPrs = isPaused(config?.runtime?.stateFile) ? [] : await listOpenFactoryPrs(repoConfig.owner, repoConfig.name);
   // A durable PR Pilot run owns its PR: it calls this for that PR only (onlyPrs), and the regular pass skips it.
   if (onlyPrs) openPrs = openPrs.filter((p) => onlyPrs.has(p.number));
   else if (durableReady()) {
