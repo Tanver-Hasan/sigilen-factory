@@ -1,3 +1,4 @@
+import { CRITERIA_FILE, criteriaFromBrief, criteriaGap, mergeStatuses, readBackCriteria } from "./criteria.mjs";
 import { captureUiScreenshots, screenshotsSection } from "./ui-screenshots.mjs";
 import { appCheckSection, runAppCheck } from "./app-check.mjs";
 import { holdoutSection, runHoldoutScenarios } from "./holdout.mjs";
@@ -797,8 +798,12 @@ export function previousReviewSection(verdict) {
  * @param {Parameters<typeof runGateBInner>[0]} args
  */
 export async function runGateB(args) {
+  // Criteria gate: read the worktree's criteria statuses back into state, and do not spend a review while a criterion
+  // lacks passing evidence (the fixer gets the list instead).
+  const gate = criteriaGateFor(args);
+  if (gate) return gate;
   let res = await runGateBInner(args);
-  if (!res || res.passed || !res.verdict || ["security-gate", "wiring-check", "ui-coverage", "tests-first"].includes(res.driver)) return res;
+  if (!res || res.passed || !res.verdict || ["security-gate", "wiring-check", "ui-coverage", "tests-first", "criteria-gate"].includes(res.driver)) return res;
   const filtered = dropUnfixableFindings({ verdict: res.verdict, isProtected: protectedForIssue(args.repoConfig, args.issue?.labels || []) });
   if (filtered.followUps.length > 0) {
     args.logger?.warn?.("gate_b_unfixable_findings_dropped", { issue: args.issue?.number, files: [...new Set(filtered.followUps.map((f) => f.file))], count: filtered.followUps.length, flippedToPass: filtered.flippedToPass });
@@ -959,6 +964,7 @@ async function runGateBInner({
     SECURITY_REVIEW_GUIDANCE: secReview.promptSection,
     REVIEW_CHECKLIST: reviewChecklist(config, repoConfig),
     PROJECT_RULES: projectRules({ repoConfig, stateFile: config?.runtime?.stateFile, worktreePath }),
+    CRITERIA_STATUS: criteriaStatusSection({ repoConfig, issue, state }),
   });
 
   const repoFull = `${repoConfig?.owner || ""}/${repoConfig?.name || ""}`;
@@ -1432,4 +1438,40 @@ async function validateFindingsWithModel({ config, state, logger, verdict, workt
   const keptSerious = defects.some((d) => ["blocker", "major"].includes(String(d?.severity).toLowerCase()));
   logger?.warn("gate_b_findings_rejected_by_check", { issue: issue.number, rejected: rejected.size, driver: res?.driver });
   return { ...verdict, defects, verdict: criteriaOk && !keptSerious ? "PASS" : verdict.verdict, summary: `${verdict.summary || ""} (${rejected.size} finding(s) rejected by the second-pass check)` };
+}
+
+/** Read back .factory/criteria.json (if the implementer got one) and return a rejection while any criterion lacks passing evidence. */
+export function criteriaGateFor(args) {
+  if (process.env.FACTORY_CRITERIA_STATUS === "false" || !args?.worktreePath || !args?.repoConfig || !args?.issue?.number || !args?.state?.getItem) return null;
+  if (!fs.existsSync(path.join(args.worktreePath, CRITERIA_FILE))) return null;
+  const repoFull = `${args.repoConfig.owner}/${args.repoConfig.name}`;
+  const item = args.state.getItem(repoFull, args.issue.number) || {};
+  const base = mergeStatuses(criteriaFromBrief(item.taskBrief), item.criteriaStatus);
+  if (!base.length) return null;
+  const back = readBackCriteria({ worktreePath: args.worktreePath, criteria: base });
+  args.state.upsertItem?.(repoFull, args.issue.number, { criteriaStatus: back.criteria, progressNotes: back.progress });
+  if (back.tampered) args.logger?.warn?.("criteria_file_tampered", { issue: args.issue.number });
+  const gap = criteriaGap(back.criteria);
+  if (!gap.length) return null;
+  args.logger?.warn?.("gate_b_criteria_gap", { issue: args.issue.number, missing: gap.map((c) => c.id) });
+  return {
+    passed: false,
+    driver: "criteria-gate",
+    verdict: {
+      summary: `${gap.length} acceptance criterion(s) are not marked passing with evidence in ${CRITERIA_FILE}.`,
+      criteria: back.criteria.map((c) => ({ criterion: c.text, passed: c.status === "passing" && Boolean(c.evidence) })),
+      defects: gap.map((c) => ({ severity: "high", file: CRITERIA_FILE, description: `${c.id} "${c.text}" is ${c.status}${c.evidence ? "" : " with no evidence"}. Implement or verify it, then set status passing with the proof (test name, command and result, or file:line).` })),
+    },
+  };
+}
+
+/** What the implementer claims about each criterion (and the agreed plan, when there is one), for Gate B to check. */
+export function criteriaStatusSection(args) {
+  const repoFull = args?.repoConfig ? `${args.repoConfig.owner}/${args.repoConfig.name}` : "";
+  const item = repoFull && args?.issue?.number ? args.state?.getItem?.(repoFull, args.issue.number) || {} : {};
+  const criteria = Array.isArray(item.criteriaStatus) ? item.criteriaStatus : [];
+  const out = [];
+  if (item.sprintContract?.markdown) out.push("### Agreed plan (sprint contract)", String(item.sprintContract.markdown).slice(0, 3000), "");
+  if (criteria.length) out.push("### Implementer's criterion statuses (verify each)", ...criteria.map((c) => `- ${c.id} [${c.status}] ${c.text}${c.evidence ? ` (claimed evidence: ${c.evidence})` : ""}`));
+  return out.join("\n") || "(no criterion statuses recorded)";
 }

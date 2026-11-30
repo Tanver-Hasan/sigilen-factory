@@ -234,7 +234,8 @@
           "match": "\\b(lint|oxlint)\\b",
           "cmd": "pnpm exec vp lint --fix"
         }
-      ]
+      ],
+      "smokeCommand": "pnpm typecheck"
     },
     "verifyx-agentd": {
       "owner": "Tanver-Hasan",

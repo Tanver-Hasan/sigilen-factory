@@ -63,6 +63,20 @@ those `DEFERRED` (not `FAIL`) and say in `evidence` what to measure after deploy
 become a post-deploy check. Never use `DEFERRED` for anything checkable in this repository (code, tests, docs,
 threat model, UI); those are `PASS` or `FAIL`.
 
+## Calibration (how strict to be)
+
+{{CRITERIA_STATUS}}
+
+Assume the change is incomplete until the diff and the tests show otherwise. The implementer's own claims (criterion statuses, the summary, the agreed plan) are leads to check, not evidence.
+
+- **Hard thresholds:** every acceptance criterion passes only with concrete evidence you can point to (file:line in the diff, or a test that would fail without the change). One criterion without evidence fails the review. Any high-severity defect fails it.
+- **Not blocking:** style or naming preferences, refactors outside the issue, and anything you cannot tie to a line in the diff. Mention them as notes at most.
+
+Examples of calibrated verdicts:
+1. Criterion "Tenant A cannot list tenant B's users". The new route reads `env.DB` directly and the only test lists the caller's own users. → **Fail**: high-severity defect at the route's file:line (no tenant scoping), and the criterion fails (no test of the cross-tenant case).
+2. The reviewer would rename a helper and split a long function; the behaviour and tests are correct. → **Pass**: those are notes, not defects.
+3. Criterion "Expired tokens are rejected with 401". A new test sends an expired token and asserts 401, and fails without the change. → **Pass** for that criterion, citing the test name.
+
 ## Required Final Output
 End your response with a single fenced JSON block matching this exact schema (no trailing commentary after it):
 

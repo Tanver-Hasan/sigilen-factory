@@ -1,3 +1,5 @@
+import { negotiateContract } from "./contract.mjs";
+import { criteriaFromBrief, criteriaPromptBlock, materializeCriteria, mergeStatuses } from "./criteria.mjs";
 import { threatModelPaths } from "./threat-model-merge.mjs";
 import { pullRequestState } from "./github.mjs";
 import { brokenWorktrees } from "./self-heal.mjs";
@@ -806,7 +808,7 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
         }).catch((err) => ({ brief: null, error: err instanceof Error ? err.message : String(err) }));
         const tries = (priorState?.taskBriefTries || 0) + 1;
         if (briefed.brief) {
-          const taskBrief = { at: new Date().toISOString(), driver: briefed.driver, model: briefed.model, markdown: briefed.markdown, criteria: briefed.brief.acceptanceCriteria.length, files: briefed.brief.files.length, paths: briefPaths(briefed.brief), verified: briefed.brief.verified || null };
+          const taskBrief = { at: new Date().toISOString(), driver: briefed.driver, model: briefed.model, markdown: briefed.markdown, criteria: briefed.brief.acceptanceCriteria.length, criteriaList: briefed.brief.acceptanceCriteria, files: briefed.brief.files.length, paths: briefPaths(briefed.brief), verified: briefed.brief.verified || null };
           state.upsertItem(repoFull, issue.number, { taskBrief, taskBriefTries: tries });
           issue = withTaskBrief(issue, { taskBrief });
           briefBuilt = true;
@@ -948,12 +950,31 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
         rulesLoaded: countRules(projectRules({ repoConfig, stateFile: config.runtime.stateFile, worktreePath: wt.worktreePath })),
         semgrepRules: semgrepRuleCount(repoConfig),
       });
+      // Criteria status (Anthropic's long-running harness): the brief's criteria go into the worktree with the session
+      // routine; agents flip a criterion to passing only with evidence, and Gate B reads the statuses back.
+      const criteriaNow = mergeStatuses(criteriaFromBrief(state.getItem(repoFull, issue.number)?.taskBrief), state.getItem(repoFull, issue.number)?.criteriaStatus);
+      const criteriaWritten = process.env.FACTORY_CRITERIA_STATUS !== "false" && (await materializeCriteria({ worktreePath: wt.worktreePath, criteria: criteriaNow, progress: state.getItem(repoFull, issue.number)?.progressNotes || "" }).catch(() => false));
+      // Sprint contract (Anthropic's planner/generator/evaluator harness): a plan per criterion, approved by a skeptical
+      // reviewer before any code is written; the implementer and Gate B both work from it.
+      let contract = state.getItem(repoFull, issue.number)?.sprintContract || null;
+      if (!contract && criteriaWritten && process.env.FACTORY_SPRINT_CONTRACT !== "false") {
+        const ask = (role) => async (prompt) => {
+          const r = await invokeAgent({ config, state, logger: log, role, tier: "fast", prompt, readOnly: true, worktreePath: wt.worktreePath, baseRepoPath: wt.basePath, expectJson: true });
+          return r?.ok ? extractFinalJson(r.stdout) : null;
+        };
+        contract = await negotiateContract({ criteria: criteriaNow, issueText: `${issue.title}\n\n${issue.body || ""}`, propose: ask("implementer"), review: ask("verifier"), logger: log }).catch(() => null);
+        if (contract) {
+          state.upsertItem(repoFull, issue.number, { sprintContract: { ...contract, at: new Date().toISOString() } });
+          log.info("sprint_contract_ready", { status: contract.status, items: contract.items.length });
+        }
+      }
+      const criteriaBlock = criteriaWritten ? `${contract?.markdown ? `## Agreed plan (sprint contract)\nBuild to this plan; Gate B checks the change against it.\n${contract.markdown}\n\n` : ""}${criteriaPromptBlock(criteriaNow, repoConfig.smokeCommand || "")}` : "";
       const implPrompt = renderPrompt("implementer", {
         RESEARCH_OWNED: (repoConfig.researchOwnedPaths?.paths || []).join(", ") || "none configured",
         PROJECT_RULES: projectRules({ repoConfig, stateFile: config.runtime.stateFile, worktreePath: wt.worktreePath }),
         REPO_LESSONS: lessonsBlock,
         SEMGREP_RULES: semgrepRuleSummary(repoConfig, { worktreePath: wt.worktreePath, stateFile: config.runtime.stateFile }) || "(no rule checks are configured)",
-        CONTEXT_PACK: contextPack.markdown,
+        CONTEXT_PACK: criteriaBlock ? `${criteriaBlock}\n${contextPack.markdown}` : contextPack.markdown,
         EPIC_CONTEXT: epicContext,
         ISSUE_NUMBER: issue.number,
         ISSUE_TITLE: issue.title,

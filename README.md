@@ -287,6 +287,15 @@ From [Running a Software Factory Efficiently at Uber Scale](https://www.uber.com
 | **Update canary** | After a self-update, the factory is watched for `FACTORY_UPDATE_WATCH_MIN` (120) minutes: health, repeated errors, and `GET /api/metrics/update-canary` (work blocked through the factory's own fault, `FACTORY_UPDATE_CANARY_MAX` = 2). Any of them rolls the update back. |
 | **More CLI capacity** | Codex CLI (`codex login`, ChatGPT) and Gemini CLI (`gemini`, Google account) are in the worker image. Sign in once in `worker-shell`, set `FACTORY_EXTRA_DRIVERS=codex,gemini`, and add them to `FACTORY_IMPLEMENTER_FAILOVER` / `FACTORY_VERIFIER_FAILOVER`. |
 
+## Harness practices from Anthropic (contract, criteria status, session routine, calibrated review)
+
+| Practice | What the factory does |
+|---|---|
+| **Sprint contract** | Before any code, a read-only run proposes per acceptance criterion what will change and how it will be proved; a skeptical reviewer (fast tier) approves or objects once, and the plan is revised. The implementer and Gate B both get the agreed plan. `FACTORY_SPRINT_CONTRACT=false` turns it off. |
+| **Criteria status** | The brief's criteria go to `.factory/criteria.json` in the worktree (git-excluded, never pushed). Agents set a criterion to `passing` only with evidence; criterion text cannot be changed. Before Gate B the statuses are read back into state, and Gate B does not run while any criterion lacks passing evidence (`criteria-gate`). `FACTORY_CRITERIA_STATUS=false` turns it off. |
+| **Session routine** | Each implementer session starts by reading the criteria, `.factory/progress.md` and `git log`, and running the repo's smoke check (`smokeCommand` in its config); it ends by updating statuses and appending to the progress note, which carries to the next session. |
+| **Calibrated Gate B** | The verifier assumes the change is incomplete until the diff and tests show otherwise, applies hard per-criterion thresholds, gets worked examples of correct and false-alarm verdicts, and checks the implementer's criterion claims and the agreed plan. |
+
 ## Logs and debugging
 
 Everything needed to find and fix a factory bug is kept on the state volume, so it survives restarts and rebuilds:
