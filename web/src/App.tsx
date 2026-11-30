@@ -506,6 +506,13 @@ export function App() {
       window.clearTimeout(clear);
     };
   }, [view, focusIssue]);
+  // "Open in Needs you" from Build: the card opens on arrival; the highlight goes after a while so a later visit
+  // to Needs you does not open that card again.
+  useEffect(() => {
+    if (view !== "inbox" || !focusIssue) return;
+    const clear = window.setTimeout(() => setFocusIssue(null), 10_000);
+    return () => window.clearTimeout(clear);
+  }, [view, focusIssue]);
   const [plannerThreads, setPlannerThreads] = useState<
     Array<{ id: string; title: string; updatedAt: string; messages: number; hasDraft: boolean; published: boolean; active: boolean }>
   >([]);
@@ -2371,6 +2378,30 @@ export function App() {
                       const showReason =
                         Boolean(it.reason) &&
                         (needsAction || it.stage === "queued" || String(it.stage).startsWith("waiting"));
+                      // Waiting on the owner: no details or buttons here, one link to Needs you, where it is handled.
+                      if (needsAction && !it.deferred) {
+                        return (
+                          <li
+                            key={`${it.repo}#${it.issueNumber}`}
+                            id={`tracked-${it.issueNumber}`}
+                            className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/25 bg-amber-500/[0.05] px-4 py-3 ${focusIssue === it.issueNumber ? "ring-2 ring-amber-400/80" : ""}`}
+                          >
+                            <span className="min-w-0 text-sm font-semibold text-white">
+                              <span className="font-mono text-slate-400">#{it.issueNumber}</span> {it.title}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setFocusIssue(it.issueNumber);
+                                changeView("inbox");
+                              }}
+                              className="inline-flex shrink-0 items-center gap-1 text-xs font-semibold text-amber-200 hover:text-amber-100 hover:underline"
+                            >
+                              Open in Needs you →
+                            </button>
+                          </li>
+                        );
+                      }
                       return (
                         <li
                           key={`${it.repo}#${it.issueNumber}`}
@@ -4026,6 +4057,7 @@ export function App() {
           {view === "inbox" && (
             <InboxView
               repoFull={repoFull}
+              focusIssue={focusIssue}
               onOpen={(v, issue) => {
                 if (issue) setFocusIssue(issue);
                 changeView(v);

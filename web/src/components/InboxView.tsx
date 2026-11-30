@@ -41,7 +41,9 @@ export function InboxView({
   onOpen,
   onDiscuss,
   flash,
+  focusIssue = null,
 }: {
+  focusIssue?: number | null;
   repoFull: string;
   onOpen: (view: "backlog" | "rules", issue?: number) => void;
   onDiscuss: (issue: number) => void;
@@ -104,6 +106,11 @@ export function InboxView({
   const entries = data?.entries ?? [];
   const byGroup = (id: GroupId) => entries.filter((e) => groupOf(e.kind) === id);
   const oldest = Math.max(0, ...entries.map((e) => e.ageDays ?? 0));
+  // Sent here for one issue: show every group so its card is not hidden by a filter.
+  useEffect(() => {
+    if (focusIssue) setFilter("all");
+  }, [focusIssue]);
+  const focusMissing = Boolean(focusIssue && data && !entries.some((e) => e.issue === focusIssue));
   const visibleGroups = GROUPS.filter((g) => (filter === "all" || filter === g.id) && byGroup(g.id).length > 0);
 
   return (
@@ -139,6 +146,11 @@ export function InboxView({
         </div>
       )}
 
+      {focusMissing && (
+        <p className="mt-3 rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2 text-[12px] text-slate-300">
+          #{focusIssue} is not waiting on you any more: the factory or the research agent is handling it.
+        </p>
+      )}
       {error && <p className="mt-3 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[12px] text-rose-200">Could not load: {error}</p>}
       {!data && !error && <p className="mt-4 text-[12px] text-slate-400">Loading…</p>}
       {data && data.total === 0 && (
@@ -209,6 +221,7 @@ export function InboxView({
                 e.issue && g.id !== "factory" ? (
                   <InboxCard
                     key={`${e.kind}-${e.issue}`}
+                    focused={focusIssue === e.issue}
                     entry={{ ...e, issue: e.issue }}
                     repoFull={repoFull}
                     selected={selected.has(e.issue)}

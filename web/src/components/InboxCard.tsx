@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { Timeline } from "./Timeline";
 
 export interface InboxCardEntry {
@@ -103,7 +103,9 @@ export function InboxCard({
   onDone,
   onDiscuss,
   onShowCard,
+  focused = false,
 }: {
+  focused?: boolean;
   entry: InboxCardEntry;
   repoFull: string;
   selected: boolean;
@@ -124,6 +126,13 @@ export function InboxCard({
   const [confirmClose, setConfirmClose] = useState(false);
   const [showBody, setShowBody] = useState(false);
 
+  // Arrived here from another page for this issue: open it, load its context, and bring it into view.
+  useEffect(() => {
+    if (!focused) return;
+    if (!open) toggle();
+    document.getElementById(`inbox-${entry.issue}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focused]);
   const toggle = () => {
     const next = !open;
     setOpen(next);
@@ -181,7 +190,7 @@ export function InboxCard({
 
   const isReady = entry.kind === "ready";
   return (
-    <li className={`rounded-xl border border-l-2 bg-white/[0.02] text-[12px] transition-colors ${KIND_TONE[entry.kind] || ""} ${open ? "border-y-blue-500/30 border-r-blue-500/30" : "border-y-white/[0.07] border-r-white/[0.07]"}`}>
+    <li id={`inbox-${entry.issue}`} className={`scroll-mt-24 rounded-xl border border-l-2 bg-white/[0.02] text-[12px] transition-colors ${KIND_TONE[entry.kind] || ""} ${open ? "border-y-blue-500/30 border-r-blue-500/30" : "border-y-white/[0.07] border-r-white/[0.07]"} ${focused ? "ring-2 ring-amber-400/80" : ""}`}>
       <div className="flex items-start gap-2.5 px-3 py-2.5">
         <input type="checkbox" aria-label={`Select #${entry.issue}`} checked={selected} onChange={onToggleSelect} className="mt-1 h-4 w-4 shrink-0 accent-blue-500" />
         <div className="min-w-0 flex-1">
