@@ -393,3 +393,12 @@ test("Devin's analysis comments do not hold a pull request; bug and security com
     delete process.env.FACTORY_DEVIN_ANALYSIS_BLOCKS;
   }
 });
+
+test("a date in a branch name is not an issue number", async () => {
+  const { parseIssueNumberFromPr } = await import("../src/shepherd.mjs");
+  assert.equal(parseIssueNumberFromPr("factory/issue-1092-org-organization"), 1092);
+  assert.equal(parseIssueNumberFromPr("fix/1208-deploy"), 1208);
+  assert.equal(parseIssueNumberFromPr("docs/threat-model-refresh-2026-11-30", "Refresh the threat model register (2026-11-30)"), null);
+  assert.equal(parseIssueNumberFromPr("docs/threat-model-refresh-2026-11-30", "Refresh for #1290"), 1290);
+  assert.equal(parseIssueNumberFromPr("feat/wildcard-default", ""), null);
+});

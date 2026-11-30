@@ -67,8 +67,11 @@ import {
   removeIssueWorktree,
 } from "./worktree.mjs";
 
-function parseIssueNumberFromPr(branch, title = "") {
-  const branchMatch = String(branch || "").match(/(?:issue-|\/|-)(\d+)(?:$|-)/);
+export function parseIssueNumberFromPr(branch, title = "") {
+  // "factory/issue-1092-..." or "fix/1092-..."; never the year of a date ("docs/threat-model-refresh-2026-11-30"
+  // was read as issue #2026, and PR Pilot ran a fixer on that pull request).
+  const b = String(branch || "");
+  const branchMatch = b.match(/issue-(\d+)(?:$|-)/) || b.match(/\/(\d+)(?:$|-(?!\d{2}-\d{2}(?:$|\D)))/);
   if (branchMatch) return Number.parseInt(branchMatch[1], 10);
   const titleMatch = String(title || "").match(/#(\d+)/);
   return titleMatch ? Number.parseInt(titleMatch[1], 10) : null;
@@ -699,6 +702,15 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
       actionableComments: actionableComments.length,
     });
 
+    // The factory pushes only to its own branches (assertPushableBranch). A pull request on any other branch (opened
+    // by a person or by Devin) is left to its author: running a fixer on it ended in "Refusing to push", which
+    // failed the whole PR Pilot pass, so the other pull requests in it were not looked at.
+    const prefix = process.env.FACTORY_BRANCH_PREFIX || "factory/";
+    if (!String(pr.headRefName || "").startsWith(prefix) && (ci.state === "FAILURE" || totalUnresolvedFeedback > 0 || pr.mergeable === "CONFLICTING")) {
+      outcomes.push({ pr: pr.number, issue: issueNumber, action: "not_factory_branch" });
+      continue;
+    }
+
     // 0. Zero-token deterministic auto-resolver for threat-model conflicts
     if (pr.mergeable === "CONFLICTING" && pr.headRefName) {
       const wt = await createIssueWorktree({
@@ -802,7 +814,9 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
       // Only failed attempts at the conflict count. A review fix the gates rejected says nothing about the conflict:
       // PR #1437 (1,700 reviewed lines) was closed and rebuilt after one such rejection.
       const failedAttempts = saved?.conflictAttempts ?? 0;
-      if (conflicted && (saved?.retriedByOwner || failedAttempts >= rebuildAfter || retries > config.budgets.maxFixRetries)) {
+      // An owner's retry no longer rebuilds a conflicting pull request at once: the conflict is patched first, like
+      // any other. A retry of #1155 closed its reviewed pull request #1335 and started it over.
+      if (conflicted && (failedAttempts >= rebuildAfter || retries > config.budgets.maxFixRetries)) {
         await rebuildPrOnFreshMain({ config, repoConfig, state, repoFull, issueNumber, pr, logger: prLogger });
         outcomes.push({ pr: pr.number, issue: issueNumber, action: "rebuilt_on_main" });
         continue;

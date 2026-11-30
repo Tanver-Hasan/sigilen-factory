@@ -74,7 +74,7 @@ test("a PR whose only problem is merge conflicts is rebuilt on the latest main a
   }
 });
 
-test("a retried PR that conflicts and also fails CI is rebuilt on main instead of patched again", async () => {
+test("a PR that conflicts and also fails CI is rebuilt on main once patching the conflict has failed twice, retried or not", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vf-rebuild2-"));
   const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, stdio: "pipe" }).toString();
   git(tmp, "init", "-q", "--bare", "-b", "main", "origin.git");
@@ -103,7 +103,7 @@ test("a retried PR that conflicts and also fails CI is rebuilt on main instead o
   });
   const state = new StateStore(path.join(tmp, "state.json"));
   try {
-    state.upsertItem("o/r", 301, { repo: "o/r", stage: "pr_open", prNumber: 31, retriedByOwner: true, shepherdRetries: 0, verifierPassed: true, branch: "factory/issue-301-x", changedFiles: ["src/a.ts"], labels: [], devinReview: { headOid: "sha31", cleared: true } });
+    state.upsertItem("o/r", 301, { repo: "o/r", stage: "pr_open", prNumber: 31, retriedByOwner: true, conflictAttempts: 2, shepherdRetries: 0, verifierPassed: true, branch: "factory/issue-301-x", changedFiles: ["src/a.ts"], labels: [], devinReview: { headOid: "sha31", cleared: true } });
     const outcomes = await shepherdOpenPrs({
       config: { labels: { queued: "factory:queued", inProgress: "factory:in-progress", readyForReview: "factory:ready-for-review", blocked: "factory:blocked", needsApproval: "needs-owner-approval" }, mergePolicy: { mode: "manual" }, budgets: { maxFixRetries: 3 }, runtime: { stateFile: path.join(tmp, "state.json"), reposDir: tmp, worktreesDir: path.join(tmp, "wt") } },
       repoConfig: { owner: "o", name: "r", defaultBranch: "main", requiredCiChecks: ["Verify / Checks"] },
