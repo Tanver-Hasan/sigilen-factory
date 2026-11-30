@@ -1354,6 +1354,8 @@ async function submitOwnerApproval({
   state.upsertItem(repoFull, issueNumber, {
     stage: prevItem?.prNumber ? "pr_open" : "approved",
     shepherdRetries: 0,
+    // The owner's retry gives the PR fixer a fresh daily budget.
+    prFixRuns: [],
     // A retried PR that still conflicts is rebuilt on the latest main rather than patched again.
     retriedByOwner: Boolean(prevItem?.prNumber),
     // The owner decided: the repeat-failure stop and its history start over.
