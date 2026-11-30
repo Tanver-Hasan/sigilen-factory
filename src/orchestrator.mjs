@@ -3278,7 +3278,7 @@ export function pickNextClaim({ interrupted = [], eligible = [], groundworkEligi
   const byNumber = new Map(items.map((it) => [it.issueNumber, it]));
   const workDone = (i) => {
     const it = byNumber.get(i.number);
-    return !it || it.stage !== "approved" || Boolean(it.checkpointSha || it.implCompleted || Number(it.linesChanged) > 0 || it.draftPr);
+    return !it || it.stage !== "approved" || Boolean(it.checkpointSha || it.implCompleted || Number(it.linesChanged) > 0 || it.draftPr || it.rebuiltFromPr || it.previousWork);
   };
   const outside = strict ? null : interrupted.find((i) => !focusStrict || workDone(i)) || null;
   if (outside) return { issue: outside, resumed: true, why: "the focus epic has nothing to start; finishing started work outside it" };

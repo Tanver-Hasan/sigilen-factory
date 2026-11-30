@@ -37,6 +37,7 @@ test("other started work runs only when the epic has nothing to start; a strict 
     const items = [{ issueNumber: 457, stage: "approved" }, { issueNumber: 392, stage: "approved", checkpointSha: "abc" }];
     assert.equal(pick({ interrupted: [issue(457)], eligible: [], epicNumbers: EPIC, items }).issue, null);
     assert.equal(pick({ interrupted: [issue(457), issue(392)], eligible: [], epicNumbers: EPIC, items }).issue?.number, 392);
+    assert.equal(pick({ interrupted: [issue(1092)], eligible: [], epicNumbers: EPIC, items: [{ issueNumber: 1092, stage: "approved", rebuiltFromPr: 1505 }] }).issue?.number, 1092, "an approved issue that was rebuilt holds kept work");
     assert.equal(pick({ interrupted: [issue(457)], eligible: [], epicNumbers: EPIC, items, focusStrict: false }).issue?.number, 457, "without a strict focus it fills the slot");
     process.env.FACTORY_FOCUS_FINISH_STARTED = "false";
     assert.equal(pick({ interrupted: [issue(1092)], eligible: [], epicNumbers: EPIC }).issue, null);
