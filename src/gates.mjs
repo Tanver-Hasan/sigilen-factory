@@ -908,6 +908,7 @@ export async function runGateB({
     CHANGED_FILES: diffSummary.changedFiles.map((f) => `- ${f}`).join("\n") || "(none)",
     GIT_DIFF: diffSummary.diff || "(empty diff)",
     PREVIOUS_REVIEW: previousReviewSection(previousReview),
+    RESEARCH_OWNED: (repoConfig?.researchOwnedPaths?.paths || []).map((p) => `\`${p}\``).join(", ") || "(none configured)",
     SECURITY_REVIEW_GUIDANCE: secReview.promptSection,
     REVIEW_CHECKLIST: reviewChecklist(config, repoConfig),
     PROJECT_RULES: projectRules({ repoConfig, stateFile: config?.runtime?.stateFile, worktreePath }),

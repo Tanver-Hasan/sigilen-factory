@@ -248,6 +248,7 @@ export async function researchBlockedIssues({ config, repoConfig, state, logger 
       PROJECT_KNOWLEDGE: knowledgePrefix(projectKnowledge),
       REPO: repoFull,
       BRANCH: repoConfig.defaultBranch || "main",
+      RESEARCH_OWNED: (repoConfig.researchOwnedPaths?.paths || []).map((p) => `\`${p}\``).join(", ") || "(none configured)",
       ISSUE_NUMBER: n,
       ISSUE_TITLE: item.title || "",
       ISSUE_BODY: String(item.body || "(the issue text is not stored; read the evidence)").slice(0, 6000),

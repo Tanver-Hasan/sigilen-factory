@@ -54,6 +54,7 @@ same kinds of mistakes and report any you find as defects, so they are fixed bef
    - If the feature changes user-visible behavior, verify the corresponding UI/console surfaces were updated (or clearly inapplicable).
 4. Look for subtle bugs, race conditions, missing error handling, or edge cases.
 5. Agent guide files (`AGENTS.md`, `CLAUDE.md`, `.mcp.json`, at the root or in a package) are protected: the Security Gate rejects any change to them unless the issue carries the `ci`, `tooling` or `security-config` label. On an issue without one of those labels, a guide that the change leaves out of date is **not** a defect and must not fail the verdict, and a change that edits a guide must not be asked to. Name the stale lines in your summary as a follow-up instead.
+6. Design documents under {{RESEARCH_OWNED}} belong to the research agents: Gate A's `research-owned-files` check rejects any change a coding task makes to them (unless the issue carries the `research-approved` label). A design document there that the change leaves out of date is **not** a defect and must not fail the verdict, and a change must not be asked to edit one. Name the stale lines in your summary as a follow-up for the research agents instead.
 
 ## After-Deploy Criteria
 Some acceptance criteria can only be shown by a deployed system: live latency or throughput measurements, production

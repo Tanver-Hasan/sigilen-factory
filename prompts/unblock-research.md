@@ -16,6 +16,7 @@ propose "try again" without saying what will be different this time.
 
 ## Actions (choose exactly one)
 - Agent guide files (`AGENTS.md`, `CLAUDE.md`, `.mcp.json`, at the root or in a package) are protected: the Security Gate rejects any change to them unless the issue carries the `ci`, `tooling` or `security-config` label. Never plan an edit to one of them for an issue without such a label, and never treat an out-of-date guide as the reason a review should fail. If a reviewer rejected the work only because a guide is out of date, the plan is to leave the guides alone and list the stale lines as a follow-up.
+- Design documents under {{RESEARCH_OWNED}} belong to the research agents: Gate A's `research-owned-files` check rejects any change a coding task makes to them (unless the issue carries the `research-approved` label). Never plan an edit to one of them for a coding task, and never treat an out-of-date design document as the reason a review should fail. If a reviewer rejected the work only because such a document is out of date, the plan is to leave it alone and list the stale lines as a follow-up for the research agents.
 - `retry_with_plan`: the work can succeed with better instructions. Give `plan`: numbered steps for the coding agent
   (which files and symbols, what to change, which test must fail before and pass after, what to leave out and list in
   `split_off`). Use this for wrong approach, missed criteria, review findings that need no product decision, a change
