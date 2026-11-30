@@ -41,6 +41,7 @@ import { bottleneckReport } from "./bottlenecks.mjs";
 import { analyzeWatch, appendSnapshot, buildSnapshot, parseDockerStats, pruneSnapshots, readSnapshots } from "./watch.mjs";
 import { researchBudgetStatus } from "./project-knowledge.mjs";
 import { recordWastePapercuts, wasteReport } from "./waste-report.mjs";
+import { runAutonomyPass } from "./autonomy.mjs";
 import { readFindingStats } from "./finding-check.mjs";
 import { computeLeadTimeStats } from "./lead-time.mjs";
 import { regressionReport } from "./regression-suite.mjs";
@@ -3200,6 +3201,12 @@ if (process.env.FACTORY_MAINTAIN_CRON_ENABLED !== "false") {
       const config = loadConfig();
       const focus = getFocusTarget();
       const repoConfig = getRepoConfig(config, focus.repo);
+      // Autonomy policy: learned and timed-out decisions are taken by the factory (never for alwaysAsk kinds).
+      try {
+        await runAutonomyPass({ config, repoConfig, entries: inboxNow().entries || [], api: { editIssueLabels, commentOnIssue }, logger });
+      } catch {
+        // best effort
+      }
       // Recurring waste in agent runs becomes a papercut (Needs you), with its fix.
       try {
         recordWastePapercuts(config.runtime.stateFile, wasteReport({ days: 3 }));

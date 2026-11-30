@@ -22,6 +22,7 @@ import { downtimeWindows, issueTime, readWindow, summarizeTime } from "./time-re
 import { usedBuildSlots } from "./drivers/stream-tracker.mjs";
 import { SWITCHES, isOn, readSwitches, setSwitch } from "./switches.mjs";
 import { listPapercuts, resolvePapercut } from "./papercuts.mjs";
+import { recentAutomaticDecisions } from "./autonomy.mjs";
 import { backupState, buildBlockedList, buildInbox, buildIssueContext, checkCredentials, cliVersions, createWatchdog, digestText, freeDiskGb, latestBackupDir, parseSuggestion, runSelfTest, uploadBackup, validateRepoConfig, verifyBackup, weeklyReport } from "./ops.mjs";
 import fs from "node:fs";
 import { driverAvailability, helperDriverOrder, invokeAgent } from "./drivers/index.mjs";
@@ -182,7 +183,9 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
   new Cron(process.env.FACTORY_DIGEST_SCHEDULE || "0 8 * * *", { protect: true }, async () => {
     await refreshWaiting(true);
     const inbox = inboxNow();
-    void opsAlert({ event: "daily_digest", title: "Factory daily digest", detail: digestText(inbox), severity: "info" });
+    const auto = recentAutomaticDecisions(loadConfig().runtime.stateFile);
+    const autoNote = auto.length ? `\n\nDecided automatically in the last day:\n${auto.map((a: { issue: number; action: string; why: string }) => `- #${a.issue}: ${a.action} (${a.why})`).join("\n")}` : "";
+    void opsAlert({ event: "daily_digest", title: "Factory daily digest", detail: `${digestText(inbox)}${autoNote}`, severity: "info" });
   });
   function weeklyReportNow() {
     const config = loadConfig();
