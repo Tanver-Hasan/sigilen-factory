@@ -333,15 +333,18 @@ Everything needed to find and fix a factory bug is kept on the state volume, so 
 
 ## Merge Policy (Fail Closed)
 
-Controlled by `FACTORY_MERGE_POLICY` (`.env` or `k8s/configmap.yaml`):
+The mode comes from `defaults.mergePolicy.mode` in `config/repos.json` (currently `auto-verified`), or `FACTORY_MERGE_POLICY` in `.env`. Every mode first **waits** until `Verify / Checks` is green, the independent verifier (Gate B, with its security layer) passed and no review thread is open.
 
-- **`auto-low-risk` (default):** Auto-merges (squash) **only** when ALL are true:
-  1. `Verify / Checks` CI is green, Independent Verifier passed, and 0 unresolved review threads remain.
-  2. Issue carries a low-risk label (`documentation`, `test`, `chore`) or `priority:P3`, and NO high-risk label (`security`, `priority:P0`, `priority:P1`, `vault`, `signer`, `control-plane`, `rbac`, `pricing-billing`).
-  3. **Path override:** Diff touches **zero** sensitive paths (`migrations/`, `packages/vault/`, `packages/signer/`, `packages/control-plane/`, `packages/server/`, `wrangler*`, `pnpm-lock.yaml`, `.github/`, `infra/`).
-  4. Diff is ≤ 12 files and ≤ 400 changed lines.
-  - Everything else parks at `factory:ready-for-review` for your 1-click merge while the factory moves straight to the next independent subtask.
-- **`human-only`:** Every verified PR parks at `factory:ready-for-review` (never auto-merges).
+- **`auto-verified` (configured):** merges a verified PR unless the issue has a label in `requireHumanLabels`, the diff touches a path in the repo's `highRiskPathPrefixes`, or it exceeds `maxAutoMergeFiles` / `maxAutoMergeLines` (20 / 800). Pair it with gradual deploys and rollback.
+- **`auto-low-risk`:** as `auto-verified`, and the issue must also carry a low-risk label (`documentation`, `test`, `chore`) or `priority:P3`.
+- **`auto-all-verified`:** merges every verified PR except `needs-owner-approval` issues.
+- **`human-only`:** every verified PR parks at `factory:ready-for-review`.
+
+Anything that does not merge parks at `factory:ready-for-review` for your one-click merge while the factory moves on.
+
+**Per repository:** `mergePolicy` in the repo's entry overrides the global policy (for example its own `requireHumanLabels`), and `highRiskPathPrefixes` lists path prefixes plus `**/x` entries that match a path segment anywhere (`**/wrangler` covers `wrangler.toml` and `packages/<pkg>/wrangler.*.toml`; `**/migrations/` covers every migrations folder).
+
+**VerifyX (graduated autonomy):** a verified change to `packages/server`, `packages/management`, `packages/control-plane` or the threat register merges itself when the issue is not labelled `security`, `priority:P0`, `priority:P1`, `vault`, `signer` or `needs-owner-approval`, and the diff stays within 20 files / 800 lines. A human still merges anything that touches migrations (any `migrations/` folder), `packages/vault`, `packages/signer`, `packages/agent-core`, `packages/agent-gateway`, `infra/`, `.github/`, any Wrangler config, `pnpm-lock.yaml`, `package.json` or the security policy (`SECURITY.md`, `docs/SECURITY.md`).
 
 ---
 

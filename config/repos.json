@@ -111,22 +111,18 @@
         "scripts/ci-"
       ],
       "highRiskPathPrefixes": [
-        "migrations/",
+        "**/migrations/",
         "packages/vault/",
         "packages/signer/",
-        "packages/control-plane/",
-        "packages/server/",
-        "packages/management/",
         "packages/agent-core/",
         "packages/agent-gateway/",
         "infra/",
         ".github/",
-        "wrangler",
+        "**/wrangler",
         "pnpm-lock.yaml",
         "package.json",
         "SECURITY.md",
-        "architecture/threat-model/",
-        "docs/security/threat-model/"
+        "docs/SECURITY.md"
       ],
       "serializePathPrefixes": [
         "migrations/"
@@ -195,7 +191,15 @@
           ],
           "maxFiles": 8,
           "maxLines": 300
-        }
+        },
+        "requireHumanLabels": [
+          "security",
+          "priority:P0",
+          "priority:P1",
+          "vault",
+          "signer",
+          "needs-owner-approval"
+        ]
       },
       "parking": {
         "labels": [

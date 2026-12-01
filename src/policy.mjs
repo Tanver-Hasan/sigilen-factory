@@ -6,6 +6,20 @@
  * touching any high-risk path (migrations, vault, signer, control-plane, server,
  * wrangler configs, lockfiles, CI) ALWAYS forces human review.
  */
+/**
+ * True when `file` falls under a high-risk entry: a path prefix ("migrations/"), or "**\/x" for a path segment that
+ * starts with x anywhere ("**\/wrangler" covers wrangler.toml and packages/<pkg>/wrangler.*.toml).
+ */
+export function matchesRiskPath(file, entry) {
+  const p = String(entry);
+  return p.startsWith("**/") ? `/${file}`.includes(`/${p.slice(3)}`) : String(file).startsWith(p);
+}
+
+/** The merge policy for one repository: the global policy with the repository's `mergePolicy` overrides on top. */
+export function effectiveMergePolicy(globalPolicy, repoConfig) {
+  return { ...(globalPolicy || {}), ...(repoConfig?.mergePolicy || {}) };
+}
+
 export function evaluateMergePolicy({
   mergePolicy,
   repoConfig,
@@ -77,9 +91,7 @@ export function evaluateMergePolicy({
   }
 
   const highRiskPrefixes = repoConfig.highRiskPathPrefixes ?? [];
-  const highRiskFiles = changedFiles.filter((file) =>
-    highRiskPrefixes.some((prefix) => file.startsWith(prefix))
-  );
+  const highRiskFiles = changedFiles.filter((file) => highRiskPrefixes.some((prefix) => matchesRiskPath(file, prefix)));
   if (highRiskFiles.length > 0) {
     reasons.push(`high_risk_paths:${highRiskFiles.slice(0, 5).join(",")}`);
   }

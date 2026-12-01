@@ -55,7 +55,7 @@ import {
   fetchCiTiming,
 } from "./github.mjs";
 import { runMaintainCheck } from "./maintain.mjs";
-import { evaluateMergePolicy } from "./policy.mjs";
+import { effectiveMergePolicy, evaluateMergePolicy } from "./policy.mjs";
 import { tryResolveThreatModelConflict } from "./threat-model-merge.mjs";
 import {
   checkoutPrBranch,
@@ -1667,7 +1667,8 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
     // Judge the PR as it is on GitHub now; the stored file list predates later fix commits.
     const { changedFiles, linesChanged, fileListTruncated } = livePrChangeSet(pr, saved);
     let decision = evaluateMergePolicy({
-      mergePolicy: config.mergePolicy,
+      // The repository's own overrides (repoConfig.mergePolicy) apply on top of the global policy.
+      mergePolicy: effectiveMergePolicy(config.mergePolicy, repoConfig),
       repoConfig,
       issueLabels: saved?.labels ?? [],
       changedFiles,
