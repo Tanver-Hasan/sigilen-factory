@@ -61,6 +61,56 @@ test("a working folder that lost its git link is replaced by a fresh checkout of
   }
 });
 
+test("a locked worktree record whose folder is gone (an add cut off by a restart) does not block a new checkout", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vf-locked-"));
+  resetWorktreeRefCounts();
+  try {
+    git(tmp, "init", "-q", "--bare", "-b", "main", "origin.git");
+    const seed = path.join(tmp, "seed");
+    git(tmp, "clone", "-q", path.join(tmp, "origin.git"), seed);
+    fs.writeFileSync(path.join(seed, "a.txt"), "a\n");
+    git(seed, "add", "-A");
+    git(seed, "commit", "-q", "-m", "base");
+    git(seed, "push", "-q", "origin", "HEAD:main");
+    git(seed, "checkout", "-q", "-b", "factory/issue-8-pilot");
+    fs.writeFileSync(path.join(seed, "work.txt"), "pushed work\n");
+    git(seed, "add", "-A");
+    git(seed, "commit", "-q", "-m", "work");
+    git(seed, "push", "-q", "origin", "HEAD:factory/issue-8-pilot");
+    const reposDir = path.join(tmp, "repos");
+    const worktreesDir = path.join(tmp, "wt");
+    fs.mkdirSync(reposDir);
+    git(reposDir, "clone", "-q", path.join(tmp, "origin.git"), "r");
+    const base = path.join(reposDir, "r");
+    const repoConfig = { owner: "o", name: "r", defaultBranch: "main" };
+
+    // What a cut-off `git worktree add` leaves: a record locked "initializing", holding the branch, and no folder.
+    const target = path.join(worktreesDir, "r-issue-8");
+    git(base, "worktree", "add", "-q", "-B", "factory/issue-8-pilot", target, "origin/factory/issue-8-pilot");
+    git(base, "worktree", "lock", "--reason", "initializing", target);
+    fs.rmSync(target, { recursive: true, force: true });
+    assert.throws(() => git(base, "worktree", "add", "-B", "factory/issue-8-pilot", target, "origin/factory/issue-8-pilot"), /already|locked|missing/i);
+
+    const wt = await createIssueWorktree({ reposDir, worktreesDir, repoConfig, issueNumber: 8, title: "Pilot" });
+    assert.equal(wt.worktreePath, target);
+    assert.equal(wt.resumed, false);
+    assert.equal(await isUsableWorktree(target), true);
+    assert.equal(fs.readFileSync(path.join(target, "work.txt"), "utf8"), "pushed work\n");
+    assert.equal(git(target, "rev-parse", "--abbrev-ref", "HEAD").trim(), "factory/issue-8-pilot");
+
+    // A dangling symlink at the checkout path (an agent pointed it at a race partner's folder, since removed).
+    await removeIssueWorktree(wt.basePath, target, { force: true });
+    fs.symlinkSync(path.join(worktreesDir, "r-issue-8-alt"), target);
+    const relinked = await createIssueWorktree({ reposDir, worktreesDir, repoConfig, issueNumber: 8, title: "Pilot" });
+    assert.equal(fs.lstatSync(target).isSymbolicLink(), false);
+    assert.equal(relinked.resumed, false);
+    assert.equal(fs.readFileSync(path.join(target, "work.txt"), "utf8"), "pushed work\n");
+  } finally {
+    resetWorktreeRefCounts();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test("a card for an issue that is back in the queue, with nobody working on it, is dropped", () => {
   const repo = "o/cards";
   const stages = { 1: "queued", 2: "queued", 3: "implementing", 4: "queued" };

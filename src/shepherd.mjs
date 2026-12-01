@@ -395,6 +395,10 @@ const IGNORED_PR_COMMENT_MARKERS = [
   /<!--\s*BUGBOT_REVIEW\s*-->/i,
   /^Cursor Bugbot has reviewed your changes/i,
   /Devin Review has reviewed/i,
+  // Cursor's rollout/change-monitor status notice ("Rollout plan could not be created"): a deployment status, not
+  // review feedback. Counted as an actionable comment, it held PR #1347 with nothing for a fixer to do.
+  /<!--\s*cursor:sticky:change-monitor-plan\s*-->/i,
+  /cursor\.com\/automations\/rollouts/i,
 ];
 
 const REVIEWER_NAMES = { bugbot: "Cursor Bugbot", devin: "Devin Review", copilot: "Copilot", coderabbit: "CodeRabbit", other_bot: "A review bot", human: "A reviewer", unknown: "A reviewer" };
