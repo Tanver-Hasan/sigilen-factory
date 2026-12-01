@@ -473,14 +473,14 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
   });
 
   // Per-issue decision help for "Needs you": the full context (no model), and a quick AI summary + suggestion.
-  async function issueContextFor(issueNumber: number) {
+  async function issueContextFor(issueNumber: number, commentLimit = 6) {
     const config = loadConfig();
     const repoConfig = getRepoConfig(config, getFocusTarget().repo);
     const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
     const item: Record<string, any> = getSharedStateStore().getItem(repoFull, issueNumber) || {};
     const [issue, comments, pr] = await Promise.all([
       fetchSingleIssue(repoConfig.owner, repoConfig.name, issueNumber).catch(() => null),
-      fetchIssueComments(repoConfig.owner, repoConfig.name, issueNumber, 6).catch(() => []),
+      fetchIssueComments(repoConfig.owner, repoConfig.name, issueNumber, commentLimit).catch(() => []),
       item.prNumber ? fetchPrDetails(repoConfig.owner, repoConfig.name, item.prNumber).catch(() => null) : Promise.resolve(null),
     ]);
     return { config, repoConfig, repoFull, ctx: buildIssueContext({ issue, comments, item, pr }) };
@@ -608,7 +608,9 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
       if (guard === "wait") continue;
       let d = guard === "owner_task" ? { decision: "owner_task", instructions: "The factory decided this issue three times and it came back each time. Please look at it yourself.", reason: "Deciding it again would only loop." } : null;
       if (!d) {
-        const { ctx } = await issueContextFor(n);
+        // All recent comments: an earlier owner decision on the issue is binding and must be read (the last six
+        // missed one on #474, and the delegate decided the runbook's location the other way).
+        const { ctx } = await issueContextFor(n, 30);
         const base = path.join(config.runtime.reposDir, repoConfig.name);
         const res = await invokeAgent({ config, state: getSharedStateStore(), logger, role: "verifier", tier: "standard", readOnly: true, prompt: renderPrompt("owner-delegate", { REPO: repoFull, ISSUE_NUMBER: n, CONTEXT: ctx.markdown }), worktreePath: base, baseRepoPath: base, driverOrder: helperDriverOrder(config) }).catch(() => null);
         d = res?.ok ? parseDelegateDecision(extractFinalJson(res.stdout)) : null;

@@ -6,6 +6,8 @@ docs (`docs/` is the system of record: product specs, design docs, decisions) in
 facts. Do not invent details.
 
 ## How the owner decides (follow these)
+- A decision the owner already made (a comment starting "Owner decision", "Owner Approval" or "Picked up your
+  decision") is binding. Never decide against it; build on it.
 - Prefer the smallest option that is safe, reversible and consistent with what is already on `main` and in `docs/`.
 - Security stays fail-closed. Never add a test-only or local-only exemption to production auth or security code.
 - Anything outside the issue's own scope goes to a follow-up issue; finish the part that can be finished.
