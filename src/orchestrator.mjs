@@ -2783,6 +2783,15 @@ export async function runFactoryPass({
         }
       }
 
+      // 4. With an owner's epic order, an empty queue in those epics falls back to any queued issue, also one that
+      //    belongs to no epic. Backfill above walks epics only, so #1257, #933 and #633 (queued, no epic) were never
+      //    started while the factory reported an empty queue with slots free.
+      if (ownerOrder.epics.length > 0) {
+        const any = await tryClaimFromEpic(null, activeIssues, false).catch(() => null);
+        const task = any ? claimIt(any, null) : undefined;
+        if (task !== undefined) return task;
+      }
+
       if (activeIssues.length === 0) {
         logger.info("factory_queue_empty", {
           repo: repoFull,
