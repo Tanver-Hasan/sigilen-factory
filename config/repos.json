@@ -143,7 +143,9 @@
         },
         "testTenant": "test3",
         "testTenantUrl": "https://{tenant}.verifyx.tanver.xyz",
-        "journeys": ["custom-role"],
+        "journeys": [
+          "custom-role"
+        ],
         "probes": [
           {
             "name": "/token (client credentials) on the test tenant",
@@ -235,7 +237,16 @@
           "cmd": "pnpm exec vp lint --fix"
         }
       ],
-      "smokeCommand": "pnpm typecheck"
+      "smokeCommand": "pnpm typecheck",
+      "appCheck": {
+        "command": "node scripts/factory-app-check.mjs",
+        "timeoutMin": 12,
+        "paths": [
+          "packages/",
+          "migrations/",
+          "wrangler"
+        ]
+      }
     },
     "verifyx-agentd": {
       "owner": "Tanver-Hasan",
