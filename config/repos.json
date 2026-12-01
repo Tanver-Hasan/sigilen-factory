@@ -256,7 +256,9 @@
           "packages/branding/",
           "packages/server/src/",
           "packages/dashboard/",
-          "packages/super-admin/"
+          "packages/super-admin/",
+          "packages/e2e/src/specs/screens/",
+          "scripts/factory-ui-screenshots.mjs"
         ]
       }
     },
