@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { captureUiScreenshots, screenshotsSection, touchesUi } from "../src/ui-screenshots.mjs";
+import { captureUiScreenshots, screenshotsApply, screenshotsSection, touchesUi } from "../src/ui-screenshots.mjs";
 
 test("UI screenshots: run only for UI changes when configured; PNGs listed for Gate B; the folder is git-excluded", async () => {
   const repoConfig = { uiPackages: ["packages/dashboard"], uiScreenshots: { command: "make-shots" } };
@@ -31,4 +31,12 @@ test("UI screenshots: run only for UI changes when configured; PNGs listed for G
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("uiScreenshots.paths decides when screenshots run, without changing what counts as a UI package", () => {
+  const repoConfig = { uiPackages: ["packages/dashboard"], uiScreenshots: { command: "node s.mjs", paths: ["packages/ui/", "packages/server/src/"] } };
+  assert.equal(screenshotsApply(repoConfig, ["packages/server/src/handlers/login.ts"]), true);
+  assert.equal(screenshotsApply(repoConfig, ["packages/dashboard/src/App.tsx"]), false, "paths replace uiPackages for screenshots");
+  assert.equal(touchesUi(repoConfig, ["packages/server/src/handlers/login.ts"]), false, "uiPackages unchanged for the UI coverage check");
+  assert.equal(screenshotsApply({ uiPackages: ["packages/dashboard"], uiScreenshots: { command: "x" } }, ["packages/dashboard/src/App.tsx"]), true, "no paths: uiPackages as before");
 });
