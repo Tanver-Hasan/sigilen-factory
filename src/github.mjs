@@ -229,12 +229,14 @@ export async function fetchIssueStates(owner, name, issueNumbers) {
 
   for (let i = 0; i < unique.length; i += 40) {
     const batch = unique.slice(i, i + 40);
-    const fields = batch.map((n) => `i${n}: issue(number: ${n}) { number state }`).join("\n");
+    // "Depends on #N" can name a pull request: issue(number:) fails the whole query for it (#1176, #1197, #1259 made
+    // every all-queued backlog load throw). issueOrPullRequest answers for both; a merged pull request counts as closed.
+    const fields = batch.map((n) => `i${n}: issueOrPullRequest(number: ${n}) { ... on Issue { number state } ... on PullRequest { number state } }`).join("\n");
     const query = `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { ${fields} } }`;
     const data = await ghGraphql(query, { owner, name });
     for (const n of batch) {
       const node = data.repository?.[`i${n}`];
-      map.set(n, node?.state ?? "OPEN");
+      map.set(n, node?.state === "MERGED" ? "CLOSED" : node?.state ?? "OPEN");
     }
   }
   return map;
