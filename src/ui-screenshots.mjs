@@ -1,5 +1,5 @@
 // Screenshots of changed screens for Gate B (after Uber's end-to-end PRs with visual validation). Opt-in per repo:
-//   "uiScreenshots": { "command": "node scripts/ui-screenshots.mjs", "outDir": ".factory/screenshots" }
+//   "uiScreenshots": { "command": "node scripts/ui-screenshots.mjs", "outDir": ".factory/screenshots", "paths": ["packages/ui/"] }
 // When a change touches the repo's uiPackages, the command runs in the same sandbox as Gate A with
 // FACTORY_CHANGED_FILES (one path per line) and FACTORY_SCREENSHOT_DIR set, and writes PNGs there. Gate B gets the list
 // and checks the screens against the acceptance criteria. The directory is git-excluded, so it is never committed or
@@ -12,6 +12,17 @@ import { runInSandbox } from "./drivers/sandbox.mjs";
 export function touchesUi(repoConfig, changedFiles = []) {
   const ui = Array.isArray(repoConfig?.uiPackages) ? repoConfig.uiPackages : [];
   return ui.length > 0 && changedFiles.some((f) => ui.some((p) => String(f).startsWith(`${p}/`)));
+}
+
+/**
+ * True when the screenshot command should run: `uiScreenshots.paths` (path prefixes, for screens served by packages
+ * that are not console packages, such as a server's hosted pages) when set, otherwise the repo's uiPackages. The
+ * command still decides which screens a change affects. uiPackages keeps its own meaning for the UI coverage check.
+ */
+export function screenshotsApply(repoConfig, changedFiles = []) {
+  const paths = Array.isArray(repoConfig?.uiScreenshots?.paths) ? repoConfig.uiScreenshots.paths.filter(Boolean) : [];
+  if (paths.length) return changedFiles.some((f) => paths.some((p) => String(f).startsWith(String(p))));
+  return touchesUi(repoConfig, changedFiles);
 }
 
 function excludeFromGit(worktreePath, dir) {
@@ -29,7 +40,7 @@ function excludeFromGit(worktreePath, dir) {
 /** Runs the repo's screenshot command for a UI change; returns the PNG paths (relative to the worktree). */
 export async function captureUiScreenshots({ config, repoConfig, worktreePath, baseRepoPath, changedFiles = [], sandboxRunner = runInSandbox }) {
   const cfg = repoConfig?.uiScreenshots;
-  if (!cfg?.command || !worktreePath || !touchesUi(repoConfig, changedFiles)) return { ran: false, files: [] };
+  if (!cfg?.command || !worktreePath || !screenshotsApply(repoConfig, changedFiles)) return { ran: false, files: [] };
   const outDir = String(cfg.outDir || ".factory/screenshots").replace(/\/+$/, "");
   excludeFromGit(worktreePath, outDir.split("/")[0]);
   fs.rmSync(path.join(worktreePath, outDir), { recursive: true, force: true });
