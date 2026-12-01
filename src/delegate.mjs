@@ -56,3 +56,29 @@ export function delegateComment({ decision, instructions, reason }) {
   }[decision];
   return [`### Decided by the factory: ${head}`, "", "The owner delegated decisions to the factory; this one was taken on their behalf.", "", instructions ? `**${decision === "owner_task" ? "What you need to do" : "Decision"}:** ${instructions}` : "", reason ? `**Why:** ${reason}` : "", "", undo].filter((l, i, a) => l || a[i - 1]).join("\n");
 }
+
+/**
+ * Open factory pull requests that duplicate another one for the same issue. One issue keeps one open pull request:
+ * the one the factory's record names, or else the most recently updated. An implementer race left a draft on its
+ * losing "-alt" branch (#474: #1496 next to #1359). Branches are kept when these are closed.
+ * @param {Array<{ number: number, headRefName?: string, updatedAt?: string }>} prs
+ * @param {(issue: number) => number | null | undefined} recordedPr
+ * @returns {Array<{ number: number, issue: number, keep: number }>}
+ */
+export function duplicateFactoryPrs(prs, recordedPr = () => null) {
+  const byIssue = new Map();
+  for (const pr of prs || []) {
+    const m = String(pr?.headRefName || "").match(/^factory\/issue-(\d+)-/);
+    if (!m) continue;
+    const n = Number(m[1]);
+    byIssue.set(n, [...(byIssue.get(n) || []), pr]);
+  }
+  const out = [];
+  for (const [issue, list] of byIssue) {
+    if (list.length < 2) continue;
+    const rec = recordedPr(issue);
+    const keep = list.find((p) => p.number === rec) || [...list].sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")))[0];
+    for (const p of list) if (p.number !== keep.number) out.push({ number: p.number, issue, keep: keep.number });
+  }
+  return out;
+}

@@ -585,3 +585,15 @@ test("delegated decisions: parsed strictly, recorded, never looped, and written 
   assert.match(c, /Decided by the factory: Closed/);
   assert.match(c, /reopen the issue/);
 });
+
+test("one open factory pull request per issue: the recorded one, else the newest", async () => {
+  const { duplicateFactoryPrs } = await import("../src/delegate.mjs");
+  const prs = [
+    { number: 1496, headRefName: "factory/issue-474-break-glass-alt", updatedAt: "2026-11-30T04:38:00Z" },
+    { number: 1359, headRefName: "factory/issue-474-break-glass", updatedAt: "2026-12-01T00:25:00Z" },
+    { number: 1500, headRefName: "docs/threat-model-refresh-2026-11-30", updatedAt: "2026-12-01T04:22:00Z" },
+    { number: 1547, headRefName: "factory/issue-1139-traffic-cap", updatedAt: "2026-12-01T04:38:00Z" },
+  ];
+  assert.deepEqual(duplicateFactoryPrs(prs), [{ number: 1496, issue: 474, keep: 1359 }]);
+  assert.deepEqual(duplicateFactoryPrs(prs, (n) => (n === 474 ? 1496 : null)), [{ number: 1359, issue: 474, keep: 1496 }], "the recorded one wins");
+});

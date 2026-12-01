@@ -23,7 +23,7 @@ import { usedBuildSlots } from "./drivers/stream-tracker.mjs";
 import { SWITCHES, isOn, readSwitches, setSwitch } from "./switches.mjs";
 import { listPapercuts, resolvePapercut } from "./papercuts.mjs";
 import { recentAutomaticDecisions } from "./autonomy.mjs";
-import { OWNER_TASK_LABEL, delegateComment, delegateGuard, parseDelegateDecision, recordDelegated } from "./delegate.mjs";
+import { OWNER_TASK_LABEL, delegateComment, delegateGuard, duplicateFactoryPrs, parseDelegateDecision, recordDelegated } from "./delegate.mjs";
 import { recordUpload, restoreDrill } from "./offsite-backup.mjs";
 import { backupState, buildBlockedList, buildInbox, buildIssueContext, checkCredentials, cliVersions, createWatchdog, digestText, freeDiskGb, latestBackupDir, parseSuggestion, runSelfTest, uploadBackup, validateRepoConfig, verifyBackup, weeklyReport } from "./ops.mjs";
 import fs from "node:fs";
@@ -217,6 +217,14 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
       const repoConfig = getRepoConfig(config, getFocusTarget().repo);
       const openIssues = await fetchOpenIssues(repoConfig.owner, repoConfig.name, 500);
       lastReconcile = await reconcileAll({ config, repoConfig, state: getSharedStateStore(), openIssues, livePipelines: getLiveAgentsSnapshot().pipelines || [], editLabels: editIssueLabels, logger });
+      // One open factory pull request per issue: duplicates (a race's losing draft, an earlier attempt) are closed.
+      const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+      const res = await runCmd("gh", ["pr", "list", "-R", repoFull, "--state", "open", "--limit", "100", "--json", "number,headRefName,updatedAt"], { timeoutMs: 60_000 });
+      const prs = res.code === 0 ? JSON.parse(res.stdout || "[]") : [];
+      for (const dup of duplicateFactoryPrs(prs, (n) => getSharedStateStore().getItem(repoFull, n)?.prNumber)) {
+        await closePullRequest(repoConfig.owner, repoConfig.name, dup.number, `Closing: pull request #${dup.keep} carries the work for issue #${dup.issue}; this one duplicates it. The branch is kept.`).catch(() => {});
+        logger.info("duplicate_factory_pr_closed", { pr: dup.number, issue: dup.issue, kept: dup.keep });
+      }
     } catch (err) {
       watchdog.recordError("reconcile_failed", err);
     }
@@ -586,6 +594,7 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
   // the owner's own hands are labelled owner-task and leave Needs you.
   async function delegateDecisions(limit = Number(process.env.FACTORY_DELEGATE_PER_PASS) || 6) {
     if (process.env.FACTORY_DELEGATE_DECISIONS !== "true") return { decided: [], queued: [] };
+    logger.info("delegate_pass_start", {});
     const config = loadConfig();
     const repoConfig = getRepoConfig(config, getFocusTarget().repo);
     const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
@@ -603,7 +612,10 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
         const base = path.join(config.runtime.reposDir, repoConfig.name);
         const res = await invokeAgent({ config, state: getSharedStateStore(), logger, role: "verifier", tier: "standard", readOnly: true, prompt: renderPrompt("owner-delegate", { REPO: repoFull, ISSUE_NUMBER: n, CONTEXT: ctx.markdown }), worktreePath: base, baseRepoPath: base, driverOrder: helperDriverOrder(config) }).catch(() => null);
         d = res?.ok ? parseDelegateDecision(extractFinalJson(res.stdout)) : null;
-        if (!d) continue;
+        if (!d) {
+          logger.warn("delegate_no_decision", { issue: n, ok: Boolean(res?.ok), rateLimited: Boolean(res?.rateLimited) });
+          continue;
+        }
       }
       const comment = delegateComment(d as { decision: string; instructions: string; reason: string });
       try {
@@ -641,9 +653,12 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
     return { decided, queued };
   }
   app.post("/api/inbox/delegate", async (c) => c.json(await delegateDecisions()));
+  new Cron(process.env.FACTORY_DELEGATE_CRON || "*/15 * * * *", { protect: true }, () =>
+    void delegateDecisions().catch((err) => logger.error("delegate_pass_failed", { error: err instanceof Error ? err.message : String(err) }))
+  );
   if (process.env.FACTORY_PRECOMPUTE_SUGGESTIONS !== "false") {
     new Cron(process.env.FACTORY_PRECOMPUTE_SUGGESTIONS_CRON || "*/30 * * * *", { protect: true }, () => void precomputeSuggestions().catch(() => {}));
-    new Cron(process.env.FACTORY_DELEGATE_CRON || "*/15 * * * *", { protect: true }, () => void delegateDecisions().catch(() => {}));
+
   }
   new Cron(process.env.FACTORY_DECISION_DIGEST_CRON || "0 9 * * *", { protect: true }, async () => {
     const { items, groups } = await groupedSuggestions().catch(() => ({ items: [], groups: {} as Record<string, number[]> }));
