@@ -535,3 +535,30 @@ test("the size check ignores a formatter's reflow of a JSON file", async () => {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("the owner's epic order: focus epic first, each epic once, pinned issues startable only when free", async () => {
+  const { orderedEpics, pinnedStartable, readEpicOrder } = await import("../src/epic-order.mjs");
+  assert.deepEqual(orderedEpics(1128, [1224, 1128, 1088, 974]), [1128, 1224, 1088, 974]);
+  assert.deepEqual(orderedEpics(null, [1088]), [1088]);
+  assert.deepEqual(orderedEpics(1128, []), [1128]);
+  const labels = { blocked: "factory:blocked", needsApproval: "needs-owner-approval" };
+  const open = { state: "OPEN", labels: ["factory:queued", "horizon:later"] };
+  assert.equal(pinnedStartable({ issue: open, labels }), true, "a pinned issue is started even when parked");
+  assert.equal(pinnedStartable({ issue: { ...open, labels: ["needs-owner-approval"] }, labels }), false);
+  assert.equal(pinnedStartable({ issue: open, item: { stage: "pr_open" }, labels }), false);
+  assert.equal(pinnedStartable({ issue: open, running: true, labels }), false);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vf-order-"));
+  try {
+    fs.writeFileSync(path.join(tmp, "focus.json"), JSON.stringify({ epic: 1128, epicOrder: [1224, "1088", "x"], focusIssues: [1140] }));
+    assert.deepEqual(readEpicOrder(path.join(tmp, "state.json")), { epics: [1224, 1088], pinned: [1140] });
+    assert.deepEqual(readEpicOrder(path.join(tmp, "nothing", "state.json")), { epics: [], pinned: [] });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("a criterion out of this pull request's slice counts as moved", async () => {
+  const { acceptMovedCriteria } = await import("../src/finding-check.mjs");
+  const verdict = { verdict: "FAIL", criteria: [{ criterion: "Part 1: wrong issuer is 400", status: "FAIL", evidence: "Out of this PR's slice (inbound receiver validation is Part 1)." }, { criterion: "Part 2", status: "PASS" }], defects: [] };
+  assert.equal(acceptMovedCriteria({ verdict, hasSplitOff: true }).flippedToPass, true);
+});

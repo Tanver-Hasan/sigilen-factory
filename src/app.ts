@@ -428,6 +428,8 @@ type FocusTarget = {
   repo: string;
   epic: number | null;
   focusIssues: number[];
+  /** Epics in priority order after the focus epic; when they have nothing to start, any work may fill a slot. */
+  epicOrder?: number[];
 };
 
 function getFocusFilePath() {
@@ -450,6 +452,7 @@ function getFocusTarget(): FocusTarget {
     repo: saved?.repo || process.env.FACTORY_REPO || "VerifyX",
     epic: saved && "epic" in saved ? (saved.epic ?? null) : (Number.isInteger(defaultEpic) ? defaultEpic : null),
     focusIssues: Array.isArray(saved?.focusIssues) ? saved.focusIssues : [],
+    epicOrder: Array.isArray(saved?.epicOrder) ? saved.epicOrder : [],
   };
 }
 
@@ -459,6 +462,7 @@ function setFocusTarget(next: Partial<FocusTarget>): FocusTarget {
     repo: next.repo ?? cur.repo,
     epic: "epic" in next ? (next.epic ?? null) : cur.epic,
     focusIssues: next.focusIssues ?? cur.focusIssues,
+    epicOrder: next.epicOrder ?? cur.epicOrder ?? [],
   };
   const focusPath = getFocusFilePath();
   writeJsonAtomic(focusPath, merged);
@@ -1032,6 +1036,7 @@ app.post("/api/focus", async (c) => {
     repo?: string;
     epic?: number | string | null;
     issues?: number[];
+    epicOrder?: number[];
   };
   const epicNum =
     body.epic === null || body.epic === ""
@@ -1043,6 +1048,7 @@ app.post("/api/focus", async (c) => {
     ...(body.repo ? { repo: body.repo } : {}),
     ...(epicNum !== undefined ? { epic: Number.isInteger(epicNum) ? epicNum : null } : {}),
     ...(Array.isArray(body.issues) ? { focusIssues: body.issues.filter((n) => Number.isInteger(n)) } : {}),
+    ...(Array.isArray(body.epicOrder) ? { epicOrder: body.epicOrder.map(Number).filter((n) => Number.isInteger(n) && n > 0) } : {}),
   });
   pushShellMessage({
     ts: new Date().toISOString(),

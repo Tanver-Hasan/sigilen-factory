@@ -1,3 +1,4 @@
+import { orderedEpics, pinnedStartable, readEpicOrder } from "./epic-order.mjs";
 import { negotiateContract } from "./contract.mjs";
 import { criteriaFromBrief, criteriaPromptBlock, materializeCriteria, mergeStatuses } from "./criteria.mjs";
 import { threatModelPaths } from "./threat-model-merge.mjs";
@@ -2533,7 +2534,8 @@ export async function runFactoryPass({
   const inFlightPrIssues = (state.listItems?.() || [])
     .filter((it) => it.repo === repoFull && ["pr_open", "ready_for_review", "merged", "monitoring_deploy"].includes(it.stage))
     .map((it) => ({ number: it.issueNumber, labels: it.labels || [] }));
-  const tryClaimFromEpic = async (targetEpicNum, activeIssues) => {
+  const ownerOrder = readEpicOrder(config?.runtime?.stateFile || "");
+  const tryClaimFromEpic = async (targetEpicNum, activeIssues, insideOnly = false) => {
     const loaded = await loadBacklogPlan({
       config,
       repoConfig,
@@ -2590,6 +2592,7 @@ export async function runFactoryPass({
       groundworkEligible: outsideGroundwork.filter((i) => !isClaimedElsewhere(i.number)),
       epicNumbers,
       items: repoItems,
+      ...(insideOnly ? { strict: true } : {}),
     });
     if (pick.issue && pick.why !== lastPickWhy.get(pick.issue.number)) {
       lastPickWhy.set(pick.issue.number, pick.why);
@@ -2616,37 +2619,58 @@ export async function runFactoryPass({
       if (!precheck || healthyPool.length === 0) {
         return null;
       }
-      const primary = await tryClaimFromEpic(activeEpicNumber, activeIssues);
-      if (primary.issue && reserveGlobalIssueClaim(repoFull, primary.issue.number)) {
+      // Claim one picked issue: reserve it, check the build limit and a CLI, and start its card. Returns the task, or
+      // null to stop this pass (no slot or no CLI), or undefined when the issue was taken by another pass meanwhile.
+      const claimIt = (picked, epicObj) => {
+        if (!picked?.issue || !reserveGlobalIssueClaim(repoFull, picked.issue.number)) return undefined;
         if (!slotsAllowClaim()) {
-          releaseGlobalIssueClaim(repoFull, primary.issue.number);
+          releaseGlobalIssueClaim(repoFull, picked.issue.number);
           return null;
         }
-        claimedIssueNumbers.add(primary.issue.number);
+        claimedIssueNumbers.add(picked.issue.number);
         const { assignment: assigned } = assignDriver(activeDriverCounts);
         if (!assigned) {
-          releaseGlobalIssueClaim(repoFull, primary.issue.number);
-          claimedIssueNumbers.delete(primary.issue.number);
+          releaseGlobalIssueClaim(repoFull, picked.issue.number);
+          claimedIssueNumbers.delete(picked.issue.number);
           return null;
         }
-        startIssuePipeline({
-          repo: repoFull,
-          issueNumber: primary.issue.number,
-          title: primary.issue.title,
-          tier: selectModelTier(primary.issue.labels),
-        });
-        if (primary.resumedInterrupted) {
-          logger.info("run_next_prioritized_interrupted", {
-            repo: repoFull,
-            issues: [primary.issue.number],
-          });
+        startIssuePipeline({ repo: repoFull, issueNumber: picked.issue.number, title: picked.issue.title, tier: selectModelTier(picked.issue.labels) });
+        if (picked.resumedInterrupted) logger.info("run_next_prioritized_interrupted", { repo: repoFull, issues: [picked.issue.number] });
+        return { issue: picked.issue, epic: epicObj, assigned, driver: assigned.primary || config.runtime.implementerDriver };
+      };
+
+      // 0. Issues the owner pinned come first, in the order given.
+      for (const n of ownerOrder.pinned) {
+        if (claimedIssueNumbers.has(n) || isGloballyClaimed(repoFull, n)) continue;
+        const live = (getLiveAgentsSnapshot().pipelines || []).some((p) => p.repo === repoFull && p.issueNumber === n);
+        const issue = await fetchSingleIssue(repoConfig.owner, repoConfig.name, n).catch(() => null);
+        if (!pinnedStartable({ issue, item: state.getItem?.(repoFull, n), labels: config.labels, running: live })) continue;
+        const why = "pinned by the owner";
+        if (lastPickWhy.get(n) !== why) {
+          lastPickWhy.set(n, why);
+          logger.info("claim_order", { repo: repoFull, issue: n, why });
         }
-        return {
-          issue: primary.issue,
-          epic: primary.loaded.epic,
-          assigned,
-          driver: assigned.primary || config.runtime.implementerDriver,
-        };
+        const task = claimIt({ issue: { ...issue, number: n }, resumedInterrupted: isStartedItem(state.getItem?.(repoFull, n)) }, null);
+        if (task !== undefined) return task;
+      }
+
+      // 1. The owner's epics in order (the focus epic first). Each is asked only for its own work, so a later epic in
+      //    the list is not pre-empted by another epic's started work.
+      const order = orderedEpics(activeEpicNumber, ownerOrder.epics);
+      let primary = null;
+      for (const epicNum of order.length ? order : [activeEpicNumber]) {
+        const res = await tryClaimFromEpic(epicNum, activeIssues, order.length > 1).catch(() => null);
+        if (!res) continue;
+        if (!primary) primary = res;
+        const task = claimIt(res, res.loaded.epic);
+        if (task !== undefined) return task;
+      }
+      if (!primary) return null;
+      // Nothing in the ordered epics: started work outside them may finish (pickNextClaim's own rule 4).
+      if (order.length > 1) {
+        const outside = await tryClaimFromEpic(activeEpicNumber, activeIssues, false).catch(() => null);
+        const task = outside ? claimIt(outside, outside.loaded.epic) : undefined;
+        if (task !== undefined) return task;
       }
 
       // 2. If primary Epic has nothing running and nothing eligible, auto-close if complete
@@ -2684,7 +2708,7 @@ export async function runFactoryPass({
       // With FACTORY_FOCUS_STRICT=true, work outside the focus epic is not started to fill an idle slot: it waits
       // until the focus epic is finished. (The focus epic's own groundwork in other epics is still picked, above.)
       const focusDone = issues.length > 0 && issues.every((i) => String(i.state || "").toUpperCase() === "CLOSED");
-      if (process.env.FACTORY_FOCUS_STRICT === "true" && !focusDone) {
+      if (process.env.FACTORY_FOCUS_STRICT === "true" && !focusDone && ownerOrder.epics.length === 0) {
         if (activeIssues.length === 0 && lastPickWhy.get(0) !== "strict") {
           lastPickWhy.set(0, "strict");
           logger.info("focus_strict_slot_left_idle", { repo: repoFull, epic: activeEpicNumber, skippedCount: plan.skipped.length });

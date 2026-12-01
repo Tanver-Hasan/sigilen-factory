@@ -164,7 +164,7 @@ export function keepPlanOffProtectedFiles(plan, isProtected) {
   };
 }
 
-const MOVED_OUT = /split[\s_-]?off|out of scope (?:for|of|in) this|explicitly out of scope|moved (?:to|into) (?:the |an? )?(?:owner|follow-?up|separate|other|rollout|later)|\bre-?scop(?:e|ed|ing)\b|(?:deferred|tracked|moved) (?:to|in) #\d+/i;
+const MOVED_OUT = /split[\s_-]?off|out of scope (?:for|of|in) this|out of (?:this|the) (?:PR|pull request|change|issue)['’]?s? (?:slice|scope)|explicitly out of scope|moved (?:to|into) (?:the |an? )?(?:owner|follow-?up|separate|other|rollout|later)|\bre-?scop(?:e|ed|ing)\b|(?:deferred|tracked|moved) (?:to|in) #\d+/i;
 
 /**
  * A criterion the task brief or the research agent moved to another issue (split off, or re-scoped to a follow-up)
