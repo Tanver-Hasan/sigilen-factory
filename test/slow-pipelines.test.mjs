@@ -562,3 +562,26 @@ test("a criterion out of this pull request's slice counts as moved", async () =>
   const verdict = { verdict: "FAIL", criteria: [{ criterion: "Part 1: wrong issuer is 400", status: "FAIL", evidence: "Out of this PR's slice (inbound receiver validation is Part 1)." }, { criterion: "Part 2", status: "PASS" }], defects: [] };
   assert.equal(acceptMovedCriteria({ verdict, hasSplitOff: true }).flippedToPass, true);
 });
+
+test("delegated decisions: parsed strictly, recorded, never looped, and written with how to undo them", async () => {
+  const { delegateComment, delegateGuard, parseDelegateDecision, recordDelegated } = await import("../src/delegate.mjs");
+  assert.deepEqual(parseDelegateDecision({ decision: "Owner task", instructions: "Add Email Sending: Edit to the token", reason: "credentials" }), { decision: "owner_task", instructions: "Add Email Sending: Edit to the token", reason: "credentials" });
+  assert.equal(parseDelegateDecision({ decision: "discuss" }), null, "no question goes back to the owner");
+  assert.equal(parseDelegateDecision(null), null);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vf-del-"));
+  const stateFile = path.join(tmp, "state.json");
+  try {
+    const t0 = Date.parse("2026-12-01T10:00:00Z");
+    assert.equal(delegateGuard(stateFile, "o/r", 7, { now: t0 }), "decide");
+    recordDelegated(stateFile, "o/r", 7, { decision: "approve", reason: "x", now: t0 });
+    assert.equal(delegateGuard(stateFile, "o/r", 7, { now: t0 + 3_600_000 }), "wait", "not twice in 12 hours");
+    recordDelegated(stateFile, "o/r", 7, { decision: "approve", now: t0 + 13 * 3_600_000 });
+    recordDelegated(stateFile, "o/r", 7, { decision: "approve", now: t0 + 26 * 3_600_000 });
+    assert.equal(delegateGuard(stateFile, "o/r", 7, { now: t0 + 40 * 3_600_000 }), "owner_task", "back three times: the owner looks");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+  const c = delegateComment({ decision: "close", instructions: "Already on main in ciba.ts.", reason: "done" });
+  assert.match(c, /Decided by the factory: Closed/);
+  assert.match(c, /reopen the issue/);
+});

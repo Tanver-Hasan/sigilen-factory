@@ -23,6 +23,7 @@ import { usedBuildSlots } from "./drivers/stream-tracker.mjs";
 import { SWITCHES, isOn, readSwitches, setSwitch } from "./switches.mjs";
 import { listPapercuts, resolvePapercut } from "./papercuts.mjs";
 import { recentAutomaticDecisions } from "./autonomy.mjs";
+import { OWNER_TASK_LABEL, delegateComment, delegateGuard, parseDelegateDecision, recordDelegated } from "./delegate.mjs";
 import { recordUpload, restoreDrill } from "./offsite-backup.mjs";
 import { backupState, buildBlockedList, buildInbox, buildIssueContext, checkCredentials, cliVersions, createWatchdog, digestText, freeDiskGb, latestBackupDir, parseSuggestion, runSelfTest, uploadBackup, validateRepoConfig, verifyBackup, weeklyReport } from "./ops.mjs";
 import fs from "node:fs";
@@ -578,8 +579,71 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
   app.get("/api/e2e/last", (c) => c.json(e2e));
   app.post("/api/e2e/run", async (c) => c.json(await runE2e()));
   app.post("/api/inbox/suggest-all", async (c) => c.json({ computed: await precomputeSuggestions() }));
+
+  // Delegated decisions (FACTORY_DELEGATE_DECISIONS=true): the factory answers Needs you itself. Questions and blocked
+  // work get a decision from an agent that follows the owner's rules (prompts/owner-delegate.md); issues the
+  // coordinator found ready are queued. Every decision is written on the issue with how to undo it. Steps that need
+  // the owner's own hands are labelled owner-task and leave Needs you.
+  async function delegateDecisions(limit = Number(process.env.FACTORY_DELEGATE_PER_PASS) || 6) {
+    if (process.env.FACTORY_DELEGATE_DECISIONS !== "true") return { decided: [], queued: [] };
+    const config = loadConfig();
+    const repoConfig = getRepoConfig(config, getFocusTarget().repo);
+    const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
+    const { owner, name } = repoConfig;
+    const labels = config.labels;
+    const stateFile = config.runtime.stateFile;
+    const decided: Array<{ issue: number; decision: string }> = [];
+    for (const n of (await waitingIssues()).slice(0, 40)) {
+      if (decided.length >= limit) break;
+      const guard = delegateGuard(stateFile, repoFull, n);
+      if (guard === "wait") continue;
+      let d = guard === "owner_task" ? { decision: "owner_task", instructions: "The factory decided this issue three times and it came back each time. Please look at it yourself.", reason: "Deciding it again would only loop." } : null;
+      if (!d) {
+        const { ctx } = await issueContextFor(n);
+        const base = path.join(config.runtime.reposDir, repoConfig.name);
+        const res = await invokeAgent({ config, state: getSharedStateStore(), logger, role: "verifier", tier: "standard", readOnly: true, prompt: renderPrompt("owner-delegate", { REPO: repoFull, ISSUE_NUMBER: n, CONTEXT: ctx.markdown }), worktreePath: base, baseRepoPath: base, driverOrder: helperDriverOrder(config) }).catch(() => null);
+        d = res?.ok ? parseDelegateDecision(extractFinalJson(res.stdout)) : null;
+        if (!d) continue;
+      }
+      const comment = delegateComment(d as { decision: string; instructions: string; reason: string });
+      try {
+        if (d.decision === "approve") {
+          await submitOwnerApproval({ repoKey: repoConfig.name, issueNumber: n, comment });
+        } else if (d.decision === "close") {
+          const item = getSharedStateStore().getItem(repoFull, n) || {};
+          if (item.prNumber) await closePullRequest(owner, name, item.prNumber, `Closing: issue #${n} was closed by the factory's delegated decision. The branch is kept.`).catch(() => {});
+          await closeIssue(owner, name, n, comment);
+        } else if (d.decision === "defer") {
+          await editIssueLabels(owner, name, n, { add: ["deferred"], remove: [labels.needsApproval, labels.queued, labels.blocked] });
+          await commentOnIssue(owner, name, n, comment).catch(() => {});
+        } else {
+          await editIssueLabels(owner, name, n, { add: [OWNER_TASK_LABEL], remove: [labels.needsApproval, labels.queued, labels.blocked] });
+          await commentOnIssue(owner, name, n, comment).catch(() => {});
+        }
+        recordDelegated(stateFile, repoFull, n, { decision: d.decision, reason: d.reason });
+        decided.push({ issue: n, decision: d.decision });
+      } catch (err) {
+        logger.warn("delegate_decision_failed", { issue: n, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+    // Issues the coordinator found ready are queued; the epic order decides when each starts.
+    const parked = new Set(parkedLabelsFor(repoConfig, stateFile));
+    const queued: number[] = [];
+    for (const r of readyToQueue(stateFile, repoFull).slice(0, Number(process.env.FACTORY_DELEGATE_QUEUE_PER_PASS) || 20)) {
+      const issue = await fetchSingleIssue(owner, name, r.number).catch(() => null);
+      const names = ((issue?.labels || []) as Array<string | { name?: string }>).map((l) => (typeof l === "string" ? l : l?.name || ""));
+      if (!issue || String(issue.state || "OPEN").toUpperCase() !== "OPEN" || names.includes(labels.queued) || names.includes("deferred") || names.includes(OWNER_TASK_LABEL)) continue;
+      if (names.some((l) => parked.has(l)) && !names.includes("unparked")) continue;
+      await editIssueLabels(owner, name, r.number, { add: [labels.queued], remove: [labels.needsApproval] }).catch(() => {});
+      queued.push(r.number);
+    }
+    if (decided.length || queued.length) logger.info("delegate_pass_done", { repo: repoFull, decided, queued });
+    return { decided, queued };
+  }
+  app.post("/api/inbox/delegate", async (c) => c.json(await delegateDecisions()));
   if (process.env.FACTORY_PRECOMPUTE_SUGGESTIONS !== "false") {
     new Cron(process.env.FACTORY_PRECOMPUTE_SUGGESTIONS_CRON || "*/30 * * * *", { protect: true }, () => void precomputeSuggestions().catch(() => {}));
+    new Cron(process.env.FACTORY_DELEGATE_CRON || "*/15 * * * *", { protect: true }, () => void delegateDecisions().catch(() => {}));
   }
   new Cron(process.env.FACTORY_DECISION_DIGEST_CRON || "0 9 * * *", { protect: true }, async () => {
     const { items, groups } = await groupedSuggestions().catch(() => ({ items: [], groups: {} as Record<string, number[]> }));
