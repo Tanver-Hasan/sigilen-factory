@@ -32,6 +32,7 @@ import {
   syncPipelinesWithTrackedItems,
   dropQuietCards,
   updateIssuePipeline,
+  usedBuildSlots,
 } from "./drivers/stream-tracker.mjs";
 
 // Process-wide claim set shared across all concurrent runFactoryPass() calls
@@ -54,6 +55,24 @@ export function releaseGlobalIssueClaim(repoFull, issueNumber) {
 
 export function isGloballyClaimed(repoFull, issueNumber) {
   return globallyClaimedIssues.has(`${repoFull}#${issueNumber}`);
+}
+
+/** Issues of this repository that some pass in this process holds a claim on right now. */
+export function globalClaimCount(repoFull) {
+  let n = 0;
+  for (const key of globallyClaimedIssues) if (key.startsWith(`${repoFull}#`)) n += 1;
+  return n;
+}
+
+/**
+ * Is there room for one more build, counted across every pass in the process? Each pass used to size itself from
+ * the slots free when it began. After the restart of 30 Nov a boot pass (3 free) and a webhook pass started 28
+ * seconds later (2 free) both claimed, and five builds ran with three slots. The count is taken after the claim is
+ * reserved, so two passes cannot both take the last slot.
+ * @param {{ claimed: number, codingPipelines?: number, cap: number }} input
+ */
+export function withinBuildSlots({ claimed, codingPipelines = 0, cap }) {
+  return Math.max(claimed, codingPipelines) <= Math.max(1, Number(cap) || 1);
 }
 import {
   extractFinalJson,
@@ -2584,6 +2603,14 @@ export async function runFactoryPass({
     maxItems: maxSubtasks,
     reserveDeploySlots: waitForPrDeploy,
     claimNext: async ({ activeIssues, activeDriverCounts }) => {
+      // One limit for the whole process: builds claimed by any pass, or still coding after a restart resumed them.
+      const slotsAllowClaim = () => {
+        const cap = Number(config.runtime.concurrency) || 2;
+        const codingPipelines = usedBuildSlots({ pipelines: getLiveAgentsSnapshot().pipelines || [], stageOf: (p) => state.getItem?.(p.repo, p.issueNumber)?.stage });
+        const ok = withinBuildSlots({ claimed: globalClaimCount(repoFull), codingPipelines, cap });
+        if (!ok) logger.info("claim_skipped_slots_full", { repo: repoFull, cap, claimed: globalClaimCount(repoFull), codingPipelines });
+        return ok;
+      };
       // 1. Try primary active Epic first
       const { assignment: precheck, healthyPool } = assignDriver(activeDriverCounts);
       if (!precheck || healthyPool.length === 0) {
@@ -2591,6 +2618,10 @@ export async function runFactoryPass({
       }
       const primary = await tryClaimFromEpic(activeEpicNumber, activeIssues);
       if (primary.issue && reserveGlobalIssueClaim(repoFull, primary.issue.number)) {
+        if (!slotsAllowClaim()) {
+          releaseGlobalIssueClaim(repoFull, primary.issue.number);
+          return null;
+        }
         claimedIssueNumbers.add(primary.issue.number);
         const { assignment: assigned } = assignDriver(activeDriverCounts);
         if (!assigned) {
@@ -2671,6 +2702,10 @@ export async function runFactoryPass({
         for (const cand of candidates) {
           const candClaim = await tryClaimFromEpic(cand.number, activeIssues).catch(() => null);
           if (candClaim?.issue && reserveGlobalIssueClaim(repoFull, candClaim.issue.number)) {
+            if (!slotsAllowClaim()) {
+              releaseGlobalIssueClaim(repoFull, candClaim.issue.number);
+              return null;
+            }
             claimedIssueNumbers.add(candClaim.issue.number);
             const { assignment: assigned } = assignDriver(activeDriverCounts);
             if (!assigned) {

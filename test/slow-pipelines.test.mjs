@@ -494,3 +494,20 @@ test("the custom-role journey creates, checks and always deletes its role, and s
   assert.equal(JSON.stringify(noScope).includes('"s"'), false, "no secret in the result");
   assert.match((await runCustomRoleJourney({ base: "https://x" })).skipped, /missing FACTORY_TEST_TENANT_CLIENT_ID/);
 });
+
+test("builds are capped across every pass in the process", async () => {
+  const { globalClaimCount, releaseGlobalIssueClaim, reserveGlobalIssueClaim, withinBuildSlots } = await import("../src/orchestrator.mjs");
+  const repo = "o/slots";
+  const take = (n) => reserveGlobalIssueClaim(repo, n) && (withinBuildSlots({ claimed: globalClaimCount(repo), cap: 3 }) || (releaseGlobalIssueClaim(repo, n), false));
+  try {
+    // A boot pass and a webhook pass interleave their claims: only three succeed.
+    const results = [490, 474, 1092, 1099, 457].map(take);
+    assert.deepEqual(results, [true, true, true, false, false]);
+    assert.equal(globalClaimCount(repo), 3);
+    releaseGlobalIssueClaim(repo, 490);
+    assert.equal(take(1099), true, "a finished build frees its slot");
+    assert.equal(withinBuildSlots({ claimed: 1, codingPipelines: 4, cap: 3 }), false, "builds resumed after a restart count too");
+  } finally {
+    for (const n of [490, 474, 1092, 1099, 457]) releaseGlobalIssueClaim(repo, n);
+  }
+});
