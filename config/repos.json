@@ -253,6 +253,7 @@
         "timeoutMin": 15,
         "paths": [
           "packages/ui/",
+          "packages/branding/",
           "packages/server/src/",
           "packages/dashboard/",
           "packages/super-admin/"
