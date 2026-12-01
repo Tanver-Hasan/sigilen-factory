@@ -7,7 +7,7 @@ import test from "node:test";
 import { diagnoseIssue } from "../src/diagnose.mjs";
 import { dropQuietCards, finishIssuePipeline, getLiveAgentsSnapshot, startIssuePipeline, updateIssuePipeline } from "../src/drivers/stream-tracker.mjs";
 import { autoRetriedWithoutWork, selectAutoUnblockCandidates } from "../src/orchestrator.mjs";
-import { createIssueWorktree, isUsableWorktree, removeIssueWorktree, resetWorktreeRefCounts } from "../src/worktree.mjs";
+import { commitAndPush, createIssueWorktree, isUsableWorktree, removeIssueWorktree, resetWorktreeRefCounts } from "../src/worktree.mjs";
 
 const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd, stdio: "pipe" }).toString();
 
@@ -106,6 +106,76 @@ test("a locked worktree record whose folder is gone (an add cut off by a restart
     assert.equal(relinked.resumed, false);
     assert.equal(fs.readFileSync(path.join(target, "work.txt"), "utf8"), "pushed work\n");
   } finally {
+    resetWorktreeRefCounts();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+/** A bare origin with main, a clone in repos/r, and `factory/issue-<n>-<slug>` pushed with one commit. */
+function seedOrigin(tmp, branch) {
+  git(tmp, "init", "-q", "--bare", "-b", "main", "origin.git");
+  const seed = path.join(tmp, "seed");
+  git(tmp, "clone", "-q", path.join(tmp, "origin.git"), seed);
+  fs.writeFileSync(path.join(seed, "a.txt"), "a\n");
+  git(seed, "add", "-A");
+  git(seed, "commit", "-q", "-m", "base");
+  git(seed, "push", "-q", "origin", "HEAD:main");
+  git(seed, "checkout", "-q", "-b", branch);
+  fs.writeFileSync(path.join(seed, "work.txt"), "pushed work\n");
+  git(seed, "add", "-A");
+  git(seed, "commit", "-q", "-m", "work");
+  git(seed, "push", "-q", "origin", `HEAD:${branch}`);
+  const reposDir = path.join(tmp, "repos");
+  fs.mkdirSync(reposDir);
+  git(reposDir, "clone", "-q", path.join(tmp, "origin.git"), "r");
+  return { seed, reposDir, worktreesDir: path.join(tmp, "wt"), base: path.join(reposDir, "r"), repoConfig: { owner: "o", name: "r", defaultBranch: "main" } };
+}
+
+test("the plain checkout continues in the race partner's worktree when only its -alt branch was pushed", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vf-alt-"));
+  resetWorktreeRefCounts();
+  try {
+    const branch = "factory/issue-9-budget-alt";
+    const { reposDir, worktreesDir, base, repoConfig } = seedOrigin(tmp, branch);
+    const alt = path.join(worktreesDir, "r-issue-9-alt");
+    git(base, "worktree", "add", "-q", "-B", branch, alt, `origin/${branch}`);
+
+    const wt = await createIssueWorktree({ reposDir, worktreesDir, repoConfig, issueNumber: 9, title: "A different title now" });
+    assert.equal(wt.worktreePath, alt, "it continues where the branch is checked out, instead of failing to add it twice");
+    assert.equal(wt.branch, branch);
+    assert.equal(wt.resumed, true);
+    assert.equal(fs.existsSync(path.join(worktreesDir, "r-issue-9")), false);
+  } finally {
+    resetWorktreeRefCounts();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("a push rejected because someone else pushed to the branch takes their commits in and pushes again", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vf-push-"));
+  resetWorktreeRefCounts();
+  const prevName = process.env.FACTORY_GIT_NAME;
+  try {
+    const branch = "factory/issue-10-saml";
+    const { seed, reposDir, worktreesDir, repoConfig } = seedOrigin(tmp, branch);
+    const wt = await createIssueWorktree({ reposDir, worktreesDir, repoConfig, issueNumber: 10, title: "saml" });
+    assert.equal(wt.branch, branch);
+
+    // Another author (Devin's GitHub integration on #1434) pushes a commit to the same branch.
+    fs.writeFileSync(path.join(seed, "generated.md"), "regenerated\n");
+    git(seed, "add", "-A");
+    git(seed, "commit", "-q", "-m", "Regenerate docs");
+    git(seed, "push", "-q", "origin", `HEAD:${branch}`);
+
+    fs.writeFileSync(path.join(wt.worktreePath, "fix.txt"), "factory fix\n");
+    await commitAndPush(wt.worktreePath, branch, "factory fix");
+
+    const remoteFiles = git(tmp, "--git-dir", path.join(tmp, "origin.git"), "ls-tree", "--name-only", branch).split("\n").filter(Boolean);
+    assert.ok(remoteFiles.includes("fix.txt"), "the factory's commit is on the branch");
+    assert.ok(remoteFiles.includes("generated.md"), "the other author's commit is kept");
+  } finally {
+    if (prevName === undefined) delete process.env.FACTORY_GIT_NAME;
+    else process.env.FACTORY_GIT_NAME = prevName;
     resetWorktreeRefCounts();
     fs.rmSync(tmp, { recursive: true, force: true });
   }

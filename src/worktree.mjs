@@ -197,6 +197,23 @@ export async function clearStaleWorktreeRecord(basePath, worktreePath) {
   return true;
 }
 
+/**
+ * The worktree path that has `branch` checked out, or null.
+ * @param {string} basePath
+ * @param {string} branch
+ * @returns {Promise<string | null>}
+ */
+export async function worktreeHoldingBranch(basePath, branch) {
+  const list = await runCmd("git", ["-C", basePath, "worktree", "list", "--porcelain"], { timeoutMs: 30_000 });
+  if (list.code !== 0) return null;
+  let current = null;
+  for (const line of String(list.stdout || "").split("\n")) {
+    if (line.startsWith("worktree ")) current = line.slice("worktree ".length).trim();
+    else if (line.trim() === `branch refs/heads/${branch}` && current) return current;
+  }
+  return null;
+}
+
 export async function createIssueWorktree({ reposDir, worktreesDir, repoConfig, issueNumber, title, variant = "" }) {
   const basePath = await ensureBaseRepo(reposDir, repoConfig);
   fs.mkdirSync(worktreesDir, { recursive: true });
@@ -248,6 +265,18 @@ export async function createIssueWorktree({ reposDir, worktreesDir, repoConfig, 
     if (existing) {
       branch = existing;
       remoteCheck = await runCmd("git", ["-C", basePath, "rev-parse", "--verify", `origin/${branch}`]);
+    }
+  }
+  // The branch may already be checked out in another worktree: when the race partner ("-alt") won the implementer
+  // race only its branch is pushed, and the lookup above finds it for the plain checkout. Adding it a second time
+  // failed with "already checked out at …-alt" (#1143 sat for hours); continue in the checkout that holds it.
+  if (remoteCheck.code === 0) {
+    const holder = await worktreeHoldingBranch(basePath, branch);
+    if (holder && path.resolve(holder) !== path.resolve(worktreePath) && (await isUsableWorktree(holder))) {
+      const holderKey = path.resolve(holder);
+      worktreeRefCounts.set(holderKey, (worktreeRefCounts.get(holderKey) || 0) + 1);
+      console.warn(JSON.stringify({ level: "warn", event: "worktree_reused_branch_holder", issue: issueNumber, branch, worktreePath: holder }));
+      return { basePath, worktreePath: holder, branch, resumed: true };
     }
   }
   // A retry must not inherit a polluted branch (e.g. #1161: ~381 files vs main for a metering change): rebuild it from
@@ -453,9 +482,31 @@ export async function commitAndPush(worktreePath, branch, commitMessage) {
     );
   }
   if (process.env.FACTORY_DRY_RUN === "true") return;
-  await runCmdOrThrow("git", [...gitAuthArgs(), "-C", worktreePath, "push", "--no-verify", "-u", "origin", branch], {
-    timeoutMs: 120_000,
-  });
+  const push = () => runCmd("git", [...gitAuthArgs(), "-C", worktreePath, "push", "--no-verify", "-u", "origin", branch], { timeoutMs: 120_000 });
+  const first = await push();
+  if (first.code === 0) return;
+  const rejectedText = `${first.stderr || ""}\n${first.stdout || ""}`;
+  // Someone else pushed to this branch (Devin's GitHub integration regenerating docs on #1434's draft PR): take their
+  // commits in and push again. Without this every later push was rejected ("non-fast-forward") and the issue sat at
+  // "Gate A passed" with nothing running. A conflict with their commits is left for the fixer, as before.
+  if (/non-fast-forward|fetch first|\[rejected\]/i.test(rejectedText)) {
+    const fetched = await runCmd("git", [...gitAuthArgs(), "-C", worktreePath, "fetch", "--no-tags", "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`], { timeoutMs: 120_000 });
+    if (fetched.code === 0) {
+      const gitName = process.env.FACTORY_GIT_NAME || "VerifyX Factory";
+      const gitEmail = process.env.FACTORY_GIT_EMAIL || "verifyx-factory@users.noreply.github.com";
+      const merged = await runCmd("git", ["-c", `user.name=${gitName}`, "-c", `user.email=${gitEmail}`, "-C", worktreePath, "merge", "--no-edit", "--no-verify", `origin/${branch}`], { timeoutMs: 120_000 });
+      if (merged.code === 0) {
+        const second = await push();
+        if (second.code === 0) {
+          console.warn(JSON.stringify({ level: "warn", event: "push_integrated_remote_commits", branch }));
+          return;
+        }
+      } else {
+        await runCmd("git", ["-C", worktreePath, "merge", "--abort"]);
+      }
+    }
+  }
+  throw new Error(`Command failed (git push --no-verify -u origin ${branch} -> exit ${first.code}): ${String(first.stderr || first.stdout || "").trim().replace(/\s*\n\s*/g, " | ")}`);
 }
 
 const warmDir = (worktreesDir, repoConfig, i) => path.join(worktreesDir, `_warm-${repoConfig.name}-${i}`);
