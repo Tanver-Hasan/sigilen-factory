@@ -172,6 +172,31 @@ export async function clearBrokenWorktree(basePath, worktreesDir, worktreePath) 
   return { aside: moved && hadLink ? aside : null };
 }
 
+/**
+ * Drop git's record of a worktree whose folder is gone, so a new checkout can be made at that path.
+ * A `git worktree add` cut off by a restart leaves its record locked ("initializing") with no folder. `git worktree
+ * prune` skips locked records, so every later add failed with "already checked out at": PR #1347's PR Pilot run
+ * failed that way every 10 minutes and the pull request never moved. Only the record for this path is unlocked.
+ * @param {string} basePath
+ * @param {string} worktreePath
+ * @returns {Promise<boolean>} true when a stale record was found and cleared
+ */
+export async function clearStaleWorktreeRecord(basePath, worktreePath) {
+  if (fs.existsSync(worktreePath)) return false;
+  const list = await runCmd("git", ["-C", basePath, "worktree", "list", "--porcelain"], { timeoutMs: 30_000 });
+  if (list.code !== 0) return false;
+  const target = path.resolve(worktreePath);
+  const registered = String(list.stdout || "")
+    .split("\n")
+    .filter((line) => line.startsWith("worktree "))
+    .map((line) => line.slice("worktree ".length).trim())
+    .find((p) => path.resolve(p) === target);
+  if (!registered) return false;
+  await runCmd("git", ["-C", basePath, "worktree", "unlock", registered], { timeoutMs: 30_000 });
+  await runCmd("git", ["-C", basePath, "worktree", "prune"], { timeoutMs: 30_000 });
+  return true;
+}
+
 export async function createIssueWorktree({ reposDir, worktreesDir, repoConfig, issueNumber, title, variant = "" }) {
   const basePath = await ensureBaseRepo(reposDir, repoConfig);
   fs.mkdirSync(worktreesDir, { recursive: true });
@@ -185,6 +210,13 @@ export async function createIssueWorktree({ reposDir, worktreesDir, repoConfig, 
   const refKey = path.resolve(worktreePath);
   const acquireRef = () => worktreeRefCounts.set(refKey, (worktreeRefCounts.get(refKey) || 0) + 1);
 
+  // A symlink at the checkout path is never the factory's checkout (an agent made #1451's point at its race
+  // partner's "-alt" folder, which was later removed). A dangling one reads as missing to fs.existsSync while git
+  // refuses the path ("already exists"), so every attempt failed. A link holds no work: remove it.
+  if (fs.lstatSync(worktreePath, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    fs.unlinkSync(worktreePath);
+    console.warn(JSON.stringify({ level: "warn", event: "worktree_symlink_removed", issue: issueNumber, worktreePath }));
+  }
   if (fs.existsSync(worktreePath) && !(await isUsableWorktree(worktreePath))) {
     const cleared = await clearBrokenWorktree(basePath, worktreesDir, worktreePath);
     console.warn(JSON.stringify({ level: "warn", event: "worktree_broken_recreated", issue: issueNumber, worktreePath, keptAs: cleared.aside }));
@@ -201,6 +233,10 @@ export async function createIssueWorktree({ reposDir, worktreesDir, repoConfig, 
       branch: currentBranch && currentBranch !== "HEAD" ? currentBranch : branch,
       resumed: true,
     };
+  }
+
+  if (await clearStaleWorktreeRecord(basePath, worktreePath)) {
+    console.warn(JSON.stringify({ level: "warn", event: "worktree_stale_record_cleared", issue: issueNumber, worktreePath }));
   }
 
   // Check if branch already exists on origin (e.g. PR shepherd resuming)

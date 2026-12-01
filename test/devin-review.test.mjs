@@ -199,6 +199,12 @@ test("collectActionablePrFeedback collects threads, CHANGES_REQUESTED bodies, an
         { id: "IC_2", author: { login: "cloudflare-workers-and-pages[bot]" }, body: "Deploying with Cloudflare Workers preview URL..." },
         { id: "IC_3", author: { login: "Tanver-Hasan" }, body: "<!-- factory-shepherd:addressed -->\nAddressed 1 PR review comment(s)." },
         { id: "IC_4", author: { login: "devin-ai-integration[bot]" }, body: "Already handled comment from earlier pass." },
+        // Cursor's rollout status notice (PR #1347): a deployment status, not review feedback.
+        {
+          id: "IC_5",
+          author: { login: "cursor[bot]" },
+          body: "**Rollout plan could not be created** · [Rollout details](https://cursor.com/automations/rollouts)\n\nRollout plan could not be created because the team reached its usage limit.\n<!-- cursor:planning-failed -->\n<!-- cursor:sticky:change-monitor-plan -->",
+        },
       ],
     },
   };
