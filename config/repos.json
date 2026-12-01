@@ -8,7 +8,7 @@
   },
   "defaults": {
     "mergePolicy": {
-      "mode": "auto-verified",
+      "mode": "auto-all-verified",
       "mergeMethod": "squash",
       "deleteBranch": true,
       "lowRiskLabels": [
@@ -199,7 +199,8 @@
           "vault",
           "signer",
           "needs-owner-approval"
-        ]
+        ],
+        "mode": "auto-all-verified"
       },
       "parking": {
         "labels": [
@@ -304,7 +305,10 @@
         ".github/"
       ],
       "serializePathPrefixes": [],
-      "requiredCiChecks": []
+      "requiredCiChecks": [],
+      "mergePolicy": {
+        "mode": "auto-all-verified"
+      }
     },
     "verifyx-playground": {
       "owner": "Tanver-Hasan",
@@ -346,7 +350,10 @@
         "wrangler.toml"
       ],
       "serializePathPrefixes": [],
-      "requiredCiChecks": []
+      "requiredCiChecks": [],
+      "mergePolicy": {
+        "mode": "auto-all-verified"
+      }
     },
     "verifyx-www": {
       "owner": "Tanver-Hasan",
@@ -386,7 +393,10 @@
         "wrangler.toml"
       ],
       "serializePathPrefixes": [],
-      "requiredCiChecks": []
+      "requiredCiChecks": [],
+      "mergePolicy": {
+        "mode": "auto-all-verified"
+      }
     }
   }
 }
