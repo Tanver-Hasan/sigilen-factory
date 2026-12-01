@@ -23,7 +23,7 @@ export function loadConfig(configPath = path.join(FACTORY_ROOT, "config", "repos
     mergeModeEnv === "auto-low-risk" ||
     mergeModeEnv === "auto-verified" ||
     mergeModeEnv === "human-only"
-      ? { mode: mergeModeEnv }
+      ? { mode: mergeModeEnv, envMode: mergeModeEnv }
       : {}),
   };
 

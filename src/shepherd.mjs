@@ -1666,9 +1666,10 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
         (Boolean(saved?.gateAResults?.passed) && pr.headRefName?.startsWith("factory/issue-")));
     // Judge the PR as it is on GitHub now; the stored file list predates later fix commits.
     const { changedFiles, linesChanged, fileListTruncated } = livePrChangeSet(pr, saved);
+    // The repository's own overrides (repoConfig.mergePolicy) apply on top of the global policy.
+    const mergePolicy = effectiveMergePolicy(config.mergePolicy, repoConfig);
     let decision = evaluateMergePolicy({
-      // The repository's own overrides (repoConfig.mergePolicy) apply on top of the global policy.
-      mergePolicy: effectiveMergePolicy(config.mergePolicy, repoConfig),
+      mergePolicy,
       repoConfig,
       issueLabels: saved?.labels ?? [],
       changedFiles,
@@ -1678,7 +1679,8 @@ export async function shepherdOpenPrs({ config, repoConfig, state, logger, onlyP
       unresolvedThreads: 0,
       devinReviewClear: true,
     });
-    if (decision.action === "auto_merge" && fileListTruncated) {
+    // A truncated file list only matters when the policy checks paths (auto-all-verified does not).
+    if (decision.action === "auto_merge" && fileListTruncated && mergePolicy.mode !== "auto-all-verified") {
       decision = { action: "park_for_human", autoMerge: false, reasons: ["pr_file_list_truncated"] };
     }
 

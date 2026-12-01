@@ -15,9 +15,14 @@ export function matchesRiskPath(file, entry) {
   return p.startsWith("**/") ? `/${file}`.includes(`/${p.slice(3)}`) : String(file).startsWith(p);
 }
 
-/** The merge policy for one repository: the global policy with the repository's `mergePolicy` overrides on top. */
+/**
+ * The merge policy for one repository: the global policy with the repository's `mergePolicy` overrides on top (its
+ * `mode` included). FACTORY_MERGE_POLICY=human-only is the emergency stop and wins over every repository.
+ */
 export function effectiveMergePolicy(globalPolicy, repoConfig) {
-  return { ...(globalPolicy || {}), ...(repoConfig?.mergePolicy || {}) };
+  const merged = { ...(globalPolicy || {}), ...(repoConfig?.mergePolicy || {}) };
+  if (globalPolicy?.envMode === "human-only") merged.mode = "human-only";
+  return merged;
 }
 
 export function evaluateMergePolicy({

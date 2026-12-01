@@ -19,7 +19,8 @@ data:
   FACTORY_IMPLEMENTER_FAILOVER: "cursor"
   FACTORY_VERIFIER_DRIVER: "cursor"
   FACTORY_VERIFIER_FAILOVER: "claude"
-  FACTORY_MERGE_POLICY: "auto-low-risk"
+  # Per-repo modes in config/repos.json win over this; "human-only" stops every automatic merge.
+  FACTORY_MERGE_POLICY: "auto-all-verified"
   FACTORY_MAX_FIX_RETRIES: "3"
   FACTORY_MAX_VERIFY_CYCLES: "2"
   FACTORY_STEP_TIMEOUT_MIN: "35"

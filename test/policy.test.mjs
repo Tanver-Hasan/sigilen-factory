@@ -113,7 +113,8 @@ test("checkForbiddenGateFiles blocks weakening CI/baseline files unless ci/tooli
 });
 
 test("VerifyX graduated autonomy: a verified change to the core packages merges itself; risky labels, paths and sizes park", () => {
-  const policy = effectiveMergePolicy({ ...config.mergePolicy, mode: "auto-verified" }, verifyx);
+  // VerifyX runs auto-all-verified for now; its graduated settings stay in config for when the mode goes back.
+  const policy = { ...effectiveMergePolicy(config.mergePolicy, verifyx), mode: "auto-verified" };
   const core = [
     "packages/server/src/handlers/token.ts",
     "packages/server/src/handlers/token.test.ts",
@@ -149,4 +150,19 @@ test("risk entries: path prefixes, and **/x for a segment anywhere; a repo's mer
   const merged = effectiveMergePolicy({ mode: "auto-verified", mergeMethod: "squash", requireHumanLabels: ["a", "b"] }, { mergePolicy: { requireHumanLabels: ["a"] } });
   assert.deepEqual(merged, { mode: "auto-verified", mergeMethod: "squash", requireHumanLabels: ["a"] });
   assert.deepEqual(effectiveMergePolicy({ mode: "human-only" }, {}), { mode: "human-only" });
+});
+
+test("for now every clean, verified PR merges itself in every repo; FACTORY_MERGE_POLICY=human-only still stops all", () => {
+  for (const [name, repo] of Object.entries(config.repos)) {
+    // Even when the environment's mode is the old auto-low-risk default, the repository's mode wins.
+    assert.equal(effectiveMergePolicy({ ...config.mergePolicy, mode: "auto-low-risk", envMode: "auto-low-risk" }, repo).mode, "auto-all-verified", name);
+    assert.equal(effectiveMergePolicy({ ...config.mergePolicy, mode: "human-only", envMode: "human-only" }, repo).mode, "human-only", `${name}: emergency stop`);
+  }
+  const policy = effectiveMergePolicy(config.mergePolicy, verifyx);
+  const risky = { mergePolicy: policy, repoConfig: verifyx, issueLabels: ["security", "priority:P0", "vault"], changedFiles: ["migrations/0251_x.sql", "packages/vault/src/kms.ts", ".github/workflows/deploy.yml", "pnpm-lock.yaml"], linesChanged: 5000, ciGreen: true, verifierPassed: true, unresolvedThreads: 0 };
+  assert.equal(evaluateMergePolicy(risky).action, "auto_merge", "labels, paths and size no longer stop a verified PR");
+  assert.equal(evaluateMergePolicy({ ...risky, ciGreen: false }).action, "wait", "CI must be green");
+  assert.equal(evaluateMergePolicy({ ...risky, verifierPassed: false }).action, "wait", "Gate B must have passed");
+  assert.equal(evaluateMergePolicy({ ...risky, unresolvedThreads: 2 }).action, "wait", "every review thread must be resolved");
+  assert.equal(evaluateMergePolicy({ ...risky, issueLabels: ["needs-owner-approval"] }).action, "park_for_human", "owner-approval issues still park");
 });
