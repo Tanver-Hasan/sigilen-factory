@@ -1,3 +1,4 @@
+import os from "node:os";
 import { CRITERIA_FILE, criteriaFromBrief, criteriaGap, mergeStatuses, readBackCriteria } from "./criteria.mjs";
 import { captureUiScreenshots, screenshotsSection } from "./ui-screenshots.mjs";
 import { appCheckSection, runAppCheck } from "./app-check.mjs";
@@ -1362,6 +1363,42 @@ export function generatedFilesRegenCommands(repoConfig) {
 const SIZE_EXEMPT = /(^|\/)(pnpm-lock\.yaml|package-lock\.json|yarn\.lock)$|\.(md|mdx|snap|txt)$|\.test\.[a-z]+$|(^|\/)__tests__\//;
 
 /** Lines changed against the merge base (tracked edits plus new files), excluding tests, docs, generated and lock files. */
+/**
+ * Lines a JSON file really changed, ignoring layout. A formatter run reflowed all of
+ * docs/security/threat-model/threats.json (about 4,700 lines of whitespace), the size check counted it as code, and
+ * #490 was failed for a 664-line change after three fixer rounds that could not find what to cut. Both versions
+ * are parsed and written out the same way, then compared; a file that does not parse is counted as it is.
+ */
+export async function jsonChangedLines(worktreePath, base, file, raw) {
+  const before = await runCmd("git", ["-C", worktreePath, "show", `${base}:${file}`], { timeoutMs: 30_000 });
+  let after = "";
+  try {
+    after = fs.readFileSync(path.join(worktreePath, file), "utf8");
+  } catch {
+    return raw;
+  }
+  let a;
+  let b;
+  try {
+    a = JSON.stringify(JSON.parse(before.code === 0 ? before.stdout : "null"), null, 2);
+    b = JSON.stringify(JSON.parse(after), null, 2);
+  } catch {
+    return raw;
+  }
+  if (a === b) return 0;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vf-json-"));
+  try {
+    fs.writeFileSync(path.join(dir, "a.json"), a + "\n");
+    fs.writeFileSync(path.join(dir, "b.json"), b + "\n");
+    const res = await runCmd("git", ["diff", "--no-index", "--numstat", path.join(dir, "a.json"), path.join(dir, "b.json")], { timeoutMs: 30_000 });
+    const [ins, del] = String(res.stdout || "").split("\t");
+    const n = (Number(ins) || 0) + (Number(del) || 0);
+    return Number.isFinite(n) && n > 0 ? Math.min(n, raw) : raw;
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 export async function countChangedLines(worktreePath, repoConfig) {
   const generated = new Set((repoConfig?.generatedFiles || []).map((x) => x.path));
   const counted = (f) => f && !generated.has(f) && !SIZE_EXEMPT.test(f);
@@ -1371,7 +1408,9 @@ export async function countChangedLines(worktreePath, repoConfig) {
     const numstat = await runCmd("git", ["-C", worktreePath, "diff", "--numstat", base]);
     for (const row of String(numstat.stdout || "").split("\n")) {
       const [a, d, f] = row.split("\t");
-      if (counted(f)) lines += (Number(a) || 0) + (Number(d) || 0);
+      if (!counted(f)) continue;
+      const raw = (Number(a) || 0) + (Number(d) || 0);
+      lines += f.endsWith(".json") && raw > 50 ? await jsonChangedLines(worktreePath, base, f, raw) : raw;
     }
   }
   const untracked = await runCmd("git", ["-C", worktreePath, "ls-files", "--others", "--exclude-standard"]);

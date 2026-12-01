@@ -511,3 +511,27 @@ test("builds are capped across every pass in the process", async () => {
     for (const n of [490, 474, 1092, 1099, 457]) releaseGlobalIssueClaim(repo, n);
   }
 });
+
+test("the size check ignores a formatter's reflow of a JSON file", async () => {
+  const { countChangedLines } = await import("../src/gates.mjs");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vf-size-"));
+  try {
+    git(tmp, "init", "-q", "--bare", "-b", "main", "origin.git");
+    const w = path.join(tmp, "w");
+    git(tmp, "clone", "-q", path.join(tmp, "origin.git"), w);
+    const doc = { assets: Array.from({ length: 120 }, (_, i) => ({ id: `a${i}`, boundaries: ["TB1", "TB2"], paths: [`p${i}`, `q${i}`] })) };
+    fs.mkdirSync(path.join(w, "docs"));
+    fs.writeFileSync(path.join(w, "docs/threats.json"), JSON.stringify(doc, null, 2) + "\n");
+    git(w, "add", "-A");
+    git(w, "commit", "-q", "-m", "base");
+    git(w, "push", "-q", "origin", "HEAD:main");
+    git(w, "fetch", "-q", "origin");
+    // A formatter puts short arrays on one line; one real entry is added.
+    const reflowed = JSON.stringify({ assets: [...doc.assets, { id: "new", boundaries: ["TB1"], paths: ["x"] }] }, null, 2).replace(/\[\n\s+("[^"]*")(?:,\n\s+("[^"]*"))?\n\s+\]/g, (m, x, y) => `[${x}${y ? ", " + y : ""}]`);
+    fs.writeFileSync(path.join(w, "docs/threats.json"), reflowed + "\n");
+    const lines = await countChangedLines(w, { defaultBranch: "main" });
+    assert.ok(lines > 0 && lines < 20, `counted ${lines} lines for one new entry`);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
