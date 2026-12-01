@@ -145,6 +145,19 @@ test("the plain checkout continues in the race partner's worktree when only its 
     assert.equal(wt.branch, branch);
     assert.equal(wt.resumed, true);
     assert.equal(fs.existsSync(path.join(worktreesDir, "r-issue-9")), false);
+
+    // The race variant never takes over another attempt's checkout: the race deletes the loser's folder, which
+    // would be the winner's too (#1143 looped that way). With its branch held elsewhere it fails, and the race is skipped.
+    const plain = path.join(worktreesDir, "r-issue-11");
+    const plainBranch = "factory/issue-11-budget-alt";
+    git(path.join(tmp, "seed"), "push", "-q", "origin", `HEAD:${plainBranch}`);
+    git(base, "fetch", "-q", "origin");
+    git(base, "worktree", "add", "-q", "-B", plainBranch, plain, `origin/${plainBranch}`);
+    await assert.rejects(
+      createIssueWorktree({ reposDir, worktreesDir, repoConfig, issueNumber: 11, title: "Budget", variant: "alt" }),
+      /already checked out/
+    );
+    assert.equal(fs.existsSync(path.join(worktreesDir, "r-issue-11-alt")), false);
   } finally {
     resetWorktreeRefCounts();
     fs.rmSync(tmp, { recursive: true, force: true });

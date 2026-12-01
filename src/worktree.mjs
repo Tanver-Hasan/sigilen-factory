@@ -270,7 +270,9 @@ export async function createIssueWorktree({ reposDir, worktreesDir, repoConfig, 
   // The branch may already be checked out in another worktree: when the race partner ("-alt") won the implementer
   // race only its branch is pushed, and the lookup above finds it for the plain checkout. Adding it a second time
   // failed with "already checked out at …-alt" (#1143 sat for hours); continue in the checkout that holds it.
-  if (remoteCheck.code === 0) {
+  // Only the plain checkout adopts a holder: a race variant that did would share the primary's folder, and the race
+  // then deletes the loser's folder, which was the winner's too (#1143 looped four times that way).
+  if (remoteCheck.code === 0 && !suffix) {
     const holder = await worktreeHoldingBranch(basePath, branch);
     if (holder && path.resolve(holder) !== path.resolve(worktreePath) && (await isUsableWorktree(holder))) {
       const holderKey = path.resolve(holder);
