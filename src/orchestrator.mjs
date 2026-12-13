@@ -1010,7 +1010,12 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
           activeDriver: raceDrivers.join(" vs "),
           currentStep: `Implementer race (${raceDrivers.join(" vs ")}): first to pass Gate A wins`,
         });
-        const raced = await raceImplementers({ config, repoConfig, issue, wt, tier, prompt: [implPrompt, restoredNote, mainConflictNote].filter(Boolean).join("\n\n"), state, log, drivers: raceDrivers });
+      }
+      // null when the race cannot get a separate checkout for its second attempt: one implementer runs instead.
+      const raced = raceDrivers
+        ? await raceImplementers({ config, repoConfig, issue, wt, tier, prompt: [implPrompt, restoredNote, mainConflictNote].filter(Boolean).join("\n\n"), state, log, drivers: raceDrivers })
+        : null;
+      if (raced) {
         implRes = raced.implRes;
         racedGateA = raced.gateA;
         if (raced.wt !== wt) {
@@ -1872,14 +1877,27 @@ export function selectRaceDrivers({ config, state, tier }) {
  * whose work passes Gate A wins and the other is aborted. Wall-clock time is the faster attempt.
  */
 async function raceImplementers({ config, repoConfig, issue, wt, tier, prompt, state, log, drivers }) {
-  const altWt = await createIssueWorktree({
-    reposDir: config.runtime.reposDir,
-    worktreesDir: config.runtime.worktreesDir,
-    repoConfig,
-    issueNumber: issue.number,
-    title: issue.title,
-    variant: "alt",
-  });
+  // The second attempt needs its own checkout. When its branch is already checked out by the first (an earlier race
+  // that "-alt" won), adding it fails, and sharing the folder would let the loser's clean-up delete the winner's work
+  // (#1143). Then there is no race: the caller runs one implementer.
+  let altWt = null;
+  try {
+    altWt = await createIssueWorktree({
+      reposDir: config.runtime.reposDir,
+      worktreesDir: config.runtime.worktreesDir,
+      repoConfig,
+      issueNumber: issue.number,
+      title: issue.title,
+      variant: "alt",
+    });
+  } catch (err) {
+    log.warn("implementer_race_skipped", { reason: err instanceof Error ? err.message.slice(0, 300) : String(err) });
+    return null;
+  }
+  if (path.resolve(altWt.worktreePath) === path.resolve(wt.worktreePath)) {
+    log.warn("implementer_race_skipped", { reason: "both attempts would share one checkout", worktreePath: wt.worktreePath });
+    return null;
+  }
   const worktrees = [wt, altWt];
   const attempt = (attemptWt, driver) => async (signal) => {
     const attemptConfig = { ...config, runtime: { ...config.runtime, implementerDriver: driver, implementerFailover: "" } };
