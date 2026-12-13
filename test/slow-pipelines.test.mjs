@@ -141,7 +141,7 @@ test("the plain checkout continues in the race partner's worktree when only its 
     git(base, "worktree", "add", "-q", "-B", branch, alt, `origin/${branch}`);
 
     const wt = await createIssueWorktree({ reposDir, worktreesDir, repoConfig, issueNumber: 9, title: "A different title now" });
-    assert.equal(wt.worktreePath, alt, "it continues where the branch is checked out, instead of failing to add it twice");
+    assert.equal(path.resolve(wt.worktreePath), path.resolve(alt), "it continues where the branch is checked out, instead of failing to add it twice");
     assert.equal(wt.branch, branch);
     assert.equal(wt.resumed, true);
     assert.equal(fs.existsSync(path.join(worktreesDir, "r-issue-9")), false);
@@ -155,7 +155,7 @@ test("the plain checkout continues in the race partner's worktree when only its 
     git(base, "worktree", "add", "-q", "-B", plainBranch, plain, `origin/${plainBranch}`);
     await assert.rejects(
       createIssueWorktree({ reposDir, worktreesDir, repoConfig, issueNumber: 11, title: "Budget", variant: "alt" }),
-      /already checked out/
+      /already checked out|is already used by worktree/
     );
     assert.equal(fs.existsSync(path.join(worktreesDir, "r-issue-11-alt")), false);
   } finally {
