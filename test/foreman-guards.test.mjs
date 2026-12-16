@@ -21,7 +21,7 @@ test("queue label trust: only senders who may triage (or app bots, not Dependabo
   assert.equal(await senderMayQueue("o/r", { login: "owner", type: "User" }, run("admin")), true);
   assert.equal(await senderMayQueue("o/r", { login: "maint", type: "User" }, run("triage")), true);
   assert.equal(await senderMayQueue("o/r", { login: "reporter", type: "User" }, run("read")), false);
-  assert.equal(await senderMayQueue("o/r", { login: "verifyx-factory[bot]", type: "Bot" }, run("none")), true);
+  assert.equal(await senderMayQueue("o/r", { login: "sigilen-factory[bot]", type: "Bot" }, run("none")), true);
   assert.equal(await senderMayQueue("o/r", { login: "dependabot[bot]", type: "Bot" }, run("none")), false);
   assert.equal(await senderMayQueue("o/r", undefined, run("admin")), false);
 });
@@ -33,11 +33,11 @@ test("agent tokens: minted narrowed to read permissions and the one repository",
     appId: "Iv23x",
     privateKey: privateKey.export({ type: "pkcs1", format: "pem" }).toString(),
     installationId: "9",
-    repo: "Tanver-Hasan/VerifyX",
+    repo: "Tanver-Hasan/sigilen",
     permissions: { contents: "read", issues: "read" },
     fetchImpl: async (_url, init) => ((body = JSON.parse(init.body)), { ok: true, json: async () => ({ token: "ghs_ro", expires_at: "x" }) }),
   });
-  assert.deepEqual(body, { permissions: { contents: "read", issues: "read" }, repositories: ["VerifyX"] });
+  assert.deepEqual(body, { permissions: { contents: "read", issues: "read" }, repositories: ["Sigilen"] });
 });
 
 test("input guardrail: an issue containing a secret is blocked before any agent sees it", async () => {

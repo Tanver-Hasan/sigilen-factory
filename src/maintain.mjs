@@ -10,7 +10,7 @@ import { closeIssue, createIssue, ensureFactoryLabels, fetchOpenIssuesByLabel } 
  */
 export function loadControlBands(bandsPath = path.join(FACTORY_ROOT, "config", "bands.yaml")) {
   const defaults = {
-    repo: "VerifyX",
+    repo: "Sigilen",
     maxLatencyMs: 2500,
     requireHttpsHsts: true,
     services: [

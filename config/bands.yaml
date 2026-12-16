@@ -1,14 +1,14 @@
 # Phase 6 AI-Native SDLC Operational Control Bands (bands.yaml)
-# Evaluated by src/maintain.mjs against live VerifyX deployments.
+# Evaluated by src/maintain.mjs against live Sigilen deployments.
 # Any breach outside these deterministic control bands can automatically open a
 # remediation issue (intent.md format) back into Phase 1.
 
-repo: VerifyX
+repo: Sigilen
 max_latency_ms: 2500
 require_https_hsts: true
-# Names are keys in src/deploy-check.mjs (VERIFYX_SERVICES), not package names.
-# customer-cp is the customer control plane at https://api.verify.tanver.xyz.
-# customer-console is the customer console at https://manage.verify.tanver.xyz.
+# Names are keys in src/deploy-check.mjs (SIGILEN_SERVICES), not package names.
+# customer-cp is the customer control plane at https://api.sigilen.com.
+# customer-console is the customer console at https://console.sigilen.com.
 services:
   - name: platform-idp
     enabled: true

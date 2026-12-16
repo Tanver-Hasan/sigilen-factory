@@ -21,50 +21,50 @@ test("routeGitHubWebhook dispatches queued issues, factory PR reviews, and CI co
     action: "labeled",
     label: { name: "factory:queued" },
     issue: { number: 1137, title: "Cut logs" },
-    repository: { name: "VerifyX" },
+    repository: { name: "Sigilen" },
   });
   assert.equal(queued?.signalType, "github.issue.queued");
-  assert.equal(queued?.conversationId, "factory-verifyx");
+  assert.equal(queued?.conversationId, "factory-sigilen");
 
   // Any other label change refreshes "Needs you" / Blocked, without starting a factory run.
   const otherLabel = routeGitHubWebhook("issues", {
     action: "labeled",
     label: { name: "bug" },
     issue: { number: 1137, title: "Cut logs" },
-    repository: { name: "VerifyX" },
+    repository: { name: "Sigilen" },
   });
   assert.equal(otherLabel?.action, "refresh");
   assert.equal(
-    routeGitHubWebhook("issue_comment", { action: "created", issue: { number: 1139, labels: [{ name: "needs-owner-approval" }] }, repository: { name: "VerifyX" } })?.action,
+    routeGitHubWebhook("issue_comment", { action: "created", issue: { number: 1139, labels: [{ name: "needs-owner-approval" }] }, repository: { name: "Sigilen" } })?.action,
     "decisions",
     "the owner's comment on a waiting issue is read as a decision right away"
   );
-  assert.equal(routeGitHubWebhook("issue_comment", { action: "created", issue: { number: 1, labels: [] }, repository: { name: "VerifyX" } }), null, "other comments are ignored");
+  assert.equal(routeGitHubWebhook("issue_comment", { action: "created", issue: { number: 1, labels: [] }, repository: { name: "Sigilen" } }), null, "other comments are ignored");
 
   const review = routeGitHubWebhook("pull_request_review", {
     action: "submitted",
     pull_request: { number: 1205, head: { ref: "factory/issue-1137-cut-logs" } },
-    repository: { name: "VerifyX" },
+    repository: { name: "Sigilen" },
   });
   assert.equal(review?.signalType, "github.pr.review");
 
   const nonFactoryPr = routeGitHubWebhook("pull_request_review", {
     action: "submitted",
     pull_request: { number: 1206, head: { ref: "feat/manual-branch" } },
-    repository: { name: "VerifyX" },
+    repository: { name: "Sigilen" },
   });
   assert.equal(nonFactoryPr, null);
 
   const ci = routeGitHubWebhook("check_suite", {
     action: "completed",
     check_suite: { head_branch: "factory/issue-539-invites", conclusion: "success" },
-    repository: { name: "VerifyX" },
+    repository: { name: "Sigilen" },
   });
   assert.equal(ci?.signalType, "github.ci.completed");
 });
 
 test("routeGitHubWebhook maps merge, CI, deploy and queue events to deterministic actions", () => {
-  const repository = { name: "VerifyX" };
+  const repository = { name: "Sigilen" };
   assert.equal(
     routeGitHubWebhook("issues", { action: "labeled", label: { name: "factory:queued" }, issue: { number: 7 }, repository })?.action,
     "factory_pass"

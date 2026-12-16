@@ -5,7 +5,7 @@
 //   node scripts/eval-replay.mjs                    replay evals/replay-set.json and compare with the baseline
 //   node scripts/eval-replay.mjs --update-baseline  save this run as the new baseline
 //
-// evals/replay-set.json: { "repo": "VerifyX", "issues": [1229, 1255, 1137] }  (closed issues the factory shipped)
+// evals/replay-set.json: { "repo": "Sigilen", "issues": [1229, 1255, 1137] }  (closed issues the factory shipped)
 // It uses real CLI subscriptions, so keep the set small (3-5 issues).
 process.env.FACTORY_DRY_RUN = "true";
 import fs from "node:fs";
@@ -20,12 +20,12 @@ import { StateStore } from "../src/state.mjs";
 const setFile = path.resolve("evals/replay-set.json");
 const baselineFile = path.resolve("evals/replay-baseline.json");
 if (!fs.existsSync(setFile)) {
-  console.error(`replay: create ${setFile} like {"repo":"VerifyX","issues":[1229,1255]}`);
+  console.error(`replay: create ${setFile} like {"repo":"Sigilen","issues":[1229,1255]}`);
   process.exit(2);
 }
 const set = JSON.parse(fs.readFileSync(setFile, "utf8"));
 const config = loadConfig();
-const repoConfig = getRepoConfig(config, set.repo || "VerifyX");
+const repoConfig = getRepoConfig(config, set.repo || "Sigilen");
 // --include-candidates: also replay the issues whose runs blocked on their code (recorded by the factory).
 if (process.argv.includes("--include-candidates")) {
   const { listReplayCandidates } = await import("../src/replay-candidates.mjs");

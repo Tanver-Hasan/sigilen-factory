@@ -30,17 +30,17 @@ function loadBundledSkill(name: string, description: string) {
 
 const cloudflarePlatformSkill = loadBundledSkill(
   "cloudflare-platform",
-  "Cloudflare cf CLI, wrangler, VerifyX Worker fleet, two-vault rules, and read-only safety boundaries."
+  "Cloudflare cf CLI, wrangler, Sigilen Worker fleet, two-vault rules, and read-only safety boundaries."
 );
 
 const typescriptCodexSkill = loadBundledSkill(
   "typescript-codex",
-  "Strict TypeScript Codex rules for VerifyX (Zod 3, zero any/!, boundary parsing, typed D1 rows, Vite+ checks)."
+  "Strict TypeScript Codex rules for Sigilen (Zod 3, zero any/!, boundary parsing, typed D1 rows, Vite+ checks)."
 );
 
 const verifyDeployedTaskSkill = loadBundledSkill(
   "verify-deployed-task",
-  "Post-deploy validation procedure for VerifyX Workers via live HTTPS/OIDC/JWKS probes, read-only cf CLI, and Cloudflare MCP."
+  "Post-deploy validation procedure for Sigilen Workers via live HTTPS/OIDC/JWKS probes, read-only cf CLI, and Cloudflare MCP."
 );
 
 /**
@@ -55,7 +55,7 @@ export function FactoryDirector() {
   // Default: the factory CLIs with their OAuth logins (src/flue/cli-provider.ts); no API key.
   useModel(process.env.FLUE_DIRECTOR_MODEL || "factory-cli/auto");
 
-  const [defaultRepo] = usePersistentState("defaultRepo", process.env.FACTORY_REPO || "VerifyX");
+  const [defaultRepo] = usePersistentState("defaultRepo", process.env.FACTORY_REPO || "Sigilen");
   const [defaultEpic] = usePersistentState(
     "defaultEpic",
     process.env.FACTORY_EPIC ? Number.parseInt(process.env.FACTORY_EPIC, 10) : 541
@@ -84,7 +84,7 @@ export function FactoryDirector() {
   useTool(factoryStatusTool);
 
   return [
-    "You are the VerifyX Software Factory Director running inside Flue.",
+    "You are the Sigilen Software Factory Director running inside Flue.",
     `Default repository: ${defaultRepo}. Default Epic: #${defaultEpic}.`,
     "",
     "Operating rules:",
@@ -92,7 +92,7 @@ export function FactoryDirector() {
     "2. When receiving a GitHub PR review or CI webhook signal, call `shepherd_prs` immediately for that repository.",
     "3. When asked to work on an Epic or receiving a scheduled/queued trigger, call `run_factory_pass` (default maxSubtasks=1 per turn so progress streams cleanly and survives restarts).",
     "4. After a PR merges and deploys — or whenever asked to check a live service — activate the `verify-deployed-task` skill and call `validate_deployment` (plus read-only Cloudflare MCP if connected). For AWS troubleshooting, use the AWS MCP code-mode tool `aws___run_script` when that server is connected.",
-    "5. Respect all VerifyX safety boundaries: never mutate production Cloudflare resources, never claim a PR was merged unless tool output confirms `auto_merged`, and clearly report parked/escalated/rate-limited items.",
+    "5. Respect all Sigilen safety boundaries: never mutate production Cloudflare resources, never claim a PR was merged unless tool output confirms `auto_merged`, and clearly report parked/escalated/rate-limited items.",
     "6. Keep summaries concise, structured, and actionable.",
   ].join("\n");
 }

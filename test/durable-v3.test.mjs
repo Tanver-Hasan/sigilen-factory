@@ -20,11 +20,11 @@ const count = (name) => { const f = path.join(counter, name); const n = (fs.exis
 if (prompt.includes("Plan the fix for an independent review")) {
   count("planner");
   emit({ rootCause: "the feature lacks its fix", instances: ["feature.txt"], approach: "add fix.txt", tests: ["fix present"], threatModel: "", needsOwnerDecision: false, ownerQuestion: "" });
-} else if (prompt.includes("Independent VerifyX Factory Verifier")) {
+} else if (prompt.includes("Independent Sigilen Factory Verifier")) {
   const n = count("verifier");
   if (n === 1) emit({ verdict: "FAIL", summary: "fix missing", criteria: [{ criterion: "works", status: "FAIL", evidence: "no fix.txt" }], defects: [{ severity: "major", file: "feature.txt", issue: "fix.txt is missing" }] });
   else emit({ verdict: "PASS", summary: "All acceptance criteria met", criteria: [{ criterion: "works", status: "PASS" }], defects: [] });
-} else if (prompt.includes("VerifyX Factory Implementer")) {
+} else if (prompt.includes("Sigilen Factory Implementer")) {
   count("implementer");
   fs.writeFileSync("feature.txt", "the feature\\n");
   emit({ status: "completed", summary: "Added the feature", files_changed: ["feature.txt"], tests_added: [] });

@@ -189,7 +189,7 @@ export async function cleanupOrphanWorkerContainers(logger = null) {
 
 /**
  * Execute a command either:
- *   - `docker`: inside a fresh ephemeral `verifyx-factory-worker` container with
+ *   - `docker`: inside a fresh ephemeral `sigilen-factory-worker` container with
  *     CPU/RAM limits, warm pnpm-store + agent-auth volumes, and `:ro` mount for Verifiers.
  *   - `local`: directly in the current container/WSL environment (used when the orchestrator
  *     itself is already running inside a Kubernetes worker Job or local WSL sandbox).
@@ -423,7 +423,7 @@ export async function runInSandbox({
     "-v",
     `${runtime.authVolume}:/agent-home:rw`,
     "-v",
-    `${runtime.cacheVolume || "verifyx-factory-build-cache"}:/cache:rw`,
+    `${runtime.cacheVolume || "sigilen-factory-build-cache"}:/cache:rw`,
     "-w",
     resolvedWorktree,
     runtime.workerImage,

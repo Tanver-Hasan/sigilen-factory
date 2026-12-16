@@ -34,7 +34,7 @@ export async function sendFactoryAlert({
         : alertKind === "maintain_drift"
           ? "⚠️"
           : "✋";
-  const header = `${icon} [VerifyX Factory] ${title}`;
+  const header = `${icon} [Sigilen Factory] ${title}`;
   const lines = [
     header,
     repo ? `Repo: ${repo}${issue ? ` #${issue}` : ""}` : "",

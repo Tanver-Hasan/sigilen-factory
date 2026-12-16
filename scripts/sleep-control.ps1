@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Toggle VerifyX Factory no-sleep / lock-mode keep-awake protection on Windows.
+  Toggle Sigilen Factory no-sleep / lock-mode keep-awake protection on Windows.
 
 .EXAMPLE
   .\scripts\sleep-control.ps1 -KeepAwake    # Prevent automatic sleep (default)
@@ -13,7 +13,7 @@ param(
     [switch]$Status
 )
 
-$TaskName = "VerifyX-Factory-KeepAwake"
+$TaskName = "Sigilen-Factory-KeepAwake"
 $ScriptPath = Join-Path $PSScriptRoot "keep-awake.ps1"
 
 if ($Status) {
@@ -60,7 +60,7 @@ $settings = New-ScheduledTaskSettingsSet `
     -RestartCount 3 `
     -RestartInterval (New-TimeSpan -Minutes 1)
 
-Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Description "Keeps Windows awake in Lock mode so VerifyX Factory, Docker, and cloudflared run uninterrupted." -Force | Out-Null
+Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Description "Keeps Windows awake in Lock mode so Sigilen Factory, Docker, and cloudflared run uninterrupted." -Force | Out-Null
 Enable-ScheduledTask -TaskName $TaskName | Out-Null
 Start-ScheduledTask -TaskName $TaskName
 Write-Host "Keep-awake enabled and running ($TaskName). Run '.\scripts\sleep-control.ps1 -AllowSleep' to approve sleep."

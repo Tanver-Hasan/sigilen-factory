@@ -72,8 +72,8 @@ test("no deploy is ever claimed without a run: repos without deploy workflows re
 
 test("deploy checks only accept known services (no prototype keys)", async () => {
   const { resolveServiceSpec } = await import("../src/deploy-check.mjs");
-  assert.throws(() => resolveServiceSpec({ service: "constructor" }), /Unknown VerifyX service/);
-  assert.throws(() => resolveServiceSpec({ service: "__proto__" }), /Unknown VerifyX service/);
+  assert.throws(() => resolveServiceSpec({ service: "constructor" }), /Unknown Sigilen service/);
+  assert.throws(() => resolveServiceSpec({ service: "__proto__" }), /Unknown Sigilen service/);
   assert.throws(() => resolveServiceSpec({ tenant: "Bad_Slug!" }), /Invalid tenant slug/);
 });
 

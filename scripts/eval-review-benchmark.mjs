@@ -2,7 +2,7 @@
 // Gate B review benchmark: real changes with known bugs (evals/review-set.json), reviewed by each verifier CLI, scored
 // on precision, recall, F1 and false positives per change (after Uber's uReview benchmark).
 //   npm run eval:review-benchmark -- --drivers cursor,claude [--dry-run]
-// evals/review-set.json: { "repo": "VerifyX", "cases": [{ "name": "...", "base": "<sha>", "head": "<sha>",
+// evals/review-set.json: { "repo": "Sigilen", "cases": [{ "name": "...", "base": "<sha>", "head": "<sha>",
 //   "criteria": "## Acceptance criteria\n- ...", "bugs": [{ "file": "packages/x/src/a.ts", "line": 42 }] }] }
 // A clean case has "bugs": []; every serious finding on it is a false positive.
 import { execFileSync } from "node:child_process";
@@ -32,7 +32,7 @@ if (process.argv.includes("--dry-run")) {
   process.exit(0);
 }
 const config = loadConfig();
-const repoConfig = getRepoConfig(config, set.repo || "VerifyX");
+const repoConfig = getRepoConfig(config, set.repo || "Sigilen");
 const repoDir = path.join(config.runtime.reposDir, repoConfig.name);
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "vf-review-bench-"));
 config.runtime.stateFile = path.join(tmp, "state.json");

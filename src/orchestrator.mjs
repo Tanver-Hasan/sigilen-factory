@@ -644,7 +644,7 @@ async function processSingleIssueUnlocked({ config, repoConfig, epic, issue, sta
       issue.number,
       [
         "<!-- factory:claimed -->",
-        "### Claimed by VerifyX Factory",
+        "### Claimed by Sigilen Factory",
         `- **Status:** In Progress (\`${config.labels.inProgress}\`)`,
         `- **Branch:** \`${wt.branch}\``,
         `- **Driver:** \`${driverLabel}\``,

@@ -243,7 +243,7 @@ interface ShellMessage {
   driver?: string;
 }
 
-const REPOS = ["VerifyX", "verifyx-agentd", "verifyx-playground", "verifyx-www"];
+const REPOS = ["Sigilen", "sigilen-agentd", "sigilen-playground", "sigilen-www"];
 
 function cleanReadableText(raw: unknown, maxLen = 320): string {
   const str = String(raw ?? "")
@@ -410,7 +410,7 @@ export function App() {
   const [view, setView] = useState<ViewId>("backlog");
   const [mobileControlsOpen, setMobileControlsOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [repo, setRepo] = useState("VerifyX");
+  const [repo, setRepo] = useState("Sigilen");
   const [epic, setEpic] = useState("541");
   const [epics, setEpics] = useState<EpicSummary[]>([]);
   const [plan, setPlan] = useState<PlanPayload | null>(null);
@@ -1355,7 +1355,7 @@ export function App() {
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-2">
-                <h1 className="truncate text-sm font-bold tracking-tight text-white sm:text-[15px]">VerifyX Factory</h1>
+                <h1 className="truncate text-sm font-bold tracking-tight text-white sm:text-[15px]">Sigilen Factory</h1>
                 
               </div>
               <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-slate-400 sm:text-xs">
@@ -3632,7 +3632,7 @@ export function App() {
                       </h2>
                     </div>
                     <p className="mt-1 text-xs text-slate-400">
-                      Hardened containers, non-overridable managed policy, 0-token secret &amp; VoidZero/pnpm supply-chain guard, and Cloudflare + VerifyX Gate B-Sec skills.
+                      Hardened containers, non-overridable managed policy, 0-token secret &amp; VoidZero/pnpm supply-chain guard, and Cloudflare + Sigilen Gate B-Sec skills.
                     </p>
                   </div>
                   <div className="flex items-center gap-2 font-mono text-[11px]">
@@ -4040,7 +4040,7 @@ export function App() {
                       {/* Antigravity Auth Info */}
                       {name === "antigravity" && (
                         <div className="mt-3 border-t border-white/[0.07] pt-2.5 text-[11px] text-slate-400">
-                          Google OAuth persists in <code className="text-slate-300">verifyx-factory-agent-auth</code> (renew locally via <code className="text-slate-300">worker-shell</code> → <code className="text-slate-300">agy</code> if expired).
+                          Google OAuth persists in <code className="text-slate-300">sigilen-factory-agent-auth</code> (renew locally via <code className="text-slate-300">worker-shell</code> → <code className="text-slate-300">agy</code> if expired).
                         </div>
                       )}
                     </li>
@@ -4624,7 +4624,7 @@ export function App() {
                   VX
                 </span>
                 <div>
-                  <div className="text-xs font-bold text-white">VerifyX Factory</div>
+                  <div className="text-xs font-bold text-white">Sigilen Factory</div>
                   <div className="font-mono text-[11px] text-slate-400">Navigation Menu</div>
                 </div>
               </div>

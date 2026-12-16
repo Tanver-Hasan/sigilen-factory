@@ -52,9 +52,9 @@
     ]
   },
   "repos": {
-    "VerifyX": {
+    "Sigilen": {
       "owner": "Tanver-Hasan",
-      "name": "VerifyX",
+      "name": "Sigilen",
       "defaultBranch": "main",
       "installCmd": "vp install --frozen-lockfile --prefer-offline || vp install --frozen-lockfile",
       "gateAPrepareCmd": "node --input-type=module -e 'import fs from \"node:fs\"; import cp from \"node:child_process\"; import { loadPackages, planPackageChecks } from \"./scripts/ci-package-plan.mjs\"; const tracked = cp.execFileSync(\"git\", [\"-c\", \"safe.directory=*\", \"diff\", \"--name-only\", \"origin/main\"], { encoding: \"utf8\" }); const untracked = cp.execFileSync(\"git\", [\"-c\", \"safe.directory=*\", \"ls-files\", \"--others\", \"--exclude-standard\"], { encoding: \"utf8\" }); const files = [...new Set((tracked + \"\\n\" + untracked).split(/\\r?\\n/).map((s) => s.trim()).filter(Boolean))]; const packages = loadPackages(process.cwd()); const plan = planPackageChecks({ packages, files, scope: \"affected\" }); const out = { coverage: plan.coverage, reason: plan.reason, has_packages: String(plan.packages.length > 0), tiny: String(plan.packages.length > 0 && plan.packages.length <= 3), packages: JSON.stringify(plan.packages) }; fs.writeFileSync(\"/tmp/vf-pkg-plan.json\", JSON.stringify(out)); console.log(`plan coverage=${plan.coverage} reason=${plan.reason} packages=${plan.packages.length}`);'",
@@ -138,7 +138,7 @@
           "test": "test3"
         },
         "testTenant": "test3",
-        "testTenantUrl": "https://{tenant}.verifyx.tanver.xyz",
+        "testTenantUrl": "https://{tenant}.sigilen.com",
         "journeys": [
           "custom-role"
         ],
@@ -146,7 +146,7 @@
           {
             "name": "/token (client credentials) on the test tenant",
             "tenant": "test",
-            "url": "https://{tenant}.verifyx.tanver.xyz/token",
+            "url": "https://{tenant}.sigilen.com/token",
             "method": "POST",
             "requests": 20,
             "auth": {
@@ -159,7 +159,7 @@
         "cloudflare": {
           "accountId": "",
           "scripts": [
-            "verifyx-customer-auth"
+            "sigilen-customer-auth"
           ]
         }
       },
@@ -267,9 +267,9 @@
         ]
       }
     },
-    "verifyx-agentd": {
+    "sigilen-agentd": {
       "owner": "Tanver-Hasan",
-      "name": "verifyx-agentd",
+      "name": "sigilen-agentd",
       "defaultBranch": "main",
       "installCmd": "go mod download",
       "gateACommands": [
@@ -310,9 +310,9 @@
         "mode": "auto-all-verified"
       }
     },
-    "verifyx-playground": {
+    "sigilen-playground": {
       "owner": "Tanver-Hasan",
-      "name": "verifyx-playground",
+      "name": "sigilen-playground",
       "defaultBranch": "main",
       "installCmd": "pnpm install --frozen-lockfile",
       "gateACommands": [
@@ -355,9 +355,9 @@
         "mode": "auto-all-verified"
       }
     },
-    "verifyx-www": {
+    "sigilen-www": {
       "owner": "Tanver-Hasan",
-      "name": "verifyx-www",
+      "name": "sigilen-www",
       "defaultBranch": "main",
       "installCmd": "pnpm install --frozen-lockfile",
       "gateACommands": [

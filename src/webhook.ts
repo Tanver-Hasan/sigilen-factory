@@ -43,7 +43,7 @@ export function routeGitHubWebhook(
   queuedLabel = "factory:queued"
 ): WebhookDirective | null {
   const repoObj = payload.repository as { name?: string } | undefined;
-  const repoName = repoObj?.name || "VerifyX";
+  const repoName = repoObj?.name || "Sigilen";
   const conversationId = `factory-${repoName.toLowerCase()}`;
   const directive = (
     action: WebhookDirective["action"],

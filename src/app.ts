@@ -101,7 +101,7 @@ import { renderControlUiHtml } from "./ui.ts";
 import { ensureBaseRepo } from "./worktree.mjs";
 import { shouldPoll, webhooksAlive, routeGitHubWebhook, senderMayQueue, verifyGitHubWebhookSignature } from "./webhook.ts";
 
-const logger = createLogger({ service: "verifyx-factory-flue" });
+const logger = createLogger({ service: "sigilen-factory-flue" });
 loadCloudflareMcpAuth();
 loadAwsMcpAuth();
 
@@ -449,7 +449,7 @@ function getFocusTarget(): FocusTarget {
     // Fall back to env defaults
   }
   return {
-    repo: saved?.repo || process.env.FACTORY_REPO || "VerifyX",
+    repo: saved?.repo || process.env.FACTORY_REPO || "Sigilen",
     epic: saved && "epic" in saved ? (saved.epic ?? null) : (Number.isInteger(defaultEpic) ? defaultEpic : null),
     focusIssues: Array.isArray(saved?.focusIssues) ? saved.focusIssues : [],
     epicOrder: Array.isArray(saved?.epicOrder) ? saved.epicOrder : [],
@@ -615,7 +615,7 @@ function scheduleImmediateSlotRefill(reason: string, { force = false }: { force?
       }
 
       const focus = getFocusTarget();
-      const repoConfig = getRepoConfig(config, focus.repo || "VerifyX");
+      const repoConfig = getRepoConfig(config, focus.repo || "Sigilen");
       const runEntry: ActiveRun = {
         id: `refill-${Date.now().toString(36)}`,
         kind: "pass",
@@ -934,7 +934,7 @@ app.get("/", (c) => {
   }
   return c.html(
     renderControlUiHtml({
-      defaultRepo: process.env.FACTORY_REPO || "VerifyX",
+      defaultRepo: process.env.FACTORY_REPO || "Sigilen",
       defaultEpic: process.env.FACTORY_EPIC || "541",
     })
   );
@@ -959,19 +959,19 @@ app.get("/api/status", async (c) => {
       }
     })(),
     coordinator: (() => {
-      const repoCfg = getRepoConfig(config, focus.repo || "VerifyX");
+      const repoCfg = getRepoConfig(config, focus.repo || "Sigilen");
       return { running: coordinatorRunning, ...(coordinatorStatus(config.runtime.stateFile, `${repoCfg.owner}/${repoCfg.name}`) || {}) };
     })(),
     rules: (() => {
       try {
-        return rulesSummary({ repoConfig: getRepoConfig(config, focus.repo || "VerifyX"), stateFile: config.runtime.stateFile });
+        return rulesSummary({ repoConfig: getRepoConfig(config, focus.repo || "Sigilen"), stateFile: config.runtime.stateFile });
       } catch {
         return null;
       }
     })(),
     rulesPending: (() => {
       try {
-        const repoCfg = getRepoConfig(config, focus.repo || "VerifyX");
+        const repoCfg = getRepoConfig(config, focus.repo || "Sigilen");
         return ruleStoreFor(config.runtime.stateFile).list(`${repoCfg.owner}/${repoCfg.name}`).filter((p: { status: string }) => p.status === "pending").length;
       } catch {
         return 0;
@@ -979,7 +979,7 @@ app.get("/api/status", async (c) => {
     })(),
     // Work-in-progress limit: new issues wait while this many PRs are open or awaiting deploy.
     wip: (() => {
-      const repoCfg = getRepoConfig(config, focus.repo || "VerifyX");
+      const repoCfg = getRepoConfig(config, focus.repo || "Sigilen");
       const open = openPrWorkItems(state, `${repoCfg.owner}/${repoCfg.name}`).map((it: Record<string, any>) => ({
         issue: it.issueNumber,
         pr: it.prNumber ?? null,
@@ -1193,7 +1193,7 @@ app.post("/api/run", async (c) => {
     driver?: string;
     ignoreWipLimit?: boolean;
   };
-  const repoKey = body.repo || process.env.FACTORY_REPO || "VerifyX";
+  const repoKey = body.repo || process.env.FACTORY_REPO || "Sigilen";
   // Say why nothing would start (open PRs fill the limit), so the owner can decide to start anyway.
   if (!body.ignoreWipLimit) {
     const wipRepo = getRepoConfig(config, repoKey);
@@ -1277,7 +1277,7 @@ app.post("/api/run", async (c) => {
 app.post("/api/shepherd", async (c) => {
   const config = loadConfig();
   const body = (await c.req.json().catch(() => ({}))) as { repo?: string };
-  const repoKey = body.repo || process.env.FACTORY_REPO || "VerifyX";
+  const repoKey = body.repo || process.env.FACTORY_REPO || "Sigilen";
   const repoConfig = getRepoConfig(config, repoKey);
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   if (activeRuns.some((r) => r.kind === "shepherd" && r.repo === repoFull)) {
@@ -1539,7 +1539,7 @@ app.post("/api/issues/:number/defer", async (c) => {
   const deferred = body.deferred !== false;
   const config = loadConfig();
   const focus = getFocusTarget();
-  const repoKey = body.repo || focus.repo || "VerifyX";
+  const repoKey = body.repo || focus.repo || "Sigilen";
   const repoConfig = getRepoConfig(config, repoKey);
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const state = getSharedStateStore();
@@ -1569,7 +1569,7 @@ app.post("/api/issues/:number/resume", async (c) => {
     }
 
     const focus = getFocusTarget();
-    const repoKey = body.repo || focus.repo || "VerifyX";
+    const repoKey = body.repo || focus.repo || "Sigilen";
     const repoConfig = getRepoConfig(config, repoKey);
     const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
     if (isIssueAlreadyRunning(repoFull, issueNumber) || !reserveGlobalIssueClaim(repoFull, issueNumber)) {
@@ -1668,7 +1668,7 @@ app.post("/api/issues/:number/close", async (c) => {
   try {
     const config = loadConfig();
     const focus = getFocusTarget();
-    const repoKey = body.repo || focus.repo || "VerifyX";
+    const repoKey = body.repo || focus.repo || "Sigilen";
     const repoConfig = getRepoConfig(config, repoKey);
     const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
 
@@ -1753,7 +1753,7 @@ app.post("/api/issues/:number/approve", async (c) => {
   };
   try {
     const result = await submitOwnerApproval({
-      repoKey: body.repo || process.env.FACTORY_REPO || "VerifyX",
+      repoKey: body.repo || process.env.FACTORY_REPO || "Sigilen",
       issueNumber,
       comment: body.comment || "",
       triggerRun: Boolean(body.triggerRun),
@@ -1783,7 +1783,7 @@ app.post("/api/agent/chat", async (c) => {
   const message = String(body.message || "").trim();
   if (!message) return c.json({ error: "Message is required" }, 400);
 
-  const repoKey = body.repo || process.env.FACTORY_REPO || "VerifyX";
+  const repoKey = body.repo || process.env.FACTORY_REPO || "Sigilen";
   const selectedDriver = String(body.driver || "auto").trim().toLowerCase();
   const explicitTargetIssue = Number.isInteger(Number(body.targetIssue)) && Number(body.targetIssue) > 0
     ? Number(body.targetIssue)
@@ -1945,7 +1945,7 @@ app.post("/api/agent/chat", async (c) => {
       : "";
 
     const prompt = [
-      `You are the VerifyX Factory Agent Shell assistant for repository ${repoFull} (codebase is read-only; GitHub CLI \`gh\` is authenticated for reading, creating, updating, closing, and deleting issues/labels/sub-issues when requested by the owner).`,
+      `You are the Sigilen Factory Agent Shell assistant for repository ${repoFull} (codebase is read-only; GitHub CLI \`gh\` is authenticated for reading, creating, updating, closing, and deleting issues/labels/sub-issues when requested by the owner).`,
       "Answer the owner's question concisely and accurately using the repository, `gh` CLI, and factory state below.",
       "Do not attempt to edit repository files; if the owner wants to approve an issue, remind them they can run `/approve <issue#> <decision>`.",
       activeTargetContext,
@@ -1997,7 +1997,7 @@ app.post("/api/agent/chat", async (c) => {
 app.get("/api/plan", async (c) => {
   try {
     const config = loadConfig();
-    const repoKey = c.req.query("repo") || process.env.FACTORY_REPO || "VerifyX";
+    const repoKey = c.req.query("repo") || process.env.FACTORY_REPO || "Sigilen";
     const epicParam = c.req.query("epic");
     const epicNumber = epicParam ? Number.parseInt(epicParam, 10) : null;
     const repoConfig = getRepoConfig(config, repoKey);
@@ -2109,7 +2109,7 @@ app.post("/api/security/review", async (c) => {
   };
   try {
     const config = loadConfig();
-    const repoKey = body.repo || getFocusTarget().repo || "VerifyX";
+    const repoKey = body.repo || getFocusTarget().repo || "Sigilen";
     const repoConfig = getRepoConfig(config, repoKey);
     const parsedPr =
       body.prNumber !== undefined && body.prNumber !== null && String(body.prNumber).trim() !== ""
@@ -2357,7 +2357,7 @@ app.get("/api/evals/transcripts/:name", (c) => {
 
 app.get("/api/evals", (c) => {
   const config = loadConfig();
-  const repoKey = c.req.query("repo") || getFocusTarget().repo || "VerifyX";
+  const repoKey = c.req.query("repo") || getFocusTarget().repo || "Sigilen";
   const repoConfig = getRepoConfig(config, repoKey);
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const store = new LessonsAndEvalsStore(
@@ -2379,7 +2379,7 @@ app.get("/api/evals", (c) => {
 app.post("/api/evals/consolidate", async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as { repo?: string };
   const config = loadConfig();
-  const repoKey = body.repo || getFocusTarget().repo || "VerifyX";
+  const repoKey = body.repo || getFocusTarget().repo || "Sigilen";
   const repoConfig = getRepoConfig(config, repoKey);
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const store = new LessonsAndEvalsStore(
@@ -2437,7 +2437,7 @@ function loadPlannerSessionFromDisk(): PlannerSession {
       const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as Partial<PlannerSession>;
       return {
         ...parsed,
-        repo: parsed.repo || process.env.FACTORY_REPO || "VerifyX",
+        repo: parsed.repo || process.env.FACTORY_REPO || "Sigilen",
         messages: Array.isArray(parsed.messages) ? parsed.messages : [],
         draftPlan: parsed.draftPlan ?? null,
         published: parsed.published ?? null,
@@ -2447,7 +2447,7 @@ function loadPlannerSessionFromDisk(): PlannerSession {
     // Fall back to empty session if corrupted/missing
   }
   return {
-    repo: process.env.FACTORY_REPO || "VerifyX",
+    repo: process.env.FACTORY_REPO || "Sigilen",
     messages: [],
     draftPlan: null,
     published: null,
@@ -2638,7 +2638,7 @@ app.delete("/api/planner/chat", (c) => {
     plannerAbortController = null;
   }
   plannerTurnInFlight = false;
-  const repoKey = c.req.query("repo") || getFocusTarget().repo || "VerifyX";
+  const repoKey = c.req.query("repo") || getFocusTarget().repo || "Sigilen";
   const history = [...(plannerSession.history || [])];
   if (plannerSession.draftPlan) {
     history.unshift({
@@ -2692,7 +2692,7 @@ app.post("/api/planner/chat", async (c) => {
   }
   try {
     const config = loadConfig();
-    const repoKey = body.repo || getFocusTarget().repo || "VerifyX";
+    const repoKey = body.repo || getFocusTarget().repo || "Sigilen";
     const repoConfig = getRepoConfig(config, repoKey);
     switchPlannerRepo(repoKey);
 
@@ -2781,7 +2781,7 @@ app.get("/api/planner/threads", (c) => c.json({ threads: listPlannerThreads(c.re
 app.post("/api/planner/threads", async (c) => {
   if (plannerTurnInFlight) return c.json({ error: "Wait for the current research turn to finish." }, 409);
   const body = (await c.req.json().catch(() => ({}))) as { repo?: string };
-  activatePlannerThread(emptyPlannerSession(body.repo || plannerSession.repo || getFocusTarget().repo || "VerifyX"));
+  activatePlannerThread(emptyPlannerSession(body.repo || plannerSession.repo || getFocusTarget().repo || "Sigilen"));
   return c.json({ ok: true, ...plannerSession, threads: listPlannerThreads(plannerSession.repo) });
 });
 
@@ -2863,7 +2863,7 @@ app.put("/api/planner/draft", async (c) => {
   }
   if (plannerTurnInFlight) return c.json({ error: "Wait for the current research turn to finish." }, 409);
   const config = loadConfig();
-  const repoConfig = getRepoConfig(config, plannerSession.repo || getFocusTarget().repo || "VerifyX");
+  const repoConfig = getRepoConfig(config, plannerSession.repo || getFocusTarget().repo || "Sigilen");
   const basePath = path.join(config.runtime.reposDir, repoConfig.name);
   plannerSession.draftPlan = {
     ...draft,
@@ -2886,7 +2886,7 @@ app.post("/api/planner/publish", async (c) => {
   }
   try {
     const config = loadConfig();
-    const repoKey = body.repo || plannerSession.repo || getFocusTarget().repo || "VerifyX";
+    const repoKey = body.repo || plannerSession.repo || getFocusTarget().repo || "Sigilen";
     const repoConfig = getRepoConfig(config, repoKey);
     const created = await publishPlanToGitHub({
       repoConfig,
@@ -2950,7 +2950,7 @@ app.post("/api/planner", async (c) => {
   }
   try {
     const config = loadConfig();
-    const repoKey = body.repo || getFocusTarget().repo || "VerifyX";
+    const repoKey = body.repo || getFocusTarget().repo || "Sigilen";
     const repoConfig = getRepoConfig(config, repoKey);
     const result = await runResearchAndPlan({
       config,
@@ -2984,7 +2984,7 @@ app.post("/api/maintain/check", async (c) => {
   };
   try {
     const config = loadConfig();
-    const repoKey = body.repo || getFocusTarget().repo || "VerifyX";
+    const repoKey = body.repo || getFocusTarget().repo || "Sigilen";
     const repoConfig = getRepoConfig(config, repoKey);
     const report = await runMaintainCheck({
       repoConfig,
@@ -3096,7 +3096,7 @@ app.route("/agents/factory", createAgentRouter(FactoryDirector));
 // Optional built-in cron trigger (enable with FACTORY_CRON_ENABLED=true)
 if (process.env.FACTORY_CRON_ENABLED === "true") {
   const schedule = process.env.FACTORY_CRON_SCHEDULE || "*/10 * * * *";
-  const repo = process.env.FACTORY_REPO || "VerifyX";
+  const repo = process.env.FACTORY_REPO || "Sigilen";
   const epic = process.env.FACTORY_EPIC || "541";
   const directCron = process.env.FACTORY_CRON_DIRECT === "true";
 
@@ -3286,7 +3286,7 @@ app.post("/api/inbox/:issue/discuss", async (c) => {
   if (!Number.isFinite(issueNumber)) return c.json({ error: "Invalid issue number" }, 400);
   const body = (await c.req.json().catch(() => ({}))) as { repo?: string };
   const config = loadConfig();
-  const repoKey = body.repo?.split("/").pop() || getFocusTarget().repo || "VerifyX";
+  const repoKey = body.repo?.split("/").pop() || getFocusTarget().repo || "Sigilen";
   const repoConfig = getRepoConfig(config, repoKey);
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
   const item: Record<string, any> = getSharedStateStore().getItem(repoFull, issueNumber) || {};
@@ -3331,7 +3331,7 @@ app.post("/api/inbox/:issue/action", async (c) => {
   if (!Number.isFinite(issueNumber)) return c.json({ error: "Invalid issue number" }, 400);
   const body = (await c.req.json().catch(() => ({}))) as { repo?: string; action?: string; instructions?: string };
   const config = loadConfig();
-  const repoKey = body.repo?.split("/").pop() || getFocusTarget().repo || "VerifyX";
+  const repoKey = body.repo?.split("/").pop() || getFocusTarget().repo || "Sigilen";
   const repoConfig = getRepoConfig(config, repoKey);
   const { owner, name } = repoConfig;
   const repoFull = `${owner}/${name}`;

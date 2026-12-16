@@ -26,7 +26,7 @@ test("project map starts research from the repo's system of record: ARCHITECTURE
   }
   const orch = fs.readFileSync(new URL("../src/orchestrator.mjs", import.meta.url), "utf8");
   assert.equal(orch.includes("execPlansDir"), false, "epics stay in GitHub issues: no per-epic plan files");
-  const cfg = JSON.parse(fs.readFileSync(new URL("../config/repos.json", import.meta.url), "utf8")).repos.VerifyX;
+  const cfg = JSON.parse(fs.readFileSync(new URL("../config/repos.json", import.meta.url), "utf8")).repos.Sigilen;
   assert.equal(cfg.execPlansDir, undefined);
   assert.deepEqual(cfg.researchOwnedPaths.paths, ["docs/design-docs/**", "docs/product-specs/**"]);
   assert.ok(cfg.researchOwnedPaths.allow.includes("docs/SECURITY.md"));

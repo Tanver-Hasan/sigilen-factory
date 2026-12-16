@@ -4,12 +4,12 @@ import { loadConfig } from "../src/config.mjs";
 import { checkForbiddenGateFiles, effectiveMergePolicy, evaluateMergePolicy, matchesRiskPath } from "../src/policy.mjs";
 
 const config = loadConfig();
-const verifyx = config.repos.VerifyX;
+const sigilen = config.repos.Sigilen;
 
 test("evaluateMergePolicy auto-merges small verified documentation/P3 PR on safe paths", () => {
   const res = evaluateMergePolicy({
     mergePolicy: { ...config.mergePolicy, mode: "auto-low-risk" },
-    repoConfig: verifyx,
+    repoConfig: sigilen,
     issueLabels: ["documentation", "priority:P3"],
     changedFiles: ["packages/docs-site/src/content/docs/guides/tokens.mdx"],
     linesChanged: 45,
@@ -38,7 +38,7 @@ test("evaluateMergePolicy ALWAYS parks high-risk paths even when labeled P3 + do
   ]) {
     const res = evaluateMergePolicy({
       mergePolicy: { ...config.mergePolicy, mode: "auto-low-risk" },
-      repoConfig: verifyx,
+      repoConfig: sigilen,
       issueLabels: ["documentation", "priority:P3"],
       changedFiles: [sensitivePath],
       linesChanged: 10,
@@ -54,7 +54,7 @@ test("evaluateMergePolicy ALWAYS parks high-risk paths even when labeled P3 + do
 test("evaluateMergePolicy waits when CI, verifier, or review threads are incomplete", () => {
   const res = evaluateMergePolicy({
     mergePolicy: { ...config.mergePolicy, mode: "auto-low-risk" },
-    repoConfig: verifyx,
+    repoConfig: sigilen,
     issueLabels: ["documentation", "priority:P3"],
     changedFiles: ["docs/guide.md"],
     linesChanged: 20,
@@ -68,7 +68,7 @@ test("evaluateMergePolicy waits when CI, verifier, or review threads are incompl
 test("evaluateMergePolicy waits until Devin review has no comments", () => {
   const res = evaluateMergePolicy({
     mergePolicy: { ...config.mergePolicy, mode: "auto-all-verified" },
-    repoConfig: verifyx,
+    repoConfig: sigilen,
     issueLabels: ["documentation", "priority:P3"],
     changedFiles: ["docs/guide.md"],
     linesChanged: 10,
@@ -84,7 +84,7 @@ test("evaluateMergePolicy waits until Devin review has no comments", () => {
 test("evaluateMergePolicy respects human-only mode", () => {
   const res = evaluateMergePolicy({
     mergePolicy: { ...config.mergePolicy, mode: "human-only" },
-    repoConfig: verifyx,
+    repoConfig: sigilen,
     issueLabels: ["documentation", "priority:P3"],
     changedFiles: ["docs/guide.md"],
     linesChanged: 10,
@@ -97,7 +97,7 @@ test("evaluateMergePolicy respects human-only mode", () => {
 
 test("checkForbiddenGateFiles blocks weakening CI/baseline files unless ci/tooling labeled", () => {
   const blocked = checkForbiddenGateFiles({
-    repoConfig: verifyx,
+    repoConfig: sigilen,
     issueLabels: ["priority:P2"],
     changedFiles: ["packages/server/src/app.ts", "scripts/ci-audit-baseline.json"],
   });
@@ -105,16 +105,16 @@ test("checkForbiddenGateFiles blocks weakening CI/baseline files unless ci/tooli
   assert.deepEqual(blocked.violations, ["scripts/ci-audit-baseline.json"]);
 
   const allowed = checkForbiddenGateFiles({
-    repoConfig: verifyx,
+    repoConfig: sigilen,
     issueLabels: ["ci"],
     changedFiles: ["scripts/ci-audit-baseline.json"],
   });
   assert.equal(allowed.ok, true);
 });
 
-test("VerifyX graduated autonomy: a verified change to the core packages merges itself; risky labels, paths and sizes park", () => {
-  // VerifyX runs auto-all-verified for now; its graduated settings stay in config for when the mode goes back.
-  const policy = { ...effectiveMergePolicy(config.mergePolicy, verifyx), mode: "auto-verified" };
+test("Sigilen graduated autonomy: a verified change to the core packages merges itself; risky labels, paths and sizes park", () => {
+  // Sigilen runs auto-all-verified for now; its graduated settings stay in config for when the mode goes back.
+  const policy = { ...effectiveMergePolicy(config.mergePolicy, sigilen), mode: "auto-verified" };
   const core = [
     "packages/server/src/handlers/token.ts",
     "packages/server/src/handlers/token.test.ts",
@@ -124,7 +124,7 @@ test("VerifyX graduated autonomy: a verified change to the core packages merges 
     "docs/security/threat-model/REGISTER.md",
   ];
   const decide = (over = {}) =>
-    evaluateMergePolicy({ mergePolicy: policy, repoConfig: verifyx, issueLabels: ["priority:P2", "control-plane", "rbac"], changedFiles: core, linesChanged: 300, ciGreen: true, verifierPassed: true, unresolvedThreads: 0, ...over });
+    evaluateMergePolicy({ mergePolicy: policy, repoConfig: sigilen, issueLabels: ["priority:P2", "control-plane", "rbac"], changedFiles: core, linesChanged: 300, ciGreen: true, verifierPassed: true, unresolvedThreads: 0, ...over });
   assert.equal(decide().action, "auto_merge", "server, management, control-plane and the threat register no longer need a human");
   for (const label of ["security", "priority:P0", "priority:P1", "vault", "signer", "needs-owner-approval"]) {
     const d = decide({ issueLabels: ["priority:P2", label] });
@@ -158,8 +158,8 @@ test("for now every clean, verified PR merges itself in every repo; FACTORY_MERG
     assert.equal(effectiveMergePolicy({ ...config.mergePolicy, mode: "auto-low-risk", envMode: "auto-low-risk" }, repo).mode, "auto-all-verified", name);
     assert.equal(effectiveMergePolicy({ ...config.mergePolicy, mode: "human-only", envMode: "human-only" }, repo).mode, "human-only", `${name}: emergency stop`);
   }
-  const policy = effectiveMergePolicy(config.mergePolicy, verifyx);
-  const risky = { mergePolicy: policy, repoConfig: verifyx, issueLabels: ["security", "priority:P0", "vault"], changedFiles: ["migrations/0251_x.sql", "packages/vault/src/kms.ts", ".github/workflows/deploy.yml", "pnpm-lock.yaml"], linesChanged: 5000, ciGreen: true, verifierPassed: true, unresolvedThreads: 0 };
+  const policy = effectiveMergePolicy(config.mergePolicy, sigilen);
+  const risky = { mergePolicy: policy, repoConfig: sigilen, issueLabels: ["security", "priority:P0", "vault"], changedFiles: ["migrations/0251_x.sql", "packages/vault/src/kms.ts", ".github/workflows/deploy.yml", "pnpm-lock.yaml"], linesChanged: 5000, ciGreen: true, verifierPassed: true, unresolvedThreads: 0 };
   assert.equal(evaluateMergePolicy(risky).action, "auto_merge", "labels, paths and size no longer stop a verified PR");
   assert.equal(evaluateMergePolicy({ ...risky, ciGreen: false }).action, "wait", "CI must be green");
   assert.equal(evaluateMergePolicy({ ...risky, verifierPassed: false }).action, "wait", "Gate B must have passed");

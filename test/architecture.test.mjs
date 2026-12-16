@@ -26,7 +26,7 @@ test("bot identity: the app JWT is signed with the app key, and installation tok
 
 test("factory comments are told apart from the owner's by a hidden marker or a bot author", () => {
   assert.equal(isFactoryComment({ body: `### Factory Blocked\n\n${FACTORY_MARKER}`, author: "Tanver-Hasan" }), true);
-  assert.equal(isFactoryComment({ body: "Not approved to implement.", author: "verifyx-factory[bot]" }), true);
+  assert.equal(isFactoryComment({ body: "Not approved to implement.", author: "sigilen-factory[bot]" }), true);
   assert.equal(isFactoryComment({ body: "## Architecture decision (owner)\n\nApproved.", author: "Tanver-Hasan" }), false);
 });
 
@@ -89,9 +89,9 @@ test("bot identity: works from the Client ID alone, finding the installation for
   const pem = privateKey.export({ type: "pkcs1", format: "pem" }).toString();
   const urls = [];
   const fetchImpl = async (url) => (urls.push(url), url.endsWith("/installation") ? { ok: true, json: async () => ({ id: 777 }) } : { ok: true, json: async () => ({ token: "ghs_y", expires_at: "x" }) });
-  const t = await mintInstallationToken({ appId: "Iv23liy09xp0OTGA5Fyu", privateKey: pem, installationId: "", repo: "Tanver-Hasan/VerifyX", fetchImpl });
+  const t = await mintInstallationToken({ appId: "Iv23liy09xp0OTGA5Fyu", privateKey: pem, installationId: "", repo: "Tanver-Hasan/sigilen", fetchImpl });
   assert.equal(t.token, "ghs_y");
-  assert.deepEqual(urls, ["https://api.github.com/repos/Tanver-Hasan/VerifyX/installation", "https://api.github.com/app/installations/777/access_tokens"]);
+  assert.deepEqual(urls, ["https://api.github.com/repos/Tanver-Hasan/sigilen/installation", "https://api.github.com/app/installations/777/access_tokens"]);
   const jwt = appJwt("Iv23liy09xp0OTGA5Fyu", pem);
   assert.equal(JSON.parse(Buffer.from(jwt.split(".")[1], "base64url").toString()).iss, "Iv23liy09xp0OTGA5Fyu");
 });

@@ -1,6 +1,6 @@
 ---
-name: verifyx-migrations
-description: Add a D1 migration to VerifyX safely (next free number, never edit an applied migration, tenant_id on per-tenant tables). Use when a change needs a schema change.
+name: sigilen-migrations
+description: Add a D1 migration to Sigilen safely (next free number, never edit an applied migration, tenant_id on per-tenant tables). Use when a change needs a schema change.
 ---
 
 # Add a D1 migration

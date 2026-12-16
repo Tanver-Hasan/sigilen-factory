@@ -1,8 +1,8 @@
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: verifyx-factory-config
-  namespace: verifyx-factory
+  name: sigilen-factory-config
+  namespace: sigilen-factory
 data:
   # Inside a Kubernetes Pod, the Pod itself IS the isolated sandbox (no Docker socket needed).
   FACTORY_EXECUTION_MODE: "local"
@@ -12,7 +12,7 @@ data:
   FLUE_DB_PATH: "/state/flue.db"
   FACTORY_CRON_ENABLED: "true"
   FACTORY_CRON_SCHEDULE: "*/10 * * * *"
-  FACTORY_REPO: "VerifyX"
+  FACTORY_REPO: "Sigilen"
   FACTORY_EPIC: "541"
   FACTORY_MAX_SUBTASKS: "1"
   FACTORY_IMPLEMENTER_DRIVER: "claude"

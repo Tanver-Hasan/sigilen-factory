@@ -4,7 +4,7 @@ import { mergeThreatModelJson } from "../src/threat-model-merge.mjs";
 
 const BASE_MODEL = {
   version: 1,
-  title: "VerifyX Threat Model",
+  title: "Sigilen Threat Model",
   reviewed: "2026-11-20",
   scope: "OAuth 2.0 + OIDC",
   sources: [{ id: "rfc9700", title: "RFC 9700", url: "https://rfc.example/9700" }],

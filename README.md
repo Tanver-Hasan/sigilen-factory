@@ -1,7 +1,7 @@
-# verifyx-factory
+# sigilen-factory
 
-Autonomous software factory for the VerifyX repositories (`VerifyX`, `verifyx-agentd`, `verifyx-playground`,
-`verifyx-www`). It takes GitHub issues from plan to deployed code: research, your decisions, implementation,
+Autonomous software factory for the Sigilen repositories (`Sigilen`, `sigilen-agentd`, `sigilen-playground`,
+`sigilen-www`). It takes GitHub issues from plan to deployed code: research, your decisions, implementation,
 verification, security review, pull request, merge, deploy and learning. Coding and review run on your flat-rate CLI
 subscriptions (Claude Code, Cursor, Antigravity, Devin) in Docker workers; every long-running flow is a **durable
 workflow** (Vercel Workflow SDK on Postgres) that survives restarts; the server and Mission Control run on
@@ -40,7 +40,7 @@ Jump to: [SDLC Design](#sdlc-design-how-the-factory-works) · [Durable workflows
 - **All Flue 2.3 harness benefits locally:** SQLite WAL durable conversations, `step.do(...)` crash recovery, verified GitHub webhook ingress, `croner` scheduling, and a live local Web Control UI.
 - **No API keys, near-\$0 marginal token spend:** Every model call, including the thin `FactoryDirector` coordinator (`factory-cli/auto`), runs through your flat-rate CLI subscriptions (**Claude Code**, **Cursor**, **Antigravity**, **Devin**) with their OAuth logins, inside Docker or Docker Sandboxes, with automatic rate-limit failover.
 - **\$0 compute & CI:** Local Docker / Kubernetes + your existing **VMware Workstation Pro self-hosted runner** (`Verify / Checks`) + **Devin Review / Cursor** PR reviews.
-- **Dual execution modes:** Run the full **Flue 2.3 Server + Web UI** (`npm run build && npm start` / Docker Compose / K8s Deployment), OR run the **zero-API-key CLI** (`node src/cli.mjs run --repo VerifyX --epic 541`) anytime.
+- **Dual execution modes:** Run the full **Flue 2.3 Server + Web UI** (`npm run build && npm start` / Docker Compose / K8s Deployment), OR run the **zero-API-key CLI** (`node src/cli.mjs run --repo Sigilen --epic 541`) anytime.
 
 ---
 
@@ -117,7 +117,7 @@ Postgres sets the password only when it first creates its volume. If `workflow-p
 password, recreate the volume once (it only holds durable-run records, not the factory's own data):
 ```
 docker compose --env-file .env -f docker/docker-compose.yml rm -sf workflow-postgres
-docker volume rm docker_verifyx-factory-workflow-db
+docker volume rm docker_sigilen-factory-workflow-db
 docker compose --env-file .env -f docker/docker-compose.yml up -d
 ```
 
@@ -239,7 +239,7 @@ Layers, in the order a change meets them:
 - **Host:** containers restart themselves, staged self-updates roll back when unhealthy, daily backups (including the
   workflow database) copied off the machine (`FACTORY_BACKUP_REPO`) and verified weekly.
 - **Merge queue:** supported (`"mergeQueue": true`), but GitHub only offers it to organization-owned repositories;
-  VerifyX is a personal-account repository, so it stays off. CI already runs on factory drafts (VerifyX #1330).
+  Sigilen is a personal-account repository, so it stays off. CI already runs on factory drafts (Sigilen #1330).
 
 ---
 
@@ -251,7 +251,7 @@ The factory applies the parts that fit a single-owner factory:
 
 | Practice | Here |
 |---|---|
-| **Skills for each station** | `skills/write-acceptance-tests`, `fix-ci`, `resolve-review-threads`, `verifyx-migrations`, `wrangler-config` (plus the existing ones) ship to every CLI through `/opt/factory/skills` in the worker image. Each loads in stages: name and description always, the body when used. The implementer and fixer prompts name them. |
+| **Skills for each station** | `skills/write-acceptance-tests`, `fix-ci`, `resolve-review-threads`, `sigilen-migrations`, `wrangler-config` (plus the existing ones) ship to every CLI through `/opt/factory/skills` in the worker image. Each loads in stages: name and description always, the body when used. The implementer and fixer prompts name them. |
 | **Skill linter** | `npm run lint:skills` (and a test): name and a short description, body under 500 lines, numbered steps that each name a command or a check, an error-recovery table ("try again" is not a fix). |
 | **Spec first** | The implementer writes one failing test per acceptance criterion first; a deterministic pre-check sends back a change that has criteria and new source code but no test (`FACTORY_TESTS_FIRST_CHECK=false` turns it off). |
 | **Papercuts** | An agent that hits a problem with the factory itself (missing tool, wrong instruction, broken command, flaky setup) lists it in `papercuts` in its final JSON. Reports are grouped in `<state>/papercuts.json`; one seen twice appears in Needs you with the suggested fix. `GET /api/papercuts`, `POST /api/papercuts/:id/resolve`. |
@@ -267,7 +267,7 @@ From [Running a Software Factory Efficiently at Uber Scale](https://www.uber.com
 | Practice | Here |
 |---|---|
 | **Ground the agent first** | The context pack finds likely files from the issue's own terms (git grep, ranked), their tests, each touched package's AGENTS.md, recent commits, and past blocks on similar work, before the implementer starts. |
-| **Mechanical fixes first** | A failed Gate A check whose name matches a repo `autoFix` rule (VerifyX: `format-check` -> `pnpm exec vp fmt`, `lint` -> `pnpm exec vp lint --fix`) is fixed on the changed files without an agent, once, then Gate A runs again. |
+| **Mechanical fixes first** | A failed Gate A check whose name matches a repo `autoFix` rule (Sigilen: `format-check` -> `pnpm exec vp fmt`, `lint` -> `pnpm exec vp lint --fix`) is fixed on the changed files without an agent, once, then Gate A runs again. |
 | **Trustworthy review** | Gate B drops findings that cite files that do not exist (and passes if nothing serious is left and every criterion passed); `FACTORY_GATE_B_VALIDATE=true` adds a cheap second pass that checks each serious finding against the cited code. Kept/dropped counts per category feed the scorecard. |
 | **Benchmark-driven choices** | `npm run eval:benchmark -- --drivers claude,cursor,antigravity` (implementers on the replay set) and `npm run eval:review-benchmark -- --drivers cursor,claude` (reviewers on `evals/review-set.json`: changes with known bugs; precision, recall, F1, noise). |
 | **Measure by outcome** | `GET /api/metrics/scorecard`: attempts and fixer runs per shipped issue, first pass, Gate B rejections and misses, finding precision by category, CI first pass, change failure and revert rates, blocks by class. |
@@ -344,7 +344,7 @@ Anything that does not merge parks at `factory:ready-for-review` for your one-cl
 
 **Per repository:** `mergePolicy` in the repo's entry overrides the global policy (for example its own `requireHumanLabels`), and `highRiskPathPrefixes` lists path prefixes plus `**/x` entries that match a path segment anywhere (`**/wrangler` covers `wrangler.toml` and `packages/<pkg>/wrangler.*.toml`; `**/migrations/` covers every migrations folder).
 
-**VerifyX's graduated settings (used when its mode is `auto-verified` again):** a verified change to `packages/server`, `packages/management`, `packages/control-plane` or the threat register merges itself when the issue is not labelled `security`, `priority:P0`, `priority:P1`, `vault`, `signer` or `needs-owner-approval`, and the diff stays within 20 files / 800 lines. A human still merges anything that touches migrations (any `migrations/` folder), `packages/vault`, `packages/signer`, `packages/agent-core`, `packages/agent-gateway`, `infra/`, `.github/`, any Wrangler config, `pnpm-lock.yaml`, `package.json` or the security policy (`SECURITY.md`, `docs/SECURITY.md`).
+**Sigilen's graduated settings (used when its mode is `auto-verified` again):** a verified change to `packages/server`, `packages/management`, `packages/control-plane` or the threat register merges itself when the issue is not labelled `security`, `priority:P0`, `priority:P1`, `vault`, `signer` or `needs-owner-approval`, and the diff stays within 20 files / 800 lines. A human still merges anything that touches migrations (any `migrations/` folder), `packages/vault`, `packages/signer`, `packages/agent-core`, `packages/agent-gateway`, `infra/`, `.github/`, any Wrangler config, `pnpm-lock.yaml`, `package.json` or the security policy (`SECURITY.md`, `docs/SECURITY.md`).
 
 ---
 
@@ -354,11 +354,11 @@ No Docker install inside WSL (and no host Node/`gh` install) is needed. All repo
 
 ### 1. Clone & configure `.env` (PowerShell)
 ```powershell
-git clone https://github.com/Tanver-Hasan/verifyx-factory.git C:\dev\verifyx-factory
-cd C:\dev\verifyx-factory
+git clone https://github.com/Tanver-Hasan/sigilen-factory.git C:\dev\sigilen-factory
+cd C:\dev\sigilen-factory
 Copy-Item .env.example .env
 # Edit .env: set GH_TOKEN (no model API keys: every model call uses the CLIs' OAuth logins),
-# FACTORY_REPO=VerifyX, and FACTORY_EPIC=541
+# FACTORY_REPO=Sigilen, and FACTORY_EPIC=541
 ```
 
 ### 2. Build the worker image & authenticate Claude + Cursor once
@@ -366,7 +366,7 @@ Copy-Item .env.example .env
 docker compose --env-file .env -f docker/docker-compose.yml --profile setup build worker-shell
 docker compose --env-file .env -f docker/docker-compose.yml --profile setup run --rm worker-shell
 
-# Inside the Linux container (saved to the persistent `verifyx-factory-agent-auth` volume):
+# Inside the Linux container (saved to the persistent `sigilen-factory-agent-auth` volume):
 claude login
 agent login
 exit
@@ -378,11 +378,11 @@ docker compose --env-file .env -f docker/docker-compose.yml build flue-factory
 
 # Preview Epic #541 (100% read-only):
 docker compose --env-file .env -f docker/docker-compose.yml run --rm flue-factory `
-  node /app/src/cli.mjs plan --repo VerifyX --epic 541
+  node /app/src/cli.mjs plan --repo Sigilen --epic 541
 
-# Create factory:* labels once on VerifyX:
+# Create factory:* labels once on Sigilen:
 docker compose --env-file .env -f docker/docker-compose.yml run --rm flue-factory `
-  node /app/src/cli.mjs labels --repo VerifyX
+  node /app/src/cli.mjs labels --repo Sigilen
 ```
 
 ### 4. Start the Flue 2.3 Control Plane + Web UI
@@ -406,25 +406,25 @@ Deploys the rootless **Flue 2.3 Deployment + Service** with persistent PVCs for 
 
 ```powershell
 # 1. Build the unified worker+Flue image locally (Docker Desktop K8s uses this image cache directly)
-docker build -f docker/Dockerfile.worker -t verifyx-factory-worker:latest .
+docker build -f docker/Dockerfile.worker -t sigilen-factory-worker:latest .
 
 # 2. Deploy namespace, PVCs, ConfigMap, Deployment, and Service
 kubectl apply -k k8s/
 
 # 3. Create the scoped secrets
-kubectl -n verifyx-factory create secret generic verifyx-factory-secrets `
+kubectl -n sigilen-factory create secret generic sigilen-factory-secrets `
   --from-literal=GH_TOKEN="ghp_your_scoped_token" `
   --from-literal=GITHUB_WEBHOOK_SECRET="your-random-secret"
 
 # 4. One-time Claude + Cursor CLI login into the persistent auth PVC
 kubectl apply -f k8s/pod-auth-setup.yaml
-kubectl -n verifyx-factory wait --for=condition=Ready pod/factory-auth-setup --timeout=60s
-kubectl -n verifyx-factory exec -it factory-auth-setup -- bash
+kubectl -n sigilen-factory wait --for=condition=Ready pod/factory-auth-setup --timeout=60s
+kubectl -n sigilen-factory exec -it factory-auth-setup -- bash
 # inside pod: `claude login` and `agent login`, then exit
 kubectl delete -f k8s/pod-auth-setup.yaml
 
 # 5. Open the live Flue Control UI locally
-kubectl -n verifyx-factory port-forward svc/verifyx-factory-flue 3000:3000
+kubectl -n sigilen-factory port-forward svc/sigilen-factory-flue 3000:3000
 # Browse to http://127.0.0.1:3000
 ```
 
@@ -447,8 +447,8 @@ Expose `POST /webhooks/github` (e.g. via a Cloudflare Tunnel to `http://127.0.0.
 ## Skills, MCP & Post-Deploy Validation
 
 ### Bundled Agent Skills (Flue + Claude Code + Cursor CLI)
-- `skills/cloudflare-platform/SKILL.md` — `cf` CLI, `wrangler`, VerifyX Worker fleet, two-vault rules, read-only guardrails
-- `skills/typescript-codex/SKILL.md` — VerifyX strict TypeScript Codex rules (Zod 3, zero `any`/`!`, boundary validation, typed D1 rows, `vp lint`/`fmt`, `audit:codex`)
+- `skills/cloudflare-platform/SKILL.md` — `cf` CLI, `wrangler`, Sigilen Worker fleet, two-vault rules, read-only guardrails
+- `skills/typescript-codex/SKILL.md` — Sigilen strict TypeScript Codex rules (Zod 3, zero `any`/`!`, boundary validation, typed D1 rows, `vp lint`/`fmt`, `audit:codex`)
 - `skills/verify-deployed-task/SKILL.md` — post-deploy verification runbook for live Cloudflare Workers
 - **Official `cloudflare/skills`** — cloned into the worker image at build time and automatically symlinked into `/agent-home/.claude/skills` and `/agent-home/.cursor/skills` by `docker/worker-entrypoint.sh`
 
@@ -479,7 +479,7 @@ Set a **read-only** Cloudflare token (`CLOUDFLARE_READONLY_API_TOKEN` + `CLOUDFL
   PRs the moment required checks pass (only when branch protection enforces them).
 - **Faster fix loops:** the failed Gate A check is re-run first, Claude fixers resume the implementer's session,
   lint is auto-fixed, and high-tier issues race two providers.
-- **Deploys stay in GitHub Actions:** `templates/verifyx/.github/workflows/deploy-gradual.yml` does canary → soak →
+- **Deploys stay in GitHub Actions:** `templates/sigilen/.github/workflows/deploy-gradual.yml` does canary → soak →
   promote or roll back. Set `"rollbackWorkflow": "deploy-gradual.yml"` on a repo in `config/repos.json` and the
   factory dispatches a rollback when its post-deploy canary breaches.
 - **Resilience:** idempotent GitHub reads retry with backoff (rate limits wait ≥ 1 minute), state writes are
@@ -524,7 +524,7 @@ Set a **read-only** Cloudflare token (`CLOUDFLARE_READONLY_API_TOKEN` + `CLOUDFL
   CI, review findings, Gate A, Gate B, infrastructure, merge conflicts). Each card shows the full reason and why the
   last fix attempts were not pushed, with all actions on the card: Retry (with or without instructions), Return to
   queue, Merge anyway (when there is a PR), Discuss, Defer and Close, plus bulk actions.
-- **Parking** (`parking` per repo; VerifyX: `sdk`, `horizon:next`, `horizon:later`): parked issues are left out of
+- **Parking** (`parking` per repo; Sigilen: `sdk`, `horizon:next`, `horizon:later`): parked issues are left out of
   "Needs you" (shown in a collapsed "Parked for later" section grouped as SDK, Integrations, Next, Later), the queue,
   decision reading and triage. **Park** adds `horizon:later`; **Bring back** adds `unparked`. A release rule frees
   SDK work automatically once no open, unparked `phase-0`..`phase-3` issue remains, and tells you.
@@ -587,10 +587,10 @@ Set a **read-only** Cloudflare token (`CLOUDFLARE_READONLY_API_TOKEN` + `CLOUDFL
   `needs-owner-approval` up front. Issues are re-checked when `main` changes or after a day.
 - **Research-owned work:** issues whose deliverable is a design or architecture document (title "Design: …", or a
   `design`/`architecture`/`research` label) are left to the research agents and never claimed by the coding pipeline.
-  Coding agents cannot edit the repo's research-owned paths (`researchOwnedPaths`; for VerifyX `architecture/**`,
+  Coding agents cannot edit the repo's research-owned paths (`researchOwnedPaths`; for Sigilen `architecture/**`,
   except the threat model and the security/status lists its AGENTS.md requires): Gate A rejects such edits and the
   fixer reverts them.
-- **Generated files** (`generatedFiles` per repo, e.g. VerifyX's tenant migrations bundle) are never hand-merged:
+- **Generated files** (`generatedFiles` per repo, e.g. Sigilen's tenant migrations bundle) are never hand-merged:
   on a conflict the factory takes `main`'s version and re-runs the generator.
 - **Stale conflicted PRs are rebuilt** on the latest `main` once a patch attempt has failed, or straight away when
   you retry one, even when they also fail CI or have review findings.
@@ -626,7 +626,7 @@ change's new and modified TypeScript, JavaScript and Go files. It needs no model
 
 - **Rules:** the factory's baseline in `rules/semgrep/` (for example `eval`, disabled TLS checks, shell-command
   injection, timing-unsafe secret comparisons, unverified JWTs, and `InsecureSkipVerify` / shell exec in Go),
-  rules kept in the factory for one repo in `rules/semgrep/repos/<repo name>/` (VerifyX: tenant-scoped user
+  rules kept in the factory for one repo in `rules/semgrep/repos/<repo name>/` (Sigilen: tenant-scoped user
   storage, no wildcard CORS, no `passThroughOnException`, no raw SQL on `users`), and the target repo's own
   rules in `.factory/semgrep/*.yml` (same format), all picked up automatically.
 - **Enforcement:** `ERROR` and `WARNING` findings on lines the change added or modified fail Gate A and go back
@@ -641,7 +641,7 @@ change's new and modified TypeScript, JavaScript and Go files. It needs no model
 Like Cursor Bugbot's and Devin's repo rules, every implementer, fixer and Gate B verifier gets a set of
 project rules, combined from three sources:
 
-- **Curated, learned from history:** `rules/review/<repo>.md`. VerifyX's rules were distilled from 179 Devin
+- **Curated, learned from history:** `rules/review/<repo>.md`. Sigilen's rules were distilled from 179 Devin
   Review and Cursor Bugbot findings on its PRs (partial saves that revert other edits, missing tenant/database
   scope, fail-open security paths, token checks after consumption, non-atomic counters and locks, incomplete
   deletions, unguarded forms, missing regression tests), each citing the PRs where it happened. Edit freely.
@@ -720,7 +720,7 @@ loop. Every diagnosis is posted on the issue and its lesson is kept. `FACTORY_UN
   `FACTORY_RESEARCH_FAILOVER` (default `cursor` on its strongest model). There is no fallback to a weaker default
   model: with no listed CLI available there is no research run, and the factory carries on without it.
 - **Project knowledge, cached:** `src/project-knowledge.mjs` builds a project map with plain code (no model, no
-  tokens; about 20 ms on VerifyX): the repository's rules, every package with its purpose and check commands, scripts,
+  tokens; about 20 ms on Sigilen): the repository's rules, every package with its purpose and check commands, scripts,
   design documents, migrations, and any facts the repository keeps in `.factory/project-knowledge.md`. It is rebuilt
   only when the default branch moves and kept in `<state>/project-knowledge/`. It is the first section of every
   research prompt and is the same text until the repository's structure changes, so prompt caches can reuse it and

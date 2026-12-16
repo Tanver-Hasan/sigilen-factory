@@ -14,15 +14,15 @@ test("approved edits and retirements apply to the starting rules; retired Semgre
   try {
     const stateFile = path.join(dir, "state.json");
     const store = ruleStoreFor(stateFile);
-    const [edit, retire] = store.addProposals("Tanver-Hasan/VerifyX", [
+    const [edit, retire] = store.addProposals("Tanver-Hasan/sigilen", [
       { title: "Edit: a save sends only the fields", rule: "Saves send only changed fields; never rebuild from a stale read.", kind: "edit", target: "A save sends only the fields the user changed" },
       { title: "Retire: vf-jwt-decoded-without-verification", rule: "x", kind: "retire", target: "vf-jwt-decoded-without-verification" },
     ]);
     store.decide(edit.id, { status: "approved" });
     store.decide(retire.id, { status: "approved" });
-    const rules = projectRules({ repoConfig: { owner: "Tanver-Hasan", name: "VerifyX" }, stateFile });
+    const rules = projectRules({ repoConfig: { owner: "Tanver-Hasan", name: "Sigilen" }, stateFile });
     assert.match(rules, /- Saves send only changed fields; never rebuild from a stale read\./, "the starting rule is replaced");
-    assert.deepEqual(retiredSemgrepIds(stateFile, "Tanver-Hasan/VerifyX"), ["vf-jwt-decoded-without-verification"]);
+    assert.deepEqual(retiredSemgrepIds(stateFile, "Tanver-Hasan/sigilen"), ["vf-jwt-decoded-without-verification"]);
     assert.match(semgrepCheck({ defaultBranch: "main" }, { excludeRules: ["vf-jwt-decoded-without-verification"] }).cmd, /--exclude-rule 'vf-jwt-decoded-without-verification'/);
     assert.equal(applyRuleOverrides("- keep\n- drop me", [{ match: "drop me", action: "retire" }]), "- keep");
   } finally {

@@ -108,7 +108,7 @@ export function streamLineIsCliAuthFailure(line) {
 
 /**
  * The CLI's own error output only: stderr (which carries an error result event) and, for plain-text output, its
- * last few lines. Never the model's answer: it can discuss rate limits, quotas or "401 Unauthorized" (VerifyX has
+ * last few lines. Never the model's answer: it can discuss rate limits, quotas or "401 Unauthorized" (Sigilen has
  * many such issues), which must not put a healthy CLI on a cooldown.
  */
 export function cliErrorText(result) {

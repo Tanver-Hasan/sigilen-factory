@@ -3,7 +3,7 @@ import path from "node:path";
 import { runCmd } from "./exec.mjs";
 import { gitAuthArgs } from "./worktree.mjs";
 
-// VerifyX moved its threat model from architecture/threat-model/ to docs/security/threat-model/ on 30 Nov. The
+// Sigilen moved its threat model from architecture/threat-model/ to docs/security/threat-model/ on 30 Nov. The
 // merger only knew the old place, so after the move every pull request that adds a threat entry conflicted on it,
 // nothing resolved it, and five reviewed pull requests were closed and rebuilt within half an hour.
 export const THREAT_MODEL_DIRS = ["docs/security/threat-model", "architecture/threat-model"];
@@ -177,7 +177,7 @@ function mergeKeyedCollection(baseList = [], oursList = [], theirsList = [], key
 }
 
 /**
- * Pure 3-way deterministic merger for VerifyX's architecture/threat-model/threats.json.
+ * Pure 3-way deterministic merger for Sigilen's architecture/threat-model/threats.json.
  * Fails closed on conflicting scalar edits so no security rationale is silently lost.
  */
 export function mergeThreatModelJson(base, ours, theirs) {

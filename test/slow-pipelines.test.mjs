@@ -408,7 +408,7 @@ test("a record that says being built under a label that says stopped is correcte
 
 test("webhooks: a push to main and a comment by a person on a pull request wake PR Pilot; polling slows while events arrive", async () => {
   const { routeGitHubWebhook, shouldPoll, webhooksAlive } = await import("../src/webhook.ts");
-  const repository = { name: "VerifyX", default_branch: "main" };
+  const repository = { name: "Sigilen", default_branch: "main" };
   assert.equal(routeGitHubWebhook("push", { ref: "refs/heads/main", repository })?.signalType, "github.push.default_branch");
   assert.equal(routeGitHubWebhook("push", { ref: "refs/heads/factory/issue-1-x", repository }), null);
   assert.equal(routeGitHubWebhook("push", { ref: "refs/heads/main", deleted: true, repository }), null);

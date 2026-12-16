@@ -1,4 +1,4 @@
-# VerifyX Factory Keep-Awake Daemon
+# Sigilen Factory Keep-Awake Daemon
 # Holds ES_CONTINUOUS | ES_SYSTEM_REQUIRED so Windows (including S0 Modern Standby
 # and Lock Screen mode) never sleeps automatically while allowing the display to
 # turn off normally. Stop this task via scripts/sleep-control.ps1 -AllowSleep

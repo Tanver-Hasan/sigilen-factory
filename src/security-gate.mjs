@@ -120,7 +120,7 @@ export function scanDiffSecurity({ diff = "", changedFiles = [], issueLabels = [
 
 /**
  * Layer 1: Determine whether a PR requires elevated Gate B-Sec review and assemble
- * the attached Cloudflare + VerifyX security review skill instructions.
+ * the attached Cloudflare + Sigilen security review skill instructions.
  */
 export function buildSecurityReviewInstructions({ changedFiles = [], issueLabels = [] }) {
   const touchesSensitivePath = changedFiles.some(
@@ -134,8 +134,8 @@ export function buildSecurityReviewInstructions({ changedFiles = [], issueLabels
 
   const attachedSkills = [
     "cloudflare-security-review (Workers/D1/KV/DO tenant isolation & secret hygiene)",
-    "VerifyX/.agents/skills/security-audit",
-    "VerifyX/.agents/skills/threat-model-review",
+    "Sigilen/.agents/skills/security-audit",
+    "Sigilen/.agents/skills/threat-model-review",
   ];
 
   if (!elevated) {
@@ -242,8 +242,8 @@ export class SecurityAuditLog {
         supplyChainGuard: "pnpm-workspace.yaml · .npmrc · lifecycle scripts · CLAUDE.md/AGENTS.md",
         securitySkills: [
           "cloudflare-security-review",
-          "VerifyX/security-audit",
-          "VerifyX/threat-model-review",
+          "Sigilen/security-audit",
+          "Sigilen/threat-model-review",
         ],
       },
       recent: entries.slice(-limit).reverse(),
@@ -255,7 +255,7 @@ const VALID_SECURITY_DRIVERS = ["claude", "antigravity", "cursor", "devin", "cod
 
 /**
  * Resolve the list of independent LLM drivers to combine for a security review.
- * Defaults to a 2-LLM ensemble (e.g. antigravity + claude) so Cloudflare & VerifyX
+ * Defaults to a 2-LLM ensemble (e.g. antigravity + claude) so Cloudflare & Sigilen
  * security reviews combine multiple model families fail-closed.
  */
 export function resolveSecurityReviewDrivers(config, requestedDrivers = null, state = null) {
@@ -430,7 +430,7 @@ export function parseReportVerdict(report) {
 /**
  * Manually trigger a read-only 5-layer security review against a specific PR number
  * OR a target path/scope on the repo's default branch.
- * Supports combining multiple independent LLMs in parallel (fail-closed) for Cloudflare & VerifyX security audits.
+ * Supports combining multiple independent LLMs in parallel (fail-closed) for Cloudflare & Sigilen security audits.
  *
  * @param {{
  *   config: any, repoConfig: any, prNumber?: number | null, scope?: string, customInstructions?: string,
@@ -504,10 +504,10 @@ export async function runManualSecurityReview({
     `# Role: Cloudflare Security Audit Agent (Read-Only, 6-Phase Methodology) — ${repoFull}`,
     `Target: **${targetDesc}**`,
     "",
-    "Follow the **Cloudflare `security-audit-skill` 6-phase workflow** (`https://github.com/cloudflare/security-audit-skill`) plus VerifyX security skills strictly in read-only mode:",
+    "Follow the **Cloudflare `security-audit-skill` 6-phase workflow** (`https://github.com/cloudflare/security-audit-skill`) plus Sigilen security skills strictly in read-only mode:",
     "- `cloudflare-security-review` (Workers/D1/KV/DO tenant isolation, SSRF/egress, binding/secret hygiene, isolate mutable state)",
-    "- `VerifyX/.agents/skills/security-audit`",
-    "- `VerifyX/.agents/skills/threat-model-review`",
+    "- `Sigilen/.agents/skills/security-audit`",
+    "- `Sigilen/.agents/skills/threat-model-review`",
     customBlock,
     "Execute these phases:",
     "1. **Reconnaissance & Coverage Ledger:** Map trust boundaries, entry points, and data stores in scope.",
