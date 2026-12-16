@@ -34,16 +34,16 @@ function sleep(ms) {
 }
 
 function printHelp() {
-  console.log(`verifyx-factory — Autonomous containerized software factory for VerifyX
+  console.log(`sigilen-factory — Autonomous containerized software factory for Sigilen
 
 Usage:
-  node src/cli.mjs plan     --repo VerifyX [--epic 541] [--queued-only]
-  node src/cli.mjs run      --repo VerifyX [--epic 541] [--max 5] [--loop] [--queued-only]
-  node src/cli.mjs shepherd --repo VerifyX
+  node src/cli.mjs plan     --repo Sigilen [--epic 541] [--queued-only]
+  node src/cli.mjs run      --repo Sigilen [--epic 541] [--max 5] [--loop] [--queued-only]
+  node src/cli.mjs shepherd --repo Sigilen
   node src/cli.mjs validate --service platform-idp | --tenant <slug>
-  node src/cli.mjs labels   --repo VerifyX
+  node src/cli.mjs labels   --repo Sigilen
   node src/cli.mjs status
-  node src/cli.mjs reset    --repo VerifyX --issue 1137
+  node src/cli.mjs reset    --repo Sigilen --issue 1137
 `);
 }
 
@@ -56,11 +56,11 @@ async function main() {
 
   const config = loadConfig();
   const state = new StateStore(config.runtime.stateFile);
-  const logger = createLogger({ service: "verifyx-factory" });
+  const logger = createLogger({ service: "sigilen-factory" });
 
   if (command.startsWith("evals:")) {
     // Private regression suite from merged PRs: mine -> validate -> run -> report.
-    const repoConfig = getRepoConfig(config, flags.repo || process.env.FACTORY_REPO || "VerifyX");
+    const repoConfig = getRepoConfig(config, flags.repo || process.env.FACTORY_REPO || "Sigilen");
     const repo = `${repoConfig.owner}/${repoConfig.name}`;
     const limit = Number(flags.limit) || 10;
     if (command === "evals:mine") {
@@ -122,7 +122,7 @@ async function main() {
     return;
   }
 
-  const repoKey = flags.repo || "VerifyX";
+  const repoKey = flags.repo || "Sigilen";
   const repoConfig = getRepoConfig(config, repoKey);
   const repoFull = `${repoConfig.owner}/${repoConfig.name}`;
 

@@ -3,7 +3,7 @@
 //  1. Past work on the same code: recent commits (with their PR numbers) on the packages and files an issue names, and
 //     earlier factory issues that touched them and were blocked, rejected or reworked, with why.
 //  2. What depends on that code: for each package the issue names, the workspace packages that depend on it and how
-//     many test files it has. Most VerifyX changes cross package boundaries; a change to a shared package must be
+//     many test files it has. Most Sigilen changes cross package boundaries; a change to a shared package must be
 //     checked against its dependents.
 //
 // Both go to the task brief's research run as context, next to the issue.

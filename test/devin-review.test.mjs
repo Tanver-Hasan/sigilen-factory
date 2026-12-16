@@ -78,7 +78,7 @@ test("a passing Devin Review check run with no comments clears the PR; a bare co
       {
         context: "Devin Review",
         state: "SUCCESS",
-        targetUrl: "https://app.devin.ai/review/tanver-hasan/verifyx/pull/1318",
+        targetUrl: "https://app.devin.ai/review/tanver-hasan/sigilen/pull/1318",
       },
     ]),
   });

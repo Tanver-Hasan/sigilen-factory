@@ -12,7 +12,7 @@ export const planEpicTool = defineTool({
   description:
     "Inspect a GitHub Epic's native sub-issues (or repo queued issues) and return the eligible execution queue, skipped items with reasons (dependencies, needs-owner-approval, open PRs), and model tiers. Read-only and zero coding tokens.",
   input: v.object({
-    repo: v.optional(v.string(), "VerifyX"),
+    repo: v.optional(v.string(), "Sigilen"),
     epicNumber: v.optional(v.number()),
     requireQueuedLabel: v.optional(v.boolean(), false),
   }),
@@ -65,14 +65,14 @@ export const shepherdPrsTool = defineTool({
   description:
     "Inspect all open factory PRs for a repo: check CI (Verify / Checks) and unresolved Devin Review / Cursor / human review threads, dispatch targeted fixes in Docker via Claude/Cursor CLI, resolve threads, and auto-merge low-risk PRs or park high-risk PRs at factory:ready-for-review.",
   input: v.object({
-    repo: v.optional(v.string(), "VerifyX"),
+    repo: v.optional(v.string(), "Sigilen"),
   }),
   durable: true,
   async run({ data, step, log }) {
     const config = loadConfig();
     const repoConfig = getRepoConfig(config, data.repo);
     const state = openStateStore(config.runtime.stateFile);
-    const logger = createLogger({ service: "verifyx-factory-flue", tool: "shepherd_prs" });
+    const logger = createLogger({ service: "sigilen-factory-flue", tool: "shepherd_prs" });
 
     log.info(`Shepherding open factory PRs in ${repoConfig.owner}/${repoConfig.name}`);
     const outcomes = await step.do(`shepherd:${repoConfig.name}`, () =>
@@ -93,7 +93,7 @@ export const runFactoryPassTool = defineTool({
   description:
     "Execute one bounded closed-loop factory pass: first shepherds open factory PRs, then claims and implements up to maxSubtasks eligible subtasks in isolated Docker/worktree sandboxes using flat-rate Claude Code / Cursor CLI subscriptions, runs Gate A (verify.yml checks) and Gate B (read-only Independent Verifier), opens PRs, and cleans up.",
   input: v.object({
-    repo: v.optional(v.string(), "VerifyX"),
+    repo: v.optional(v.string(), "Sigilen"),
     epicNumber: v.optional(v.number()),
     maxSubtasks: v.optional(v.number(), 1),
     requireQueuedLabel: v.optional(v.boolean(), false),
@@ -103,7 +103,7 @@ export const runFactoryPassTool = defineTool({
     const config = loadConfig();
     const repoConfig = getRepoConfig(config, data.repo);
     const state = openStateStore(config.runtime.stateFile);
-    const logger = createLogger({ service: "verifyx-factory-flue", tool: "run_factory_pass" });
+    const logger = createLogger({ service: "sigilen-factory-flue", tool: "run_factory_pass" });
 
     log.info(
       `Starting durable factory pass on ${repoConfig.owner}/${repoConfig.name} (epic=${data.epicNumber ?? "queue"}, max=${data.maxSubtasks})`

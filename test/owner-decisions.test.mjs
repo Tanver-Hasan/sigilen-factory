@@ -12,7 +12,7 @@ test("the owner's own words are told apart from what the factory posted under th
   assert.equal(ownersOwnText(owner("t", `### Waiting for prerequisites\n\nThis issue needs #1090 first.`)), "", "an old factory comment without the marker");
   assert.equal(ownersOwnText(owner("t", `### Split undone\n\nBack in the queue.\n\n${FACTORY_MARKER}`)), "");
   assert.equal(ownersOwnText(owner("t", "## Task brief (from the factory's research agent)\n\nBuild to these criteria.")), "");
-  assert.equal(ownersOwnText({ author: "verifyx-factory[bot]", body: decision }), "");
+  assert.equal(ownersOwnText({ author: "sigilen-factory[bot]", body: decision }), "");
   // Instructions the owner typed in Mission Control are posted by the factory, and are still the owner's words.
   assert.equal(ownersOwnText(owner("t", `### Owner Approval (via Mission Control)\n\nUse option A: organizations live on the config database.\n\n${FACTORY_MARKER}`)), "Use option A: organizations live on the config database.");
   assert.equal(ownersOwnText(owner("t", `### Owner Approval (via Mission Control)\n\nApproved to proceed.\n\n${FACTORY_MARKER}`)), "", "a bare approval carries no instruction");

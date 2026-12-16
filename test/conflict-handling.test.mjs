@@ -10,9 +10,9 @@ import { classifyMerge } from "../src/shepherd.mjs";
 
 test("every git command the factory starts has an identity, and one already set is kept", () => {
   const env = {};
-  assert.deepEqual(ensureGitIdentity(env), { name: "VerifyX Factory", email: "verifyx-factory@users.noreply.github.com" });
-  assert.equal(env.GIT_COMMITTER_NAME, "VerifyX Factory");
-  assert.equal(env.GIT_COMMITTER_EMAIL, "verifyx-factory@users.noreply.github.com");
+  assert.deepEqual(ensureGitIdentity(env), { name: "Sigilen Factory", email: "sigilen-factory@users.noreply.github.com" });
+  assert.equal(env.GIT_COMMITTER_NAME, "Sigilen Factory");
+  assert.equal(env.GIT_COMMITTER_EMAIL, "sigilen-factory@users.noreply.github.com");
   const preset = { GIT_AUTHOR_NAME: "Someone", GIT_AUTHOR_EMAIL: "s@example.com", FACTORY_GIT_NAME: "Bot" };
   ensureGitIdentity(preset);
   assert.deepEqual([preset.GIT_AUTHOR_NAME, preset.GIT_COMMITTER_NAME], ["Someone", "Bot"]);

@@ -26,36 +26,36 @@ test("LessonsAndEvalsStore merges near-duplicates, tags packages, and ranks scop
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vx-learn-"));
   try {
     const store = new LessonsAndEvalsStore(path.join(tmpDir, "lessons.json"));
-    store.addLesson("Tanver-Hasan/VerifyX", {
+    store.addLesson("Tanver-Hasan/sigilen", {
       source: "gate_b",
       rule: "packages/management/src/lib/tenant-event-log.ts: deliveryQueues is module-level mutable state shared across concurrent Worker isolate requests",
       issueNumber: 1144,
     });
-    store.addLesson("Tanver-Hasan/VerifyX", {
+    store.addLesson("Tanver-Hasan/sigilen", {
       source: "gate_b",
       rule: "packages/management/src/lib/tenant-event-log.ts: module-level deliveryQueues mutable state shared across concurrent Worker isolate requests",
       issueNumber: 1145,
     });
-    store.addLesson("Tanver-Hasan/VerifyX", {
+    store.addLesson("Tanver-Hasan/sigilen", {
       source: "gate_b",
       rule: "packages/management/src/lib/tenant-event-log.ts: deliveryQueues mutable state shared across concurrent Worker isolate requests",
       issueNumber: 1146,
     });
-    store.addLesson("Tanver-Hasan/VerifyX", {
+    store.addLesson("Tanver-Hasan/sigilen", {
       source: "gate_a:lint",
       rule: "packages/console/src/App.tsx: remove unused React import before finishing",
       issueNumber: 1150,
     });
 
-    const lessons = store.listLessons("Tanver-Hasan/VerifyX");
+    const lessons = store.listLessons("Tanver-Hasan/sigilen");
     assert.equal(lessons.length, 2);
     const mgmtRule = lessons.find((l) => l.packages.includes("management"));
     assert.ok(mgmtRule);
     assert.equal(mgmtRule.count, 3);
-    assert.equal(store.getGraduationCandidates("Tanver-Hasan/VerifyX").length, 1);
+    assert.equal(store.getGraduationCandidates("Tanver-Hasan/sigilen").length, 1);
 
     // Console-scoped issue should rank the console lesson ahead of the management lesson
-    const consolePrompt = store.formatLessonsPromptBlock("Tanver-Hasan/VerifyX", {
+    const consolePrompt = store.formatLessonsPromptBlock("Tanver-Hasan/sigilen", {
       packages: ["console"],
       domains: ["ui-console"],
     });
@@ -69,10 +69,10 @@ test("LessonsAndEvalsStore tracks full-lifecycle shipRatePct & blocked counts an
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vx-eval-route-"));
   try {
     const store = new LessonsAndEvalsStore(path.join(tmpDir, "lessons.json"));
-    store.recordEvalRun({ repo: "Tanver-Hasan/VerifyX", issueNumber: 1, outcome: "pr_open", driver: "cursor", model: "grok-4.7-high" });
-    store.recordEvalRun({ repo: "Tanver-Hasan/VerifyX", issueNumber: 2, outcome: "deployed", driver: "cursor", model: "grok-4.7-high" });
-    store.recordEvalRun({ repo: "Tanver-Hasan/VerifyX", issueNumber: 3, outcome: "blocked", driver: "antigravity", model: "gemini-4-neon-high" });
-    store.recordEvalRun({ repo: "Tanver-Hasan/VerifyX", issueNumber: 4, outcome: "blocked", driver: "antigravity", model: "gemini-4-neon-high" });
+    store.recordEvalRun({ repo: "Tanver-Hasan/sigilen", issueNumber: 1, outcome: "pr_open", driver: "cursor", model: "grok-4.7-high" });
+    store.recordEvalRun({ repo: "Tanver-Hasan/sigilen", issueNumber: 2, outcome: "deployed", driver: "cursor", model: "grok-4.7-high" });
+    store.recordEvalRun({ repo: "Tanver-Hasan/sigilen", issueNumber: 3, outcome: "blocked", driver: "antigravity", model: "gemini-4-neon-high" });
+    store.recordEvalRun({ repo: "Tanver-Hasan/sigilen", issueNumber: 4, outcome: "blocked", driver: "antigravity", model: "gemini-4-neon-high" });
 
     const summary = store.getEvalSummary();
     assert.equal(summary.totalRuns, 4);
@@ -136,14 +136,14 @@ test("isInfraGateFailure detects OOM/SIGTERM/thread crashes and ignores normal t
 test("selectAutoUnblockCandidates retries once when main advances and skips gate-integrity blocks", () => {
   const fakeState = {
     listItems: () => [
-      { repo: "Tanver-Hasan/VerifyX", issueNumber: 1144, stage: "blocked", reason: "affected-test failed", blockedBaseSha: "aaa111", autoUnblockCount: 0 },
-      { repo: "Tanver-Hasan/VerifyX", issueNumber: 1162, stage: "blocked", reason: "gate-integrity: Forbidden gate/config files", blockedBaseSha: "aaa111", autoUnblockCount: 0 },
-      { repo: "Tanver-Hasan/VerifyX", issueNumber: 1150, stage: "blocked", reason: "affected-test failed", blockedBaseSha: "aaa111", autoUnblockCount: 1 },
+      { repo: "Tanver-Hasan/sigilen", issueNumber: 1144, stage: "blocked", reason: "affected-test failed", blockedBaseSha: "aaa111", autoUnblockCount: 0 },
+      { repo: "Tanver-Hasan/sigilen", issueNumber: 1162, stage: "blocked", reason: "gate-integrity: Forbidden gate/config files", blockedBaseSha: "aaa111", autoUnblockCount: 0 },
+      { repo: "Tanver-Hasan/sigilen", issueNumber: 1150, stage: "blocked", reason: "affected-test failed", blockedBaseSha: "aaa111", autoUnblockCount: 1 },
     ],
   };
 
   const hits = selectAutoUnblockCandidates({
-    repoFull: "Tanver-Hasan/VerifyX",
+    repoFull: "Tanver-Hasan/sigilen",
     state: fakeState,
     currentMainSha: "bbb222",
   });

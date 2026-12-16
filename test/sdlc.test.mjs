@@ -28,24 +28,24 @@ test("LessonsAndEvalsStore deduplicates lessons and computes first-pass eval met
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vf-lsn-"));
   const store = new LessonsAndEvalsStore(path.join(tmpDir, "lessons.json"));
 
-  store.addLesson("Tanver-Hasan/VerifyX", {
+  store.addLesson("Tanver-Hasan/sigilen", {
     source: "gate_b",
     rule: "Always update threat model when touching auth handlers",
     issueNumber: 537,
   });
-  store.addLesson("Tanver-Hasan/VerifyX", {
+  store.addLesson("Tanver-Hasan/sigilen", {
     source: "gate_b",
     rule: "Always update threat model when touching auth handlers",
     issueNumber: 539,
   });
 
-  const lessons = store.listLessons("Tanver-Hasan/VerifyX");
+  const lessons = store.listLessons("Tanver-Hasan/sigilen");
   assert.equal(lessons.length, 1);
   assert.equal(lessons[0].count, 2);
-  assert.ok(store.formatLessonsPromptBlock("Tanver-Hasan/VerifyX").includes("x2"));
+  assert.ok(store.formatLessonsPromptBlock("Tanver-Hasan/sigilen").includes("x2"));
 
   store.recordEvalRun({
-    repo: "Tanver-Hasan/VerifyX",
+    repo: "Tanver-Hasan/sigilen",
     issueNumber: 537,
     outcome: "pr_open",
     gateARetries: 0,
@@ -54,7 +54,7 @@ test("LessonsAndEvalsStore deduplicates lessons and computes first-pass eval met
     durationMs: 60_000,
   });
   store.recordEvalRun({
-    repo: "Tanver-Hasan/VerifyX",
+    repo: "Tanver-Hasan/sigilen",
     issueNumber: 539,
     outcome: "pr_open",
     gateARetries: 1,
@@ -75,13 +75,13 @@ test("LessonsAndEvalsStore deduplicates lessons and computes first-pass eval met
 
 test("loadControlBands parses config/bands.yaml and runMaintainCheck detects breaches", async () => {
   const bands = loadControlBands();
-  assert.equal(bands.repo, "VerifyX");
+  assert.equal(bands.repo, "Sigilen");
   assert.ok(bands.maxLatencyMs > 0);
   assert.ok(bands.services.length >= 1);
 
   const res = await runMaintainCheck({
     bands: {
-      repo: "VerifyX",
+      repo: "Sigilen",
       maxLatencyMs: 5000,
       requireHttpsHsts: true,
       services: [
@@ -101,7 +101,7 @@ test("loadControlBands parses config/bands.yaml and runMaintainCheck detects bre
   assert.equal(res.breaches[0].service, "control-plane");
 });
 
-test("enabled control-band names resolve to live VerifyX probe targets", () => {
+test("enabled control-band names resolve to live Sigilen probe targets", () => {
   const bands = loadControlBands();
   const names = bands.services.filter((svc) => svc.enabled).map((svc) => svc.name);
   assert.deepEqual(names, ["platform-idp", "customer-cp", "customer-console"]);

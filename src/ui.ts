@@ -15,7 +15,7 @@ export function renderControlUiHtml({
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="color-scheme" content="dark" />
-  <title>VerifyX Factory — Mission Control</title>
+  <title>Sigilen Factory — Mission Control</title>
   <style>
     :root {
       color-scheme: dark;
@@ -293,7 +293,7 @@ export function renderControlUiHtml({
     <div class="brand">
       <div class="brand-mark" aria-hidden="true">VX</div>
       <div>
-        <h1>VerifyX Software Factory</h1>
+        <h1>Sigilen Software Factory</h1>
         <div class="brand-sub">
           <span id="liveDot" class="dot"></span>
           <span id="liveStatusText">Flue 2.3 · Connecting...</span>
@@ -303,10 +303,10 @@ export function renderControlUiHtml({
 
     <div class="controls">
       <select id="repo" aria-label="Target repository">
-        <option value="VerifyX" ${defaultRepo === "VerifyX" ? "selected" : ""}>VerifyX</option>
-        <option value="verifyx-agentd" ${defaultRepo === "verifyx-agentd" ? "selected" : ""}>verifyx-agentd</option>
-        <option value="verifyx-playground" ${defaultRepo === "verifyx-playground" ? "selected" : ""}>verifyx-playground</option>
-        <option value="verifyx-www" ${defaultRepo === "verifyx-www" ? "selected" : ""}>verifyx-www</option>
+        <option value="Sigilen" ${defaultRepo === "Sigilen" ? "selected" : ""}>Sigilen</option>
+        <option value="sigilen-agentd" ${defaultRepo === "sigilen-agentd" ? "selected" : ""}>sigilen-agentd</option>
+        <option value="sigilen-playground" ${defaultRepo === "sigilen-playground" ? "selected" : ""}>sigilen-playground</option>
+        <option value="sigilen-www" ${defaultRepo === "sigilen-www" ? "selected" : ""}>sigilen-www</option>
       </select>
       <select id="epicSelect" aria-label="Select Epic" style="max-width: 280px;">
         <option value="${defaultEpic}">Loading epics (#${defaultEpic})...</option>

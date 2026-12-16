@@ -11,11 +11,11 @@ test("StateStore persists checkpoints atomically and tracks cooldown expiration"
   const file = path.join(tmpDir, "state.json");
 
   const store1 = new StateStore(file);
-  store1.upsertItem("Tanver-Hasan/VerifyX", 1137, { stage: "gate_a_passed", prNumber: 1200 });
+  store1.upsertItem("Tanver-Hasan/sigilen", 1137, { stage: "gate_a_passed", prNumber: 1200 });
   store1.setDriverCooldown("claude", new Date(Date.now() + 60_000).toISOString(), "rate_limit");
 
   const store2 = new StateStore(file);
-  const item = store2.getItem("Tanver-Hasan/VerifyX", 1137);
+  const item = store2.getItem("Tanver-Hasan/sigilen", 1137);
   assert.equal(item.stage, "gate_a_passed");
   assert.equal(item.prNumber, 1200);
   assert.equal(store2.isDriverCoolingDown("claude"), true);
@@ -27,8 +27,8 @@ test("StateStore persists checkpoints atomically and tracks cooldown expiration"
   const store3 = new StateStore(file);
   assert.equal(store3.isDriverCoolingDown("claude"), false);
 
-  store2.resetItem("Tanver-Hasan/VerifyX", 1137);
-  assert.equal(store2.getItem("Tanver-Hasan/VerifyX", 1137), null);
+  store2.resetItem("Tanver-Hasan/sigilen", 1137);
+  assert.equal(store2.getItem("Tanver-Hasan/sigilen", 1137), null);
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });

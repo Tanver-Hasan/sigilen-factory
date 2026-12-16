@@ -1,6 +1,6 @@
 # Ideas: a truly reliable software factory
 
-Captured 2026-11-28 from operational pain on VerifyX issues (#1129, #1157) and from
+Captured 2026-11-28 from operational pain on Sigilen issues (#1129, #1157) and from
 harness / SE-factory research ([Harness Engineering](https://arize.com/resources/harness-engineering/),
 [SE Factory](https://arxiv.org/abs/2611.21623), durable agent-factory patterns).
 

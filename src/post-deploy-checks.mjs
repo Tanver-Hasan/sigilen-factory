@@ -102,7 +102,7 @@ export async function runJourneys(pd, { env = process.env, fetchImpl = fetch } =
       out.push({ name: j, skipped: "no test tenant (FACTORY_TEST_TENANT)" });
       continue;
     }
-    const base = String(pd.testTenantUrl || "https://{tenant}.verifyx.tanver.xyz").replaceAll("{tenant}", tenant);
+    const base = String(pd.testTenantUrl || "https://{tenant}.sigilen.com").replaceAll("{tenant}", tenant);
     if (j === "custom-role") out.push(await runCustomRoleJourney({ base, clientId: env.FACTORY_TEST_TENANT_CLIENT_ID, clientSecret: env.FACTORY_TEST_TENANT_CLIENT_SECRET, fetchImpl }));
     else out.push({ name: j, skipped: "unknown journey" });
   }

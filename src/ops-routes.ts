@@ -287,7 +287,7 @@ export function registerOps({ app, logger, getFocusTarget, getSharedStateStore, 
     const body = (await c.req.json().catch(() => ({}))) as { repo?: string; issues?: number[]; action?: string; comment?: string };
     const note = String(body.comment || "").trim();
     const config = loadConfig();
-    const repoKey = body.repo?.split("/").pop() || getFocusTarget().repo || "VerifyX";
+    const repoKey = body.repo?.split("/").pop() || getFocusTarget().repo || "Sigilen";
     const repoConfig = getRepoConfig(config, repoKey);
     const { owner, name } = repoConfig;
     const repoFull = `${owner}/${name}`;

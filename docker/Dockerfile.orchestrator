@@ -1,4 +1,4 @@
-# VerifyX Factory Orchestrator Image (Flue 2.3 Durable Node Server + CLI)
+# Sigilen Factory Orchestrator Image (Flue 2.3 Durable Node Server + CLI)
 # Runs Flue 2.3 with local SQLite WAL durability, verified GitHub webhooks, croner schedule,
 # Cloudflare `cf` CLI (read-only validation), bundled skills, Cloudflare MCP connections,
 # and local Control UI on port 3000.

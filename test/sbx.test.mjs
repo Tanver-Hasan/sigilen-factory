@@ -10,7 +10,7 @@ import { createSbxBridge, validateSbxArgs } from "../scripts/sbx-bridge.mjs";
 
 const FAKE_SBX = path.join(path.dirname(fileURLToPath(import.meta.url)), "helpers", "fake-sbx.mjs");
 
-function makeRepo(name = "VerifyX-issue-7") {
+function makeRepo(name = "Sigilen-issue-7") {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vf-sbx-"));
   const repo = path.join(dir, name);
   fs.mkdirSync(repo);
@@ -23,17 +23,17 @@ function makeRepo(name = "VerifyX-issue-7") {
 
 test("sbx workspaces keep the orchestrator's paths even when the host folder differs", () => {
   const map = "/data=C:\\factory-data";
-  assert.equal(toHostPath("/data/worktrees/VerifyX-issue-7", map), "C:\\factory-data\\worktrees\\VerifyX-issue-7");
+  assert.equal(toHostPath("/data/worktrees/Sigilen-issue-7", map), "C:\\factory-data\\worktrees\\Sigilen-issue-7");
   assert.equal(toHostPath("/elsewhere/x", map), "/elsewhere/x");
-  assert.equal(sandboxNameFor("/data/worktrees/VerifyX-issue-7"), "vf-VerifyX-issue-7");
+  assert.equal(sandboxNameFor("/data/worktrees/Sigilen-issue-7"), "vf-Sigilen-issue-7");
   const previous = process.env.FACTORY_SBX_PATH_MAP;
   process.env.FACTORY_SBX_PATH_MAP = map;
   try {
-    const args = buildSbxCreateArgs({ name: "vf-x", worktreePath: "/data/worktrees/VerifyX-issue-7", baseRepoPath: "/data/repos/VerifyX", template: "factory-agents:latest", memory: "8g" });
+    const args = buildSbxCreateArgs({ name: "vf-x", worktreePath: "/data/worktrees/Sigilen-issue-7", baseRepoPath: "/data/repos/Sigilen", template: "factory-agents:latest", memory: "8g" });
     assert.deepEqual(args.slice(-3), [
       "shell",
-      "C:\\factory-data\\worktrees\\VerifyX-issue-7:/data/worktrees/VerifyX-issue-7",
-      "C:\\factory-data\\repos\\VerifyX\\.git:/data/repos/VerifyX/.git",
+      "C:\\factory-data\\worktrees\\Sigilen-issue-7:/data/worktrees/Sigilen-issue-7",
+      "C:\\factory-data\\repos\\Sigilen\\.git:/data/repos/Sigilen/.git",
     ]);
     assert.ok(args.includes("-t") && args.includes("factory-agents:latest"));
   } finally {
@@ -82,7 +82,7 @@ test("the host bridge only runs the factory's own sbx calls, inside allowed fold
 });
 
 test("runInSbx works through the authenticated host bridge with streamed output", async () => {
-  const { dir, repo } = makeRepo("VerifyX-issue-8");
+  const { dir, repo } = makeRepo("Sigilen-issue-8");
   const token = "bridge-token-for-tests-123";
   const server = createSbxBridge({ token, roots: [dir], sbxBin: FAKE_SBX });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));

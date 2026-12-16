@@ -1,6 +1,6 @@
 ---
 name: cloudflare-security-review
-description: 6-phase Cloudflare security-audit-skill (https://github.com/cloudflare/security-audit-skill) tailored for Cloudflare Workers, Durable Objects, D1/KV bindings, and VerifyX OAuth/OIDC/Agent boundaries. Enforces Hunter != Independent Verifier falsification to eliminate false positives.
+description: 6-phase Cloudflare security-audit-skill (https://github.com/cloudflare/security-audit-skill) tailored for Cloudflare Workers, Durable Objects, D1/KV bindings, and Sigilen OAuth/OIDC/Agent boundaries. Enforces Hunter != Independent Verifier falsification to eliminate false positives.
 ---
 
 # Cloudflare Security Audit Skill (6-Phase Hunter → Independent Verifier)
@@ -12,7 +12,7 @@ Derived from [cloudflare/security-audit-skill](https://github.com/cloudflare/sec
 - Build an explicit coverage ledger of every security-critical unit in scope.
 
 ## Phase 2 — Coverage-Led Vulnerability Hunting
-Systematically audit every ledger unit across Cloudflare & VerifyX attack classes:
+Systematically audit every ledger unit across Cloudflare & Sigilen attack classes:
 1. **Tenant & Binding Isolation (Workers / D1 / KV / DO):** Every query/key/DO ID MUST be scoped to verified `tenant_id`/host; zero shared mutable module-level state across requests in an isolate; no exposed internal bindings/routes in `wrangler.toml`.
 2. **OAuth 2.0 / OIDC / Cross-Boundary Agent Auth:** Fail closed on `aud`, `iss`, `exp`, `scope`, and delegation (`act`/OBO); enforce strict separation between human admin callers and delegated agent callers.
 3. **Secret Hygiene & SSRF / Egress:** Zero hardcoded secrets or PII in logs/errors; constant-time comparisons (`timingSafeEqual`); strict URL allowlisting blocking loopback, link-local (`169.254.169.254`), and private CIDRs.

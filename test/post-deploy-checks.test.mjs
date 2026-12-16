@@ -10,7 +10,7 @@ const LATENCY = "Measured `/token` latency by region before and after for a newl
 const TOKEN_PROBE = {
   name: "/token on the APAC tenant",
   tenant: "apac",
-  url: "https://{tenant}.verifyx.tanver.xyz/token",
+  url: "https://{tenant}.sigilen.com/token",
   method: "POST",
   requests: 5,
   auth: { grant: "client_credentials", clientIdEnv: "T_ID", clientSecretEnv: "T_SECRET" },
@@ -21,7 +21,7 @@ test("a probe times the live endpoint with client credentials from the environme
   const fetchImpl = async (url, init) => (seen.push({ url, init }), new Response("{}", { status: 200 }));
   const res = await measureHttpProbe(TOKEN_PROBE, { tenants: { apac: "apac-test" }, env: { T_ID: "client", T_SECRET: "s3cret" }, fetchImpl });
   assert.equal(seen.length, 5);
-  assert.equal(seen[0].url, "https://apac-test.verifyx.tanver.xyz/token");
+  assert.equal(seen[0].url, "https://apac-test.sigilen.com/token");
   assert.match(seen[0].init.body, /grant_type=client_credentials/);
   assert.deepEqual(res.statuses, { 200: 5 });
   assert.ok(Number.isFinite(res.p50Ms) && Number.isFinite(res.p95Ms));
@@ -37,9 +37,9 @@ test("Cloudflare analytics give before/after Worker timings, falling back to the
     calls.push(body.query.includes("coloCode") ? "colo" : "script");
     if (body.query.includes("coloCode")) return new Response(JSON.stringify({ errors: [{ message: "unknown field coloCode" }] }));
     const after = body.variables.start >= "2026-11-28T10:00";
-    return new Response(JSON.stringify({ data: { viewer: { accounts: [{ workersInvocationsAdaptive: [{ dimensions: { scriptName: "verifyx-customer-auth" }, sum: { requests: 900 }, quantiles: { wallTimeP50: after ? 41000 : 63000, wallTimeP95: after ? 90000 : 140000, wallTimeP99: 200000 } }] }] } } }));
+    return new Response(JSON.stringify({ data: { viewer: { accounts: [{ workersInvocationsAdaptive: [{ dimensions: { scriptName: "sigilen-customer-auth" }, sum: { requests: 900 }, quantiles: { wallTimeP50: after ? 41000 : 63000, wallTimeP95: after ? 90000 : 140000, wallTimeP99: 200000 } }] }] } } }));
   };
-  const res = await fetchCloudflareLatency({ cloudflare: { accountId: "acc", scripts: ["verifyx-customer-auth"] }, token: "t", deployedAt: "2026-11-28T10:00:00Z", windowMin: 30, fetchImpl });
+  const res = await fetchCloudflareLatency({ cloudflare: { accountId: "acc", scripts: ["sigilen-customer-auth"] }, token: "t", deployedAt: "2026-11-28T10:00:00Z", windowMin: 30, fetchImpl });
   assert.equal(res.by, "Worker");
   assert.equal(res.before[0].wallP50Ms, 63);
   assert.equal(res.after[0].wallP50Ms, 41, "microseconds become milliseconds");

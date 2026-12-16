@@ -127,7 +127,7 @@ test("extractFailureSummary keeps the last failing test when earlier FAIL lines 
   assert.ok(summary.indexOf("tenant-event-log.test.ts") < summary.indexOf("EXTRACTED FAILURE SUMMARY"));
 });
 
-test("worker image, sandbox, and VerifyX Gate A commands enforce git safe.directory='*'", () => {
+test("worker image, sandbox, and Sigilen Gate A commands enforce git safe.directory='*'", () => {
   const root = path.resolve(import.meta.dirname, "..");
   const dockerfile = fs.readFileSync(path.join(root, "docker/Dockerfile.worker"), "utf8");
   const sandbox = fs.readFileSync(path.join(root, "src/drivers/sandbox.mjs"), "utf8");
@@ -137,7 +137,7 @@ test("worker image, sandbox, and VerifyX Gate A commands enforce git safe.direct
   assert.match(dockerfile, /git config --system --add safe\.directory '\*'/);
   assert.match(sandbox, /GIT_CONFIG_KEY_0=safe\.directory/);
   assert.match(gates, /GIT_CONFIG_KEY_0=safe\.directory/);
-  assert.match(repos.repos.VerifyX.gateAPrepareCmd, /safe\.directory=\*/);
+  assert.match(repos.repos.Sigilen.gateAPrepareCmd, /safe\.directory=\*/);
 });
 
 test("generatedFilesRegenCommands (#457): pulls commands from repo generatedFiles", () => {
@@ -154,7 +154,7 @@ test("generatedFilesRegenCommands (#457): pulls commands from repo generatedFile
     ["node gen-a.mjs", "node gen-b.mjs"]
   );
   const repos = JSON.parse(fs.readFileSync(path.resolve(import.meta.dirname, "../config/repos.json"), "utf8"));
-  assert.deepEqual(generatedFilesRegenCommands(repos.repos.VerifyX), [
+  assert.deepEqual(generatedFilesRegenCommands(repos.repos.Sigilen), [
     "node scripts/generate-tenant-migrations.mjs",
   ]);
 });

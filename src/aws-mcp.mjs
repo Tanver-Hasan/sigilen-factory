@@ -266,7 +266,7 @@ export async function probeAwsMcp(token = activeToken(), { fetchImpl = fetch, re
       url,
       token,
       "initialize",
-      { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "verifyx-factory", version: "0.1.0" } },
+      { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "sigilen-factory", version: "0.1.0" } },
       "",
       fetchImpl,
     );
@@ -424,7 +424,7 @@ export async function startAwsMcpOAuth({ redirectUri, region, fetchImpl = fetch 
     method: "POST",
     headers: { "content-type": "application/json", accept: "application/json" },
     body: JSON.stringify({
-      client_name: "VerifyX Factory",
+      client_name: "Sigilen Factory",
       redirect_uris: [redirectUri],
       grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],

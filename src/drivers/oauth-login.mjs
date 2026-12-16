@@ -71,8 +71,8 @@ export async function startDriverOAuthLogin({ config, driver, state, logger }) {
   // Cancel any previous session for this driver before starting a fresh one
   cancelDriverOAuthLogin(key);
 
-  const authVolume = config.runtime.authVolume || "verifyx-factory-agent-auth";
-  const workerImage = config.runtime.workerImage || "verifyx-factory-worker:latest";
+  const authVolume = config.runtime.authVolume || "sigilen-factory-agent-auth";
+  const workerImage = config.runtime.workerImage || "sigilen-factory-worker:latest";
   const isDocker = config.runtime.executionMode === "docker";
 
   let cmd;

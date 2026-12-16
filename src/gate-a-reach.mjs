@@ -1,6 +1,6 @@
 // Is a Gate A failure this change's fault? A check can fail in code the change never touched and could not have
 // affected: the default branch is already broken there, or the environment drifted (a dependency's types). Sending
-// that to the fixer burns its retries and then blocks the issue, for every issue that runs the same check (VerifyX
+// that to the fixer burns its retries and then blocks the issue, for every issue that runs the same check (Sigilen
 // #1155 and #1157 were both blocked by one typecheck error in a package neither had touched).
 //
 // Plain code decides it from the workspace manifests: a change can reach the packages it edits and every package that

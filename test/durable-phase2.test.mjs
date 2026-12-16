@@ -13,9 +13,9 @@ const fs = require("node:fs");
 let prompt = process.argv.join(" ");
 try { prompt += fs.readFileSync(0, "utf8"); } catch {}
 const emit = (obj) => process.stdout.write(JSON.stringify({ type: "result", result: "\`\`\`json\\n" + JSON.stringify(obj) + "\\n\`\`\`" }) + "\\n");
-if (prompt.includes("Independent VerifyX Factory Verifier")) {
+if (prompt.includes("Independent Sigilen Factory Verifier")) {
   emit({ verdict: "PASS", summary: "All acceptance criteria met", criteria: [{ criterion: "works", status: "PASS" }], defects: [] });
-} else if (prompt.includes("VerifyX Factory Implementer")) {
+} else if (prompt.includes("Sigilen Factory Implementer")) {
   fs.writeFileSync("feature.txt", "the feature\\n");
   emit({ status: "completed", summary: "Added the feature", files_changed: ["feature.txt"], tests_added: [], split_off: [{ title: "Add part two", body: "The remaining work" }] });
 } else {

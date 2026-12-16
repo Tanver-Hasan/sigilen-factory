@@ -1,4 +1,4 @@
-# Scheduled VerifyX Factory CronJob
+# Scheduled Sigilen Factory CronJob
 # Runs every 10 minutes with `concurrencyPolicy: Forbid` so at most ONE isolated Job Pod
 # executes at a time (ideal for flat-rate Claude + Cursor subscriptions and zero migration clashes).
 # Each pass:
@@ -7,8 +7,8 @@
 apiVersion: batch/v1
 kind: CronJob
 metadata:
-  name: verifyx-factory-runner
-  namespace: verifyx-factory
+  name: sigilen-factory-runner
+  namespace: sigilen-factory
 spec:
   schedule: "*/10 * * * *"
   concurrencyPolicy: Forbid
@@ -22,7 +22,7 @@ spec:
       template:
         metadata:
           labels:
-            app: verifyx-factory-runner
+            app: sigilen-factory-runner
         spec:
           restartPolicy: Never
           securityContext:
@@ -32,7 +32,7 @@ spec:
             fsGroup: 1001
           containers:
             - name: factory
-              image: verifyx-factory-worker:latest
+              image: sigilen-factory-worker:latest
               imagePullPolicy: IfNotPresent
               command:
                 - /bin/bash
@@ -46,9 +46,9 @@ spec:
                     --max "${FACTORY_MAX_SUBTASKS}"
               envFrom:
                 - configMapRef:
-                    name: verifyx-factory-config
+                    name: sigilen-factory-config
                 - secretRef:
-                    name: verifyx-factory-secrets
+                    name: sigilen-factory-secrets
               resources:
                 requests:
                   cpu: "2"
@@ -72,13 +72,13 @@ spec:
           volumes:
             - name: repos
               persistentVolumeClaim:
-                claimName: verifyx-factory-repos
+                claimName: sigilen-factory-repos
             - name: pnpm-store
               persistentVolumeClaim:
-                claimName: verifyx-factory-pnpm-store
+                claimName: sigilen-factory-pnpm-store
             - name: agent-auth
               persistentVolumeClaim:
-                claimName: verifyx-factory-agent-auth
+                claimName: sigilen-factory-agent-auth
             - name: state
               persistentVolumeClaim:
-                claimName: verifyx-factory-state
+                claimName: sigilen-factory-state

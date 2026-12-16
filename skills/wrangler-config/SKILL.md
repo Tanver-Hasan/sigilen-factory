@@ -1,6 +1,6 @@
 ---
 name: wrangler-config
-description: Change a VerifyX wrangler configuration safely (workers_dev and preview_urls off in production, observability on, no secrets in config). Use when a change touches wrangler*.toml.
+description: Change a Sigilen wrangler configuration safely (workers_dev and preview_urls off in production, observability on, no secrets in config). Use when a change touches wrangler*.toml.
 ---
 
 # Change a wrangler configuration

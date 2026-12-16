@@ -77,10 +77,10 @@ test("sendFactoryAlert dispatches Slack, Discord, and generic webhooks", async (
 
   const res = await sendFactoryAlert({
     event: "deploy_failed_paused",
-    repo: "Tanver-Hasan/VerifyX",
+    repo: "Tanver-Hasan/sigilen",
     title: "Deploy paused",
     detail: "Cloudflare quota exceeded",
-    url: "https://github.com/Tanver-Hasan/VerifyX/actions/runs/1",
+    url: "https://github.com/Tanver-Hasan/sigilen/actions/runs/1",
     env: {
       FACTORY_SLACK_WEBHOOK_URL: "https://hooks.slack.test/abc",
       FACTORY_DISCORD_WEBHOOK_URL: "https://discord.test/api/webhooks/1",
@@ -104,7 +104,7 @@ test("LessonsAndEvalsStore.getEvalSummary returns per-model scorecards", () => {
     assert.deepEqual(store.getEvalSummary().byModel, []);
 
     store.recordEvalRun({
-      repo: "Tanver-Hasan/VerifyX",
+      repo: "Tanver-Hasan/sigilen",
       issueNumber: 101,
       outcome: "pr_open",
       driver: "claude",
@@ -115,7 +115,7 @@ test("LessonsAndEvalsStore.getEvalSummary returns per-model scorecards", () => {
       durationMs: 120_000,
     });
     store.recordEvalRun({
-      repo: "Tanver-Hasan/VerifyX",
+      repo: "Tanver-Hasan/sigilen",
       issueNumber: 102,
       outcome: "pr_open",
       driver: "antigravity",
@@ -189,9 +189,9 @@ test("buildWorkerAuthEnv forwards GH_TOKEN only when allowGithubCli is true, nev
 test("findInterruptedResumableIssues prioritizes non-running gate_a_passed & implementing items over new work", () => {
   const fakeState = {
     listItems: () => [
-      { repo: "Tanver-Hasan/VerifyX", issueNumber: 1150, stage: "implementing", updatedAt: "2026-11-26T17:00:00Z" },
-      { repo: "Tanver-Hasan/VerifyX", issueNumber: 1163, stage: "gate_a_passed", updatedAt: "2026-11-26T17:05:00Z" },
-      { repo: "Tanver-Hasan/VerifyX", issueNumber: 1160, stage: "implementing", updatedAt: "2026-11-26T17:10:00Z" },
+      { repo: "Tanver-Hasan/sigilen", issueNumber: 1150, stage: "implementing", updatedAt: "2026-11-26T17:00:00Z" },
+      { repo: "Tanver-Hasan/sigilen", issueNumber: 1163, stage: "gate_a_passed", updatedAt: "2026-11-26T17:05:00Z" },
+      { repo: "Tanver-Hasan/sigilen", issueNumber: 1160, stage: "implementing", updatedAt: "2026-11-26T17:10:00Z" },
     ],
   };
   const issues = [
@@ -201,7 +201,7 @@ test("findInterruptedResumableIssues prioritizes non-running gate_a_passed & imp
   ];
   // 1160 is actively running -> should be excluded; 1163 (gate_a_passed) should come before 1150 (implementing)
   const resumable = findInterruptedResumableIssues({
-    repoFull: "Tanver-Hasan/VerifyX",
+    repoFull: "Tanver-Hasan/sigilen",
     issues,
     state: fakeState,
     labelsConfig: { blocked: "factory:blocked", needsApproval: "needs-owner-approval" },
@@ -276,9 +276,9 @@ test("combineSecurityVerdicts preserves reviewer summary and synthesizes defect 
 
 test("deferred items stay out of the interrupted queue until an engineer returns them", () => {
   const items = [
-    { repo: "Tanver-Hasan/VerifyX", issueNumber: 1160, stage: "implementing", updatedAt: "2026-11-26T17:10:00Z", deferred: true },
-    { repo: "Tanver-Hasan/VerifyX", issueNumber: 1144, stage: "implementing", updatedAt: "2026-11-26T17:00:00Z" },
-    { repo: "Tanver-Hasan/VerifyX", issueNumber: 1147, stage: "gate_a_passed", updatedAt: "2026-11-26T16:00:00Z" },
+    { repo: "Tanver-Hasan/sigilen", issueNumber: 1160, stage: "implementing", updatedAt: "2026-11-26T17:10:00Z", deferred: true },
+    { repo: "Tanver-Hasan/sigilen", issueNumber: 1144, stage: "implementing", updatedAt: "2026-11-26T17:00:00Z" },
+    { repo: "Tanver-Hasan/sigilen", issueNumber: 1147, stage: "gate_a_passed", updatedAt: "2026-11-26T16:00:00Z" },
   ];
   const issues = items.map((item) => ({
     number: item.issueNumber,
@@ -287,7 +287,7 @@ test("deferred items stay out of the interrupted queue until an engineer returns
     hasOpenPr: false,
   }));
   const resumable = findInterruptedResumableIssues({
-    repoFull: "Tanver-Hasan/VerifyX",
+    repoFull: "Tanver-Hasan/sigilen",
     issues,
     state: { listItems: () => items },
     activePipelineIssues: new Set(),

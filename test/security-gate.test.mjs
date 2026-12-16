@@ -41,7 +41,7 @@ test("scanDiffSecurity blocks leaked secrets and unauthorized pnpm-workspace.yam
   assert.equal(cleanRes.passed, true);
 });
 
-test("buildSecurityReviewInstructions attaches Cloudflare and VerifyX security skills on sensitive paths", () => {
+test("buildSecurityReviewInstructions attaches Cloudflare and Sigilen security skills on sensitive paths", () => {
   const elevated = buildSecurityReviewInstructions({
     changedFiles: ["packages/server/src/routes/token.ts", "packages/server/wrangler.toml"],
     issueLabels: ["enhancement"],
@@ -76,7 +76,7 @@ test("checkForbiddenGateFiles protects pnpm-workspace.yaml and .npmrc unless ci/
 });
 
 test("SecurityAuditLog appends JSONL events and aggregates security summary", () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "verifyx-audit-"));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sigilen-audit-"));
   const audit = new SecurityAuditLog(path.join(tmpDir, "state.json"));
   audit.record({ event: "gate_a_sec_blocked", secretCount: 1, supplyChainCount: 0, issue: 101 });
   audit.record({ event: "gate_b_sec_verdict", passed: true, issue: 102 });

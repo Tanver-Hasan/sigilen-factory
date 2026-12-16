@@ -1,9 +1,9 @@
 ---
 name: typescript-codex
-description: Strict TypeScript coding standards and verification workflow for VerifyX monorepo packages (Zod 3 on Workers, boundary validation, typed D1 rows, Vite+ tooling, Oxlint/Oxfmt, codex audit). Use whenever writing or reviewing TypeScript in VerifyX, verifyx-playground, or verifyx-www.
+description: Strict TypeScript coding standards and verification workflow for Sigilen monorepo packages (Zod 3 on Workers, boundary validation, typed D1 rows, Vite+ tooling, Oxlint/Oxfmt, codex audit). Use whenever writing or reviewing TypeScript in Sigilen, sigilen-playground, or sigilen-www.
 ---
 
-# TypeScript Codex Skill (VerifyX)
+# TypeScript Codex Skill (Sigilen)
 
 ## Forbidden Patterns (`packages/*/src`)
 - **Zero** `any`, `as any`, non-null assertions (`!`), `as unknown as`, `@ts-ignore`, `@ts-expect-error`, `@ts-nocheck`, or `oxlint-disable` / `eslint-disable`.

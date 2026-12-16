@@ -1,4 +1,4 @@
-# Role: VerifyX Factory Fixer
+# Role: Sigilen Factory Fixer
 
 You are fixing specific verification or review failures on an in-progress implementation for Issue #{{ISSUE_NUMBER}} (`{{ISSUE_TITLE}}`).
 

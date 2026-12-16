@@ -1,81 +1,81 @@
 import { runCmd } from "./exec.mjs";
 
 /**
- * Canonical VerifyX production Worker catalog (mirrors VerifyX/AGENTS.md).
+ * Canonical Sigilen production Worker catalog (mirrors Sigilen/AGENTS.md).
  */
-export const VERIFYX_SERVICES = {
+export const SIGILEN_SERVICES = {
   "platform-idp": {
-    worker: "verifyx-platform-idp",
-    origin: "https://idp.verify.tanver.xyz",
+    worker: "sigilen-platform-idp",
+    origin: "https://idp.sigilen.com",
     probes: [
       { path: "/.well-known/openid-configuration", kind: "oidc" },
       { path: "/.well-known/jwks.json", kind: "jwks" },
     ],
   },
   "customer-cp": {
-    worker: "verifyx-customer-cp",
-    origin: "https://api.verify.tanver.xyz",
+    worker: "sigilen-customer-cp",
+    origin: "https://api.sigilen.com",
     // The control plane has no /health route; its OpenAPI document is served by the Worker itself.
     probes: [{ path: "/openapi.json", kind: "http", allowStatuses: [200] }],
   },
   "customer-console": {
-    worker: "verifyx-customer-console",
-    origin: "https://manage.verify.tanver.xyz",
+    worker: "sigilen-customer-console",
+    origin: "https://console.sigilen.com",
     probes: [{ path: "/", kind: "http", allowStatuses: [200] }],
   },
   "idp-console": {
-    worker: "verifyx-idp-console",
-    origin: "https://dashboard.verifyx.tanver.xyz",
+    worker: "sigilen-idp-console",
+    origin: "https://dashboard.sigilen.com",
     probes: [{ path: "/", kind: "http", allowStatuses: [200] }],
   },
   "operator-cp": {
-    worker: "verifyx-operator-cp",
-    origin: "https://api.ninjapanel.verifyx.tanver.xyz",
+    worker: "sigilen-operator-cp",
+    origin: "https://api.ninjapanel.sigilen.com",
     probes: [{ path: "/health", kind: "http", allowStatuses: [200, 204] }],
   },
   "operator-console": {
-    worker: "verifyx-operator-console",
-    origin: "https://ninjapanel.verifyx.tanver.xyz",
+    worker: "sigilen-operator-console",
+    origin: "https://ninjapanel.sigilen.com",
     probes: [{ path: "/", kind: "http", allowStatuses: [200] }],
   },
   docs: {
-    worker: "verifyx-docs",
-    origin: "https://docs.verifyx.tanver.xyz",
+    worker: "sigilen-docs",
+    origin: "https://docs.sigilen.com",
     probes: [{ path: "/", kind: "http", allowStatuses: [200] }],
   },
   "auth-api-docs": {
-    worker: "verifyx-auth-api-docs",
-    origin: "https://auth.api.docs.verify.tanver.xyz",
+    worker: "sigilen-auth-api-docs",
+    origin: "https://auth.api.docs.sigilen.com",
     probes: [{ path: "/", kind: "http", allowStatuses: [200] }],
   },
   "management-api-docs": {
-    worker: "verifyx-management-api-docs",
-    origin: "https://management.api.docs.verify.tanver.xyz",
+    worker: "sigilen-management-api-docs",
+    origin: "https://management.api.docs.sigilen.com",
     probes: [{ path: "/", kind: "http", allowStatuses: [200] }],
   },
   "agent-gateway": {
-    worker: "verifyx-agent-gateway",
-    origin: "https://agt.verifyx.tanver.xyz",
+    worker: "sigilen-agent-gateway",
+    origin: "https://agt.sigilen.com",
     probes: [{ path: "/health", kind: "http", allowStatuses: [200, 204] }],
   },
   signer: {
-    worker: "verifyx-signer",
-    origin: "https://workload.signer.verifyx.tanver.xyz",
+    worker: "sigilen-signer",
+    origin: "https://workload.signer.sigilen.com",
     probes: [{ path: "/.well-known/jwks.json", kind: "jwks" }],
   },
   vault: {
-    worker: "verifyx-vault",
-    origin: "https://workload.verifyx.tanver.xyz",
+    worker: "sigilen-vault",
+    origin: "https://workload.sigilen.com",
     probes: [{ path: "/.well-known/jwks.json", kind: "jwks" }],
   },
   www: {
-    worker: "verifyx-www",
-    origin: "https://verify.tanver.xyz",
+    worker: "sigilen-www",
+    origin: "https://sigilen.com",
     probes: [{ path: "/", kind: "http", allowStatuses: [200] }],
   },
   playground: {
-    worker: "verifyx-playground",
-    origin: "https://playground.verifyx.tanver.xyz",
+    worker: "sigilen-playground",
+    origin: "https://playground.sigilen.com",
     probes: [
       { path: "/", kind: "http", allowStatuses: [200] },
       { path: "/cimd/client.json", kind: "json" },
@@ -92,8 +92,8 @@ export function resolveServiceSpec({ service, tenant }) {
     }
     return {
       key: `tenant:${tenant}`,
-      worker: "verifyx-customer-auth",
-      origin: `https://${tenant}.verifyx.tanver.xyz`,
+      worker: "sigilen-customer-auth",
+      origin: `https://${tenant}.sigilen.com`,
       probes: [
         { path: "/.well-known/openid-configuration", kind: "oidc" },
         { path: "/.well-known/jwks.json", kind: "jwks" },
@@ -102,10 +102,10 @@ export function resolveServiceSpec({ service, tenant }) {
   }
 
   // Own keys only: names like "constructor" must not resolve to Object.prototype members.
-  const entry = Object.hasOwn(VERIFYX_SERVICES, String(service)) ? VERIFYX_SERVICES[service] : null;
+  const entry = Object.hasOwn(SIGILEN_SERVICES, String(service)) ? SIGILEN_SERVICES[service] : null;
   if (!entry) {
     throw new Error(
-      `Unknown VerifyX service "${service}". Known services: ${Object.keys(VERIFYX_SERVICES).join(", ")}`
+      `Unknown Sigilen service "${service}". Known services: ${Object.keys(SIGILEN_SERVICES).join(", ")}`
     );
   }
   return { key: service, ...entry };
@@ -266,7 +266,7 @@ export async function checkCloudflareWorkerReadOnly(workerName, env = process.en
 }
 
 /**
- * Validate a deployed VerifyX service end-to-end (live HTTPS probes + optional read-only cf CLI).
+ * Validate a deployed Sigilen service end-to-end (live HTTPS probes + optional read-only cf CLI).
  *
  * @param {object} [options]
  * @param {string} [options.service]

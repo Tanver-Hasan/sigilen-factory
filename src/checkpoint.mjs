@@ -12,7 +12,7 @@ export const checkpointRef = (issueNumber) => `factory-checkpoint/issue-${issueN
  * security scan held it back) or the fetch fails.
  */
 export const localCheckpointRef = (issueNumber) => `refs/factory-checkpoint/issue-${issueNumber}`;
-const IDENTITY = { GIT_AUTHOR_NAME: "VerifyX Factory", GIT_AUTHOR_EMAIL: "factory@localhost", GIT_COMMITTER_NAME: "VerifyX Factory", GIT_COMMITTER_EMAIL: "factory@localhost" };
+const IDENTITY = { GIT_AUTHOR_NAME: "Sigilen Factory", GIT_AUTHOR_EMAIL: "factory@localhost", GIT_COMMITTER_NAME: "Sigilen Factory", GIT_COMMITTER_EMAIL: "factory@localhost" };
 
 /**
  * Snapshot the worktree (changed and new files, .gitignore respected) as a commit, using a temporary index so

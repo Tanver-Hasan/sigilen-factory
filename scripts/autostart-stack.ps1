@@ -1,10 +1,10 @@
-# VerifyX Factory + CI Runner Auto-Start Bootstrap
-# Triggered at Windows logon by the VerifyX-Factory-AutoStart scheduled task.
+# Sigilen Factory + CI Runner Auto-Start Bootstrap
+# Triggered at Windows logon by the Sigilen-Factory-AutoStart scheduled task.
 # Ensures Docker Desktop is running, waits for the engine to become ready, and
-# guarantees flue-factory, cloudflared, and both verifyx-runner CI containers are Up.
+# guarantees flue-factory, cloudflared, and both sigilen-runner CI containers are Up.
 
 $ErrorActionPreference = "Continue"
-$LogDir = "C:\dev\verifyx-factory\.factory"
+$LogDir = "C:\dev\sigilen-factory\.factory"
 if (-not (Test-Path $LogDir)) { New-Item -ItemType Directory -Path $LogDir -Force | Out-Null }
 $LogFile = Join-Path $LogDir "autostart.log"
 
@@ -44,21 +44,21 @@ if (-not $ready) {
 }
 Write-Log "Docker Engine is ready."
 
-# 3. Ensure VerifyX Factory (flue-factory + cloudflared sidecar) is running
-$factoryCompose = "C:\dev\verifyx-factory\docker\docker-compose.yml"
+# 3. Ensure Sigilen Factory (flue-factory + cloudflared sidecar) is running
+$factoryCompose = "C:\dev\sigilen-factory\docker\docker-compose.yml"
 if (Test-Path $factoryCompose) {
-    Write-Log "Ensuring verifyx-factory stack (flue-factory + cloudflared) is up..."
+    Write-Log "Ensuring sigilen-factory stack (flue-factory + cloudflared) is up..."
     docker compose -f $factoryCompose up -d --no-recreate flue-factory cloudflared 2>&1 | Out-String | ForEach-Object { Write-Log $_.Trim() }
 }
 
-# 4. Ensure VerifyX CI Runners are running (preserving multi-replica containers)
-$runnerContainers = @(docker ps -a --filter "name=verifyx-runner" --format "{{.Names}}" 2>$null)
+# 4. Ensure Sigilen CI Runners are running (preserving multi-replica containers)
+$runnerContainers = @(docker ps -a --filter "name=sigilen-runner" --format "{{.Names}}" 2>$null)
 if ($runnerContainers.Count -gt 0) {
     Write-Log "Ensuring CI runner containers are started: $($runnerContainers -join ', ')"
     docker start $runnerContainers 2>&1 | Out-String | ForEach-Object { Write-Log $_.Trim() }
-} elseif (Test-Path "C:\dev\verifyx-runner\docker-compose.yml") {
+} elseif (Test-Path "C:\dev\sigilen-runner\docker-compose.yml") {
     Write-Log "No existing runner containers found; starting via docker-compose..."
-    docker compose -f "C:\dev\verifyx-runner\docker-compose.yml" up -d --no-recreate 2>&1 | Out-String | ForEach-Object { Write-Log $_.Trim() }
+    docker compose -f "C:\dev\sigilen-runner\docker-compose.yml" up -d --no-recreate 2>&1 | Out-String | ForEach-Object { Write-Log $_.Trim() }
 }
 
 Write-Log "Auto-start bootstrap completed."

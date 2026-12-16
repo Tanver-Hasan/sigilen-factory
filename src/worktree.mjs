@@ -420,8 +420,8 @@ export async function mergeDefaultBranchIfBehind({ worktreePath, defaultBranch =
   const before = await out(["rev-parse", "HEAD"]);
   const dirty = await out(["status", "--porcelain"]);
   if (dirty === null || !before) return { merged: false, behind, reason: "git status failed" };
-  const gitName = process.env.FACTORY_GIT_NAME || "VerifyX Factory";
-  const gitEmail = process.env.FACTORY_GIT_EMAIL || "verifyx-factory@users.noreply.github.com";
+  const gitName = process.env.FACTORY_GIT_NAME || "Sigilen Factory";
+  const gitEmail = process.env.FACTORY_GIT_EMAIL || "sigilen-factory@users.noreply.github.com";
   const ident = ["-c", `user.name=${gitName}`, "-c", `user.email=${gitEmail}`, "-C", worktreePath];
   // The stash list is shared by every worktree of the repository and issues run in parallel, so the work is kept
   // as an unlisted stash commit (`stash create`) and applied by id. Staging everything first makes new files part
@@ -473,8 +473,8 @@ export async function commitAndPush(worktreePath, branch, commitMessage) {
   await runCmdOrThrow("git", ["-C", worktreePath, "add", "-A"]);
   const status = await runCmdOrThrow("git", ["-C", worktreePath, "status", "--porcelain"]);
   if (status.stdout.trim().length > 0) {
-    const gitName = process.env.FACTORY_GIT_NAME || "VerifyX Factory";
-    const gitEmail = process.env.FACTORY_GIT_EMAIL || "verifyx-factory@users.noreply.github.com";
+    const gitName = process.env.FACTORY_GIT_NAME || "Sigilen Factory";
+    const gitEmail = process.env.FACTORY_GIT_EMAIL || "sigilen-factory@users.noreply.github.com";
     // Skip repo pre-commit hooks in the orchestrator container (Gate A already ran
     // full typecheck, tests, and audits inside the worker container; orchestrator has no pnpm).
     await runCmdOrThrow(
@@ -494,8 +494,8 @@ export async function commitAndPush(worktreePath, branch, commitMessage) {
   if (/non-fast-forward|fetch first|\[rejected\]/i.test(rejectedText)) {
     const fetched = await runCmd("git", [...gitAuthArgs(), "-C", worktreePath, "fetch", "--no-tags", "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`], { timeoutMs: 120_000 });
     if (fetched.code === 0) {
-      const gitName = process.env.FACTORY_GIT_NAME || "VerifyX Factory";
-      const gitEmail = process.env.FACTORY_GIT_EMAIL || "verifyx-factory@users.noreply.github.com";
+      const gitName = process.env.FACTORY_GIT_NAME || "Sigilen Factory";
+      const gitEmail = process.env.FACTORY_GIT_EMAIL || "sigilen-factory@users.noreply.github.com";
       const merged = await runCmd("git", ["-c", `user.name=${gitName}`, "-c", `user.email=${gitEmail}`, "-C", worktreePath, "merge", "--no-edit", "--no-verify", `origin/${branch}`], { timeoutMs: 120_000 });
       if (merged.code === 0) {
         const second = await push();

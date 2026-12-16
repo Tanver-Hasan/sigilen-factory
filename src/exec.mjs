@@ -5,8 +5,8 @@ import { spawn } from "node:child_process";
 // single file. PR Pilot read that as "no conflicting files": it never resolved a conflict, and every conflicting pull
 // request was closed and rebuilt from nothing. Values already set (by the environment or a test) are kept.
 export function ensureGitIdentity(env = process.env) {
-  const name = env.FACTORY_GIT_NAME || "VerifyX Factory";
-  const email = env.FACTORY_GIT_EMAIL || "verifyx-factory@users.noreply.github.com";
+  const name = env.FACTORY_GIT_NAME || "Sigilen Factory";
+  const email = env.FACTORY_GIT_EMAIL || "sigilen-factory@users.noreply.github.com";
   env.GIT_AUTHOR_NAME ||= name;
   env.GIT_AUTHOR_EMAIL ||= email;
   env.GIT_COMMITTER_NAME ||= name;

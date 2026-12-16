@@ -4,7 +4,7 @@ import { researchOwnedViolations, runGateA } from "../src/gates.mjs";
 import { isResearchTask, planBacklog } from "../src/scheduler.mjs";
 
 const LABELS = { queued: "factory:queued", inProgress: "factory:in-progress", readyForReview: "factory:ready-for-review", blocked: "factory:blocked", needsApproval: "needs-owner-approval" };
-const VX = { owner: "o", name: "VerifyX", researchOwnedPaths: { paths: ["architecture/**"], allow: ["architecture/threat-model/**", "architecture/SECURITY_HARDENING.md"] } };
+const VX = { owner: "o", name: "Sigilen", researchOwnedPaths: { paths: ["architecture/**"], allow: ["architecture/threat-model/**", "architecture/SECURITY_HARDENING.md"] } };
 
 test("design / architecture issues are left to the research agents, not claimed by the coding pipeline", () => {
   assert.equal(isResearchTask({ title: "[Scale] Design: shard users of one connection" }), true);

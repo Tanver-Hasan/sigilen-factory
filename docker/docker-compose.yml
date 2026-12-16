@@ -9,7 +9,7 @@ services:
       POSTGRES_PASSWORD: ${WORKFLOW_DB_PASSWORD:-world}
       POSTGRES_DB: world
     volumes:
-      - verifyx-factory-workflow-db:/var/lib/postgresql
+      - sigilen-factory-workflow-db:/var/lib/postgresql
     # The factory waits until Postgres accepts connections (not just until the container starts).
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U world -d world"]
@@ -29,20 +29,20 @@ services:
 
   # Build the ephemeral worker image (used by Flue tools via `docker run`).
   # Also doubles as a one-time interactive shell to authenticate Claude Code & Cursor CLI
-  # into the persistent `verifyx-factory-agent-auth` volume:
+  # into the persistent `sigilen-factory-agent-auth` volume:
   #   docker compose -f docker/docker-compose.yml --profile setup run --rm worker-shell
   worker-shell:
     build:
       context: ..
       dockerfile: docker/Dockerfile.worker
-    image: ${FACTORY_WORKER_IMAGE:-verifyx-factory-worker:latest}
+    image: ${FACTORY_WORKER_IMAGE:-sigilen-factory-worker:latest}
     profiles: ["setup"]
     stdin_open: true
     tty: true
     volumes:
-      - verifyx-factory-agent-auth:/agent-home
-      - verifyx-factory-pnpm-store:/pnpm-store
-      - verifyx-factory-build-cache:/cache
+      - sigilen-factory-agent-auth:/agent-home
+      - sigilen-factory-pnpm-store:/pnpm-store
+      - sigilen-factory-build-cache:/cache
     entrypoint: ["bash"]
 
   # Flue 2.3 Durable Factory Control Plane + Local Web UI (http://127.0.0.1:3000)
@@ -52,7 +52,7 @@ services:
     build:
       context: ..
       dockerfile: docker/Dockerfile.orchestrator
-    image: verifyx-factory-flue:latest
+    image: sigilen-factory-flue:latest
     depends_on:
       workflow-postgres:
         condition: service_healthy
@@ -71,7 +71,7 @@ services:
     environment:
       PORT: "3000"
       FACTORY_EXECUTION_MODE: ${FACTORY_EXECUTION_MODE:-docker}
-      FACTORY_WORKER_IMAGE: ${FACTORY_WORKER_IMAGE:-verifyx-factory-worker:latest}
+      FACTORY_WORKER_IMAGE: ${FACTORY_WORKER_IMAGE:-sigilen-factory-worker:latest}
       FACTORY_REPOS_DIR: /data/repos
       FACTORY_WORKTREES_DIR: /data/worktrees
       FACTORY_STATE_FILE: /state/state.json
@@ -80,12 +80,12 @@ services:
       # A running step renews its queue lock; if the factory dies mid-step, the step is delivered again within ~45 s.
       WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS: ${WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS:-30}
       FLUE_DB_PATH: /state/flue.db
-      FACTORY_REPOS_VOLUME: verifyx-factory-repos
-      FACTORY_PNPM_VOLUME: verifyx-factory-pnpm-store
-      FACTORY_AUTH_VOLUME: verifyx-factory-agent-auth
-      FACTORY_CACHE_VOLUME: verifyx-factory-build-cache
+      FACTORY_REPOS_VOLUME: sigilen-factory-repos
+      FACTORY_PNPM_VOLUME: sigilen-factory-pnpm-store
+      FACTORY_AUTH_VOLUME: sigilen-factory-agent-auth
+      FACTORY_CACHE_VOLUME: sigilen-factory-build-cache
       FACTORY_CRON_ENABLED: ${FACTORY_CRON_ENABLED:-true}
-      FACTORY_REPO: ${FACTORY_REPO:-VerifyX}
+      FACTORY_REPO: ${FACTORY_REPO:-Sigilen}
       FACTORY_EPIC: ${FACTORY_EPIC:-541}
     ports:
       # Bound to loopback by default; put behind Cloudflare Tunnel or FACTORY_API_TOKEN for webhooks
@@ -94,11 +94,11 @@ services:
       # Docker socket lets durable Flue tools launch isolated rw/:ro worker containers
       - /var/run/docker.sock:/var/run/docker.sock
       # Named volumes live on fast native WSL2 ext4 (never /mnt/c)
-      - verifyx-factory-repos:/data
-      - verifyx-factory-state:/state
+      - sigilen-factory-repos:/data
+      - sigilen-factory-state:/state
       # GitHub App private key (host path from FACTORY_GITHUB_APP_PRIVATE_KEY_HOST in .env)
       - type: bind
-        source: ${FACTORY_GITHUB_APP_PRIVATE_KEY_HOST:-../verifyx-factory.2026-11-27.private-key.pem}
+        source: ${FACTORY_GITHUB_APP_PRIVATE_KEY_HOST:-../sigilen-factory.2026-11-27.private-key.pem}
         target: /run/secrets/github-app.pem
         read_only: true
         bind:
@@ -119,17 +119,17 @@ services:
     restart: unless-stopped
 
 volumes:
-  verifyx-factory-workflow-db:
-  verifyx-factory-repos:
-    name: verifyx-factory-repos
-  verifyx-factory-pnpm-store:
-    name: verifyx-factory-pnpm-store
-  verifyx-factory-agent-auth:
-    name: verifyx-factory-agent-auth
-  verifyx-factory-state:
-    name: verifyx-factory-state
-  verifyx-factory-build-cache:
-    name: verifyx-factory-build-cache
+  sigilen-factory-workflow-db:
+  sigilen-factory-repos:
+    name: sigilen-factory-repos
+  sigilen-factory-pnpm-store:
+    name: sigilen-factory-pnpm-store
+  sigilen-factory-agent-auth:
+    name: sigilen-factory-agent-auth
+  sigilen-factory-state:
+    name: sigilen-factory-state
+  sigilen-factory-build-cache:
+    name: sigilen-factory-build-cache
 
 networks:
   default: {}

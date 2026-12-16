@@ -1,7 +1,7 @@
-# Ephemeral VerifyX Factory Worker Image
-# Contains all toolchains needed by VerifyX (Node 26, pnpm, Vite+ vp), verifyx-agentd (Go 1.26.11),
+# Ephemeral Sigilen Factory Worker Image
+# Contains all toolchains needed by Sigilen (Node 26, pnpm, Vite+ vp), sigilen-agentd (Go 1.26.11),
 # GitHub CLI (gh), Cloudflare `cf` CLI + `wrangler`, Claude Code CLI, Cursor CLI,
-# official `cloudflare/skills`, VerifyX factory skills, and Cloudflare MCP configs.
+# official `cloudflare/skills`, Sigilen factory skills, and Cloudflare MCP configs.
 # Never bake secrets, tokens, or .dev.vars into this image.
 
 FROM ubuntu:24.04
@@ -45,7 +45,7 @@ RUN mkdir -p -m 755 /etc/apt/keyrings \
   && apt-get update && apt-get install -y --no-install-recommends gh \
   && rm -rf /var/lib/apt/lists/*
 
-# Node.js (matches VerifyX/.node-version) + pnpm + Vite+ (vp) + Cloudflare `cf` CLI + `wrangler` + Claude Code CLI + Playwright MCP
+# Node.js (matches Sigilen/.node-version) + pnpm + Vite+ (vp) + Cloudflare `cf` CLI + `wrangler` + Claude Code CLI + Playwright MCP
 RUN curl -fsSL "https://deb.nodesource.com/setup_${NODE_MAJOR}.x" | bash - \
   && apt-get install -y --no-install-recommends nodejs \
   && rm -rf /var/lib/apt/lists/* \
@@ -60,7 +60,7 @@ RUN mkdir -p "${PLAYWRIGHT_BROWSERS_PATH}" \
   && chmod -R a+rX "${PLAYWRIGHT_BROWSERS_PATH}" \
   && rm -rf /var/lib/apt/lists/*
 
-# Go toolchain (matches verifyx-agentd go.mod)
+# Go toolchain (matches sigilen-agentd go.mod)
 RUN ARCH=$(dpkg --print-architecture) \
   && curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${ARCH}.tar.gz" -o /tmp/go.tgz \
   && tar -C /usr/local -xzf /tmp/go.tgz \

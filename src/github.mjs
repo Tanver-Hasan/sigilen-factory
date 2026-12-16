@@ -26,7 +26,7 @@ import { withRetry } from "./resilience.mjs";
 const ghRead = (args, options) => withRetry(() => ghRun("gh", args, options));
 
 const FACTORY_LABEL_SPECS = [
-  { name: "factory:queued", color: "0e8a16", description: "Queued for VerifyX software factory" },
+  { name: "factory:queued", color: "0e8a16", description: "Queued for Sigilen software factory" },
   { name: "unparked", color: "c2e0c6", description: "Brought back from parking: the factory treats it as current work" },
   { name: "deferred", color: "bfd4f2", description: "Owner deferred this issue; the factory leaves it out of the queue" },
   { name: "research-approved", color: "5319e7", description: "Owner approved the research proposal; the factory may write the design document" },
@@ -425,7 +425,7 @@ const reportAction = (owner, name, issue, type, data) => {
 };
 
 /** Hidden marker on every factory comment: tells factory comments from the owner's, whatever account posts them. */
-export const FACTORY_MARKER = "<!-- verifyx-factory -->";
+export const FACTORY_MARKER = "<!-- sigilen-factory -->";
 export const isFactoryComment = (comment) =>
   String(comment?.body || "").includes(FACTORY_MARKER) || /\[bot\]$/.test(String(comment?.author || ""));
 

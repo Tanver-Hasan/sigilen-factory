@@ -40,7 +40,7 @@ export function loadConfig(configPath = path.join(FACTORY_ROOT, "config", "repos
 
   const runtime = {
     executionMode: ["docker", "sbx"].includes(process.env.FACTORY_EXECUTION_MODE || "") ? process.env.FACTORY_EXECUTION_MODE : "local",
-    workerImage: process.env.FACTORY_WORKER_IMAGE || "verifyx-factory-worker:latest",
+    workerImage: process.env.FACTORY_WORKER_IMAGE || "sigilen-factory-worker:latest",
     workerCpus: process.env.FACTORY_WORKER_CPUS || "4",
     workerMemory: process.env.FACTORY_WORKER_MEMORY || "8g",
     concurrency: parseIntEnv("FACTORY_CONCURRENCY", 2),
@@ -48,10 +48,10 @@ export function loadConfig(configPath = path.join(FACTORY_ROOT, "config", "repos
     worktreesDir: process.env.FACTORY_WORKTREES_DIR || path.join(FACTORY_ROOT, "worktrees"),
     stateFile:
       process.env.FACTORY_STATE_FILE || path.join(FACTORY_ROOT, ".factory", "state.json"),
-    reposVolume: process.env.FACTORY_REPOS_VOLUME || "verifyx-factory-repos",
-    pnpmVolume: process.env.FACTORY_PNPM_VOLUME || "verifyx-factory-pnpm-store",
-    authVolume: process.env.FACTORY_AUTH_VOLUME || "verifyx-factory-agent-auth",
-    cacheVolume: process.env.FACTORY_CACHE_VOLUME || "verifyx-factory-build-cache",
+    reposVolume: process.env.FACTORY_REPOS_VOLUME || "sigilen-factory-repos",
+    pnpmVolume: process.env.FACTORY_PNPM_VOLUME || "sigilen-factory-pnpm-store",
+    authVolume: process.env.FACTORY_AUTH_VOLUME || "sigilen-factory-agent-auth",
+    cacheVolume: process.env.FACTORY_CACHE_VOLUME || "sigilen-factory-build-cache",
     implementerDriver: process.env.FACTORY_IMPLEMENTER_DRIVER || "claude",
     implementerFailover: process.env.FACTORY_IMPLEMENTER_FAILOVER || "antigravity,cursor,devin",
     verifierDriver: process.env.FACTORY_VERIFIER_DRIVER || "cursor",

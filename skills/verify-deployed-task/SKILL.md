@@ -1,23 +1,23 @@
 ---
 name: verify-deployed-task
-description: Post-deployment validation runbook for verifying merged VerifyX changes on live Cloudflare Workers using read-only `cf` CLI, Cloudflare MCP, HTTP health/OIDC/JWKS probes, and security header checks. Use after a PR merges and deploys to verify production health.
+description: Post-deployment validation runbook for verifying merged Sigilen changes on live Cloudflare Workers using read-only `cf` CLI, Cloudflare MCP, HTTP health/OIDC/JWKS probes, and security header checks. Use after a PR merges and deploys to verify production health.
 ---
 
-# Verify Deployed Task Skill (VerifyX)
+# Verify Deployed Task Skill (Sigilen)
 
-Use this procedure whenever asked to check or validate a deployed VerifyX service or merged PR.
+Use this procedure whenever asked to check or validate a deployed Sigilen service or merged PR.
 
 ## 1. Confirm Deployment Version (Read-Only)
 - Use `validate_deployment` tool, `cloudflare_api` MCP (`search()` / `execute()`), or `cf` CLI (with `CLOUDFLARE_READONLY_API_TOKEN`) to verify:
-  - The expected Worker script (`verifyx-platform-idp`, `verifyx-customer-auth`, `verifyx-customer-cp`, `verifyx-operator-cp`, `verifyx-agent-gateway`, `verifyx-signer`, `verifyx-vault`, etc.) has a recent active deployment matching the merged commit.
-  - Check GitHub Actions deploy run status via `gh run list -R Tanver-Hasan/VerifyX --workflow deploy.yml --limit 5`.
+  - The expected Worker script (`sigilen-platform-idp`, `sigilen-customer-auth`, `sigilen-customer-cp`, `sigilen-operator-cp`, `sigilen-agent-gateway`, `sigilen-signer`, `sigilen-vault`, etc.) has a recent active deployment matching the merged commit.
+  - Check GitHub Actions deploy run status via `gh run list -R Tanver-Hasan/sigilen --workflow deploy.yml --limit 5`.
 
 ## 2. Run Live Public Endpoint & Protocol Probes
 - Call `validate_deployment` for the affected service(s), checking:
   - HTTP status `200` on health/discovery endpoints (`/.well-known/openid-configuration`, `/.well-known/jwks.json`, `/health`, or console root `/`).
   - Valid JSON structure for OIDC discovery (`issuer`, `jwks_uri`, `authorization_endpoint`, `token_endpoint`) and JWKS (`keys.length > 0`).
   - Required security headers present (`strict-transport-security`, `x-content-type-options: nosniff`).
-  - For public journeys in `VerifyX`, verify `node scripts/smoke-journeys.mjs` passes.
+  - For public journeys in `Sigilen`, verify `node scripts/smoke-journeys.mjs` passes.
 
 ## 3. Check Observability & Error Rate (Read-Only)
 - When `CLOUDFLARE_READONLY_API_TOKEN` is configured, query Cloudflare Observability via `cf` CLI or `cloudflare_api` MCP for the affected Worker over the last 15–30 minutes:

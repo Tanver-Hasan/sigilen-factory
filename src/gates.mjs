@@ -407,7 +407,7 @@ export async function runGateA({
     // Install when there is no node_modules, when the change touched a manifest, and when the lock file is not the one
     // the installed packages came from. A worktree that is reused after the default branch's lock file moved (a rebase,
     // a pre-warmed checkout) otherwise keeps stale packages, and checks fail in code the change never touched: on
-    // VerifyX four issues were stopped by dashboard type errors that a clean checkout of main does not have.
+    // Sigilen four issues were stopped by dashboard type errors that a clean checkout of main does not have.
     const installCheck = isGoInstall || manifestChanged
       ? "true"
       : '[ ! -d node_modules ] || [ "$(_vf_lock_hash)" != "$(cat node_modules/.vf-lock-hash 2>/dev/null)" ]';
@@ -426,7 +426,7 @@ export async function runGateA({
     );
   }
 
-  // Regenerated artifacts (e.g. VerifyX tenant-migrations.generated.ts) before checks so a
+  // Regenerated artifacts (e.g. Sigilen tenant-migrations.generated.ts) before checks so a
   // forgotten codegen after editing migrations/*.sql does not burn Gate A fix retries (#457).
   const regenCmds = generatedFilesRegenCommands(repoConfig);
   if (regenCmds.length > 0) {
@@ -917,7 +917,7 @@ async function runGateBInner({
           verdict: "FAIL",
           summary: `The acceptance criteria describe console behaviour, but the change touches no UI package (${uiPackages.join(", ")}).`,
           criteria: [],
-          defects: [{ severity: "major", file: uiPackages[0], line: 1, issue: "The acceptance criteria name console screens or navigation, and the diff changes no UI package. Add the screens, navigation, and loading/empty/error states the criteria describe (VerifyX AGENTS.md: Feature UI), wired to the API this change adds.", required_fix: "Implement the UI the acceptance criteria describe." }],
+          defects: [{ severity: "major", file: uiPackages[0], line: 1, issue: "The acceptance criteria name console screens or navigation, and the diff changes no UI package. Add the screens, navigation, and loading/empty/error states the criteria describe (Sigilen AGENTS.md: Feature UI), wired to the API this change adds.", required_fix: "Implement the UI the acceptance criteria describe." }],
         },
       };
     }
@@ -1000,7 +1000,7 @@ async function runGateBInner({
             activeRole: role,
             securityElevated: secReview.elevated,
             currentStep: secReview.elevated
-              ? `Gate B-Sec (${driver}${model ? `/${model}` : ""}) verifying diff + Cloudflare/VerifyX security skills`
+              ? `Gate B-Sec (${driver}${model ? `/${model}` : ""}) verifying diff + Cloudflare/Sigilen security skills`
               : `Gate B (${driver}${model ? `/${model}` : ""}) verifying diff`,
           });
         }
@@ -1042,7 +1042,7 @@ async function runGateBInner({
   }
 
   // Elevated Gate B-Sec: combine multiple independent LLMs in parallel (e.g. antigravity + claude)
-  // for Cloudflare & VerifyX security-sensitive diffs, merging verdicts fail-closed.
+  // for Cloudflare & Sigilen security-sensitive diffs, merging verdicts fail-closed.
   const secDrivers = secReview.elevated
     ? resolveSecurityReviewDrivers(effectiveVerifierConfig, null, state)
     : [];
@@ -1054,7 +1054,7 @@ async function runGateBInner({
         activeModel: "multi-llm-ensemble",
         activeRole: "verifier",
         securityElevated: true,
-        currentStep: `Gate B-Sec (${secDrivers.join(" + ")}) combined multi-LLM Cloudflare/VerifyX security review`,
+        currentStep: `Gate B-Sec (${secDrivers.join(" + ")}) combined multi-LLM Cloudflare/Sigilen security review`,
       });
     }
     logger?.info("gate_b_sec_multi_llm_start", {

@@ -1,4 +1,4 @@
-const TOKEN_KEY = "verifyx-factory.apiToken";
+const TOKEN_KEY = "sigilen-factory.apiToken";
 const API_PATH = /^\/(?:api|agents)\//;
 
 /**

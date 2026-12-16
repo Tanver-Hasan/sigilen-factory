@@ -33,14 +33,14 @@ test("the Factory Bugbot shows as its own pipeline step while its rules run", as
 test("the Factory Bugbot reports its result on the PR head as a GitHub status", async () => {
   const calls = [];
   const ok = await postBugbotStatus({
-    repoConfig: { owner: "o", name: "VerifyX" },
+    repoConfig: { owner: "o", name: "Sigilen" },
     worktreePath: "/w",
     runGit: async (args) => (assert.deepEqual(args, ["-C", "/w", "rev-parse", "HEAD"]), { stdout: `${"a".repeat(40)}\n` }),
     setStatus: async (...args) => calls.push(args),
   });
   assert.equal(ok, true);
   const [owner, name, sha, status] = calls[0];
-  assert.deepEqual([owner, name, sha], ["o", "VerifyX", "a".repeat(40)]);
+  assert.deepEqual([owner, name, sha], ["o", "Sigilen", "a".repeat(40)]);
   assert.equal(status.state, "success");
   assert.equal(status.context, "Factory Bugbot");
   assert.match(status.description, /^\d+ Semgrep rules: no new findings · \d+ project rules: none broken$/);

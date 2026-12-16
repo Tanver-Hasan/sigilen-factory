@@ -1,14 +1,14 @@
 {
-  "name": "verifyx-factory",
+  "name": "sigilen-factory",
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Autonomous containerized software factory orchestrator for VerifyX repositories",
+  "description": "Autonomous containerized software factory orchestrator for Sigilen repositories",
   "engines": {
     "node": ">=26.0.0"
   },
   "bin": {
-    "verifyx-factory": "./src/cli.mjs"
+    "sigilen-factory": "./src/cli.mjs"
   },
   "scripts": {
     "dev": "workflow build && vite dev",

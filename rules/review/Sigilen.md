@@ -1,6 +1,6 @@
-# VerifyX project rules
+# Sigilen project rules
 
-Learned from 179 review findings on VerifyX PRs (Devin Review, Cursor Bugbot) and the factory's own CI and
+Learned from 179 review findings on Sigilen PRs (Devin Review, Cursor Bugbot) and the factory's own CI and
 Gate B history. Implementers follow them, fixers apply them, and Gate B rejects changes that break them.
 Each rule cites PRs where the mistake was found.
 

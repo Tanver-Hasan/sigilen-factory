@@ -1,14 +1,14 @@
 # One-time interactive Pod to authenticate Claude Code CLI and Cursor CLI into the
-# `verifyx-factory-agent-auth` PVC:
+# `sigilen-factory-agent-auth` PVC:
 #   kubectl apply -f k8s/pod-auth-setup.yaml
-#   kubectl -n verifyx-factory exec -it factory-auth-setup -- bash
+#   kubectl -n sigilen-factory exec -it factory-auth-setup -- bash
 #   # inside pod: `claude login` and `agent login`
 #   kubectl delete -f k8s/pod-auth-setup.yaml
 apiVersion: v1
 kind: Pod
 metadata:
   name: factory-auth-setup
-  namespace: verifyx-factory
+  namespace: sigilen-factory
 spec:
   restartPolicy: Never
   securityContext:
@@ -18,7 +18,7 @@ spec:
     fsGroup: 1001
   containers:
     - name: setup
-      image: verifyx-factory-worker:latest
+      image: sigilen-factory-worker:latest
       imagePullPolicy: IfNotPresent
       command: ["sleep", "3600"]
       env:
@@ -30,4 +30,4 @@ spec:
   volumes:
     - name: agent-auth
       persistentVolumeClaim:
-        claimName: verifyx-factory-agent-auth
+        claimName: sigilen-factory-agent-auth

@@ -1,4 +1,4 @@
-# AGENTS.md — verifyx-factory
+# AGENTS.md — sigilen-factory
 
 ## Verify every change
 ```bash

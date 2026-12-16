@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Sync bundled VerifyX + official Cloudflare skills and MCP configs into /agent-home
+# Sync bundled Sigilen + official Cloudflare skills and MCP configs into /agent-home
 # (which may be backed by a persistent Docker/K8s auth volume) before running any worker command.
 AGENT_HOME="${HOME:-/agent-home}"
 SKILLS_SRC="/opt/factory/skills"

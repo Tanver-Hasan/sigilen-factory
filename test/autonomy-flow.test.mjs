@@ -26,7 +26,7 @@ function workspace() {
   return dir;
 }
 
-// The real failure that blocked VerifyX #1155 and #1157 (both changed only the server).
+// The real failure that blocked Sigilen #1155 and #1157 (both changed only the server).
 const DASHBOARD_FAILURE = [
   "error TS2322: Type '{ size: number; className: string; }' is not assignable to type 'IntrinsicAttributes & IconProps'.",
   "packages/dashboard typecheck: src/pages/provisioning/OutboundScim.tsx(546,24): error TS7006: Parameter 'p' implicitly has an 'any' type.",
