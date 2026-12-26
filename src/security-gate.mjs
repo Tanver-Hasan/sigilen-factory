@@ -26,7 +26,7 @@ const SUPPLY_CHAIN_PROTECTED_FILES = [
 const SECURITY_SENSITIVE_PREFIXES = [
   "packages/server/",
   "packages/management/",
-  "packages/agent-gateway/",
+  "packages/agent-plane/",
   "packages/control-plane/",
   "packages/signer/",
   "packages/vault/",
@@ -494,7 +494,7 @@ export async function runManualSecurityReview({
 
   const targetDesc = prNumber
     ? `Pull Request #${prNumber} (${changedFiles.length} changed files)`
-    : `Repository scope: ${scope || "packages/server, packages/management, packages/agent-gateway"}`;
+    : `Repository scope: ${scope || "packages/server, packages/management, packages/agent-plane"}`;
 
   const customBlock = String(customInstructions || "").trim()
     ? `\n## Custom Owner Focus\n${String(customInstructions).trim()}\n`
