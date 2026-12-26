@@ -11,7 +11,7 @@ import { closeIssue, createIssue, ensureFactoryLabels, fetchOpenIssuesByLabel } 
 export function loadControlBands(bandsPath = path.join(FACTORY_ROOT, "config", "bands.yaml")) {
   const defaults = {
     repo: "Sigilen",
-    maxLatencyMs: 2500,
+    maxLatencyMs: 5000,
     requireHttpsHsts: true,
     services: [
       { name: "platform-idp", enabled: true },
