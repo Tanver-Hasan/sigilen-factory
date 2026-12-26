@@ -115,7 +115,7 @@
         "packages/vault/",
         "packages/signer/",
         "packages/agent-core/",
-        "packages/agent-gateway/",
+        "packages/agent-plane/",
         "infra/",
         ".github/",
         "**/wrangler",
@@ -159,7 +159,7 @@
         "cloudflare": {
           "accountId": "",
           "scripts": [
-            "sigilen-customer-auth"
+            "verifyx-customer-auth"
           ]
         }
       },

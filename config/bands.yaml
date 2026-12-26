@@ -7,6 +7,7 @@ repo: Sigilen
 max_latency_ms: 2500
 require_https_hsts: true
 # Names are keys in src/deploy-check.mjs (SIGILEN_SERVICES), not package names.
+# platform-idp is the `accounts` tenant on Sigilen HQ at https://accounts.hq.sigilen.com.
 # customer-cp is the customer control plane at https://api.sigilen.com.
 # customer-console is the customer console at https://console.sigilen.com.
 services:

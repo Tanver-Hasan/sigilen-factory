@@ -51,6 +51,13 @@ test("buildSecurityReviewInstructions attaches Cloudflare and Sigilen security s
   assert.ok(elevated.attachedSkills.some((s) => s.includes("security-audit")));
   assert.ok(elevated.promptSection.includes("ELEVATED GATE B-SEC ACTIVE"));
 
+  const agentPlane = buildSecurityReviewInstructions({
+    changedFiles: ["packages/agent-plane/src/decision.ts"],
+    issueLabels: ["enhancement"],
+  });
+  assert.equal(agentPlane.elevated, true);
+  assert.ok(agentPlane.promptSection.includes("ELEVATED GATE B-SEC ACTIVE"));
+
   const normal = buildSecurityReviewInstructions({
     changedFiles: ["docs/readme.md"],
     issueLabels: ["documentation"],

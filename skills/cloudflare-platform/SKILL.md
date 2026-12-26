@@ -17,8 +17,8 @@ description: Cloudflare platform guidance for Sigilen using the official `cf` CL
 - The Cloudflare API MCP server is code mode at `https://mcp.cloudflare.com/mcp`. Discover endpoints with `search()`, then call them with `execute()` and `cloudflare.request()`. Do not expect one MCP tool per API endpoint.
 
 ## Sigilen Worker Fleet & Two-Vault Separation
-- **Core Workers:** `sigilen-platform-idp` (`idp.sigilen.com`), `sigilen-customer-auth` (`{tenant}.sigilen.com`), `sigilen-customer-cp` (`api.sigilen.com`), `sigilen-operator-cp` (`api.ninjapanel.sigilen.com`), `sigilen-agent-core`, `sigilen-agent-gateway` (`agt.sigilen.com`).
+- **Core Workers (Cloudflare scripts keep `verifyx-*` per `environments/production.json` `name_prefix`):** `verifyx-hq-auth` (`accounts.hq.sigilen.com`, the platform IdP), `verifyx-hq-cp` (`api.hq.sigilen.com`), `verifyx-hq-console` (`console.hq.sigilen.com`), `verifyx-customer-auth` (`{tenant}.sigilen.com`), `verifyx-customer-cp` (`api.sigilen.com`), `verifyx-customer-console` (`console.sigilen.com`), `verifyx-operator-cp` (`api.ninjapanel.sigilen.com`), `verifyx-agent-core`.
 - **Two Separate KMS Vaults (never mix):**
-  - `sigilen-signer` (`packages/signer`) — tenant token signing keys (ES256, ML-DSA-65), JWKS, `kid`, key rotation.
-  - `sigilen-vault` (`packages/vault`) — external provider credentials, agent grants, proxy `fetchVia`, captcha/MFA secrets.
+  - `verifyx-signer` (`packages/signer`) — tenant token signing keys (ES256, ML-DSA-65), JWKS, `kid`, key rotation.
+  - `verifyx-vault` (`packages/vault`) — external provider credentials, agent grants, proxy `fetchVia`, captcha/MFA secrets.
 - **Wrangler Production Guardrails:** Keep `workers_dev = false`, `preview_urls = false`, and `[observability]` logs + traces enabled in every production config. Never use `ctx.passThroughOnException()` on auth/security Workers.

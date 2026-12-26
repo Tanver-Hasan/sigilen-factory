@@ -37,7 +37,7 @@ test("agent tokens: minted narrowed to read permissions and the one repository",
     permissions: { contents: "read", issues: "read" },
     fetchImpl: async (_url, init) => ((body = JSON.parse(init.body)), { ok: true, json: async () => ({ token: "ghs_ro", expires_at: "x" }) }),
   });
-  assert.deepEqual(body, { permissions: { contents: "read", issues: "read" }, repositories: ["Sigilen"] });
+  assert.deepEqual(body, { permissions: { contents: "read", issues: "read" }, repositories: ["sigilen"] });
 });
 
 test("input guardrail: an issue containing a secret is blocked before any agent sees it", async () => {

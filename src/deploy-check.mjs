@@ -1,80 +1,82 @@
 import { runCmd } from "./exec.mjs";
 
 /**
- * Canonical Sigilen production Worker catalog (mirrors Sigilen/AGENTS.md).
+ * Canonical Sigilen production Worker catalog (mirrors Sigilen/ARCHITECTURE.md).
+ * Public hosts use sigilen.com / hq.sigilen.com, while deployed Cloudflare Worker script names
+ * retain the `verifyx-*` prefix per environments/production.json (`name_prefix: "verifyx"`).
  */
 export const SIGILEN_SERVICES = {
   "platform-idp": {
-    worker: "sigilen-platform-idp",
-    origin: "https://idp.sigilen.com",
+    worker: "verifyx-hq-auth",
+    origin: "https://accounts.hq.sigilen.com",
     probes: [
       { path: "/.well-known/openid-configuration", kind: "oidc" },
       { path: "/.well-known/jwks.json", kind: "jwks" },
     ],
   },
+  "hq-cp": {
+    worker: "verifyx-hq-cp",
+    origin: "https://api.hq.sigilen.com",
+    probes: [{ path: "/openapi.json", kind: "http", allowStatuses: [200] }],
+  },
+  "hq-console": {
+    worker: "verifyx-hq-console",
+    origin: "https://console.hq.sigilen.com",
+    probes: [{ path: "/", kind: "http", allowStatuses: [200] }],
+  },
   "customer-cp": {
-    worker: "sigilen-customer-cp",
+    worker: "verifyx-customer-cp",
     origin: "https://api.sigilen.com",
     // The control plane has no /health route; its OpenAPI document is served by the Worker itself.
     probes: [{ path: "/openapi.json", kind: "http", allowStatuses: [200] }],
   },
   "customer-console": {
-    worker: "sigilen-customer-console",
+    worker: "verifyx-customer-console",
     origin: "https://console.sigilen.com",
     probes: [{ path: "/", kind: "http", allowStatuses: [200] }],
   },
-  "idp-console": {
-    worker: "sigilen-idp-console",
-    origin: "https://dashboard.sigilen.com",
-    probes: [{ path: "/", kind: "http", allowStatuses: [200] }],
-  },
   "operator-cp": {
-    worker: "sigilen-operator-cp",
+    worker: "verifyx-operator-cp",
     origin: "https://api.ninjapanel.sigilen.com",
     probes: [{ path: "/health", kind: "http", allowStatuses: [200, 204] }],
   },
   "operator-console": {
-    worker: "sigilen-operator-console",
+    worker: "verifyx-operator-console",
     origin: "https://ninjapanel.sigilen.com",
     probes: [{ path: "/", kind: "http", allowStatuses: [200] }],
   },
   docs: {
-    worker: "sigilen-docs",
+    worker: "verifyx-docs",
     origin: "https://docs.sigilen.com",
     probes: [{ path: "/", kind: "http", allowStatuses: [200] }],
   },
   "auth-api-docs": {
-    worker: "sigilen-auth-api-docs",
+    worker: "verifyx-auth-api-docs",
     origin: "https://auth.api.docs.sigilen.com",
     probes: [{ path: "/", kind: "http", allowStatuses: [200] }],
   },
   "management-api-docs": {
-    worker: "sigilen-management-api-docs",
+    worker: "verifyx-management-api-docs",
     origin: "https://management.api.docs.sigilen.com",
     probes: [{ path: "/", kind: "http", allowStatuses: [200] }],
   },
-  "agent-gateway": {
-    worker: "sigilen-agent-gateway",
-    origin: "https://agt.sigilen.com",
-    probes: [{ path: "/health", kind: "http", allowStatuses: [200, 204] }],
-  },
   signer: {
-    worker: "sigilen-signer",
+    worker: "verifyx-signer",
     origin: "https://workload.signer.sigilen.com",
     probes: [{ path: "/.well-known/jwks.json", kind: "jwks" }],
   },
   vault: {
-    worker: "sigilen-vault",
+    worker: "verifyx-vault",
     origin: "https://workload.sigilen.com",
     probes: [{ path: "/.well-known/jwks.json", kind: "jwks" }],
   },
   www: {
-    worker: "sigilen-www",
+    worker: "verifyx-www",
     origin: "https://sigilen.com",
     probes: [{ path: "/", kind: "http", allowStatuses: [200] }],
   },
   playground: {
-    worker: "sigilen-playground",
+    worker: "verifyx-playground",
     origin: "https://playground.sigilen.com",
     probes: [
       { path: "/", kind: "http", allowStatuses: [200] },
@@ -92,7 +94,7 @@ export function resolveServiceSpec({ service, tenant }) {
     }
     return {
       key: `tenant:${tenant}`,
-      worker: "sigilen-customer-auth",
+      worker: "verifyx-customer-auth",
       origin: `https://${tenant}.sigilen.com`,
       probes: [
         { path: "/.well-known/openid-configuration", kind: "oidc" },

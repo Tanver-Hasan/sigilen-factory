@@ -80,10 +80,10 @@ services:
       # A running step renews its queue lock; if the factory dies mid-step, the step is delivered again within ~45 s.
       WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS: ${WORKFLOW_POSTGRES_JOB_LOCK_STALE_SECONDS:-30}
       FLUE_DB_PATH: /state/flue.db
-      FACTORY_REPOS_VOLUME: sigilen-factory-repos
-      FACTORY_PNPM_VOLUME: sigilen-factory-pnpm-store
-      FACTORY_AUTH_VOLUME: sigilen-factory-agent-auth
-      FACTORY_CACHE_VOLUME: sigilen-factory-build-cache
+      FACTORY_REPOS_VOLUME: ${FACTORY_REPOS_VOLUME:-sigilen-factory-repos}
+      FACTORY_PNPM_VOLUME: ${FACTORY_PNPM_VOLUME:-sigilen-factory-pnpm-store}
+      FACTORY_AUTH_VOLUME: ${FACTORY_AUTH_VOLUME:-sigilen-factory-agent-auth}
+      FACTORY_CACHE_VOLUME: ${FACTORY_CACHE_VOLUME:-sigilen-factory-build-cache}
       FACTORY_CRON_ENABLED: ${FACTORY_CRON_ENABLED:-true}
       FACTORY_REPO: ${FACTORY_REPO:-Sigilen}
       FACTORY_EPIC: ${FACTORY_EPIC:-541}
@@ -120,16 +120,17 @@ services:
 
 volumes:
   sigilen-factory-workflow-db:
+    name: ${FACTORY_WORKFLOW_DB_VOLUME:-${COMPOSE_PROJECT_NAME:-docker}_sigilen-factory-workflow-db}
   sigilen-factory-repos:
-    name: sigilen-factory-repos
+    name: ${FACTORY_REPOS_VOLUME:-sigilen-factory-repos}
   sigilen-factory-pnpm-store:
-    name: sigilen-factory-pnpm-store
+    name: ${FACTORY_PNPM_VOLUME:-sigilen-factory-pnpm-store}
   sigilen-factory-agent-auth:
-    name: sigilen-factory-agent-auth
+    name: ${FACTORY_AUTH_VOLUME:-sigilen-factory-agent-auth}
   sigilen-factory-state:
-    name: sigilen-factory-state
+    name: ${FACTORY_STATE_VOLUME:-sigilen-factory-state}
   sigilen-factory-build-cache:
-    name: sigilen-factory-build-cache
+    name: ${FACTORY_CACHE_VOLUME:-sigilen-factory-build-cache}
 
 networks:
   default: {}
