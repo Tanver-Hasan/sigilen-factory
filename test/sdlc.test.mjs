@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { resolveServiceSpec } from "../src/deploy-check.mjs";
+import { SIGILEN_SERVICES, resolveServiceSpec } from "../src/deploy-check.mjs";
 import { LessonsAndEvalsStore } from "../src/lessons.mjs";
 import { loadControlBands, runMaintainCheck } from "../src/maintain.mjs";
 import { buildPlannerRuntimeConfig, checkIssueReadiness } from "../src/planner.mjs";
@@ -105,9 +105,24 @@ test("enabled control-band names resolve to live Sigilen probe targets", () => {
   const bands = loadControlBands();
   const names = bands.services.filter((svc) => svc.enabled).map((svc) => svc.name);
   assert.deepEqual(names, ["platform-idp", "customer-cp", "customer-console"]);
+  const expectedOrigins = {
+    "platform-idp": "https://accounts.hq.sigilen.com",
+    "customer-cp": "https://api.sigilen.com",
+    "customer-console": "https://console.sigilen.com",
+  };
   for (const name of names) {
     const spec = resolveServiceSpec({ service: name, tenant: null });
-    assert.equal(spec.origin.startsWith("https://"), true);
+    assert.equal(spec.origin, expectedOrigins[name]);
+  }
+  const retiredHosts = ["tanver.xyz", "idp.sigilen.com", "dashboard.sigilen.com", "agt.sigilen.com"];
+  for (const [name, svc] of Object.entries(SIGILEN_SERVICES)) {
+    for (const host of retiredHosts) {
+      assert.equal(
+        svc.origin.includes(host),
+        false,
+        `service "${name}" must not point to retired host "${host}" (${svc.origin})`
+      );
+    }
   }
 });
 

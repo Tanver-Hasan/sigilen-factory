@@ -9,7 +9,7 @@ Use this procedure whenever asked to check or validate a deployed Sigilen servic
 
 ## 1. Confirm Deployment Version (Read-Only)
 - Use `validate_deployment` tool, `cloudflare_api` MCP (`search()` / `execute()`), or `cf` CLI (with `CLOUDFLARE_READONLY_API_TOKEN`) to verify:
-  - The expected Worker script (`sigilen-platform-idp`, `sigilen-customer-auth`, `sigilen-customer-cp`, `sigilen-operator-cp`, `sigilen-agent-gateway`, `sigilen-signer`, `sigilen-vault`, etc.) has a recent active deployment matching the merged commit.
+  - The expected Worker script (`verifyx-hq-auth`, `verifyx-hq-cp`, `verifyx-hq-console`, `verifyx-customer-auth`, `verifyx-customer-cp`, `verifyx-customer-console`, `verifyx-operator-cp`, `verifyx-signer`, `verifyx-vault`, etc.) has a recent active deployment matching the merged commit.
   - Check GitHub Actions deploy run status via `gh run list -R Tanver-Hasan/sigilen --workflow deploy.yml --limit 5`.
 
 ## 2. Run Live Public Endpoint & Protocol Probes
