@@ -95,6 +95,10 @@ COPY --chown=factory:factory prompts /opt/factory/prompts
 COPY --chown=factory:factory skills /opt/factory/skills
 COPY --chown=factory:factory web /opt/factory/web
 COPY --chown=factory:factory src /opt/factory/src
+# Durable workflows are imported by src/durable.ts and compiled by `npm run build`.
+COPY --chown=factory:factory workflows /opt/factory/workflows
+COPY --chown=factory:factory rules /opt/factory/rules
+COPY --chown=factory:factory scripts /opt/factory/scripts
 
 RUN npm run build
 
