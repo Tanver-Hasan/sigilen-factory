@@ -8,7 +8,7 @@ import { buildAntigravityInvocation } from "../src/drivers/antigravity.mjs";
 import { buildClaudeInvocation } from "../src/drivers/claude.mjs";
 import { buildDriverInvocation, invokeAgent, isDriverMissingError, isRateLimitError, selectDistributedDrivers } from "../src/drivers/index.mjs";
 import { buildWorkerAuthEnv } from "../src/drivers/sandbox.mjs";
-import { createWorkerStreamTracker, finishIssuePipeline, getLiveAgentsSnapshot, startIssuePipeline, syncPipelinesWithTrackedItems } from "../src/drivers/stream-tracker.mjs";
+import { createWorkerStreamTracker, finishIssuePipeline, getLiveAgentsSnapshot, startIssuePipeline, syncPipelinesWithTrackedItems, updateIssuePipeline } from "../src/drivers/stream-tracker.mjs";
 import { extractOAuthUrl } from "../src/drivers/oauth-login.mjs";
 import { StateStore } from "../src/state.mjs";
 
@@ -448,6 +448,43 @@ test("open PRs stay on the active pipeline until deploy, then the slot is releas
   } finally {
     finishIssuePipeline(repo, issueNumber);
     finishIssuePipeline(repo, 99002);
+  }
+});
+
+test("a merged issue moves off a stale Gate A card, an open PR re-check stays on it", () => {
+  const repo = "hold/stale-gate";
+  const issueNumber = 99003;
+  finishIssuePipeline(repo, issueNumber);
+  try {
+    startIssuePipeline({ repo, issueNumber, title: "Poppy", tier: "standard" });
+    updateIssuePipeline(repo, issueNumber, { phase: "gate_a", currentStep: "Gate A: ci-test" });
+    syncPipelinesWithTrackedItems([
+      { repo, issueNumber, title: "Poppy", stage: "merged", prNumber: 1626 },
+    ]);
+    const merged = getLiveAgentsSnapshot().pipelines.find((p) => p.issueNumber === issueNumber);
+    assert.equal(merged?.phase, "deploying");
+    assert.match(merged?.currentStep || "", /PR #1626 merged — deploying to production/);
+
+    updateIssuePipeline(repo, issueNumber, { phase: "gate_a", currentStep: "Gate A: ci-test" });
+    syncPipelinesWithTrackedItems([
+      { repo, issueNumber, title: "Poppy", stage: "pr_open", prNumber: 1626 },
+    ]);
+    assert.equal(
+      getLiveAgentsSnapshot().pipelines.find((p) => p.issueNumber === issueNumber)?.phase,
+      "gate_a",
+      "an open PR re-running Gate A keeps that card"
+    );
+
+    syncPipelinesWithTrackedItems([
+      { repo, issueNumber, title: "Poppy", stage: "deploy_skipped", prNumber: 1626 },
+    ]);
+    assert.equal(
+      getLiveAgentsSnapshot().pipelines.some((p) => p.issueNumber === issueNumber),
+      false,
+      "a finished stage drops a card left on Gate A"
+    );
+  } finally {
+    finishIssuePipeline(repo, issueNumber);
   }
 });
 

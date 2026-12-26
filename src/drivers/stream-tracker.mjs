@@ -142,16 +142,21 @@ export function pipelineStepForTrackedItem(item) {
 /**
  * Keep a pipeline card for issues whose PR is open, in review, merged, or
  * monitoring post-deploy probes. Drop the card once deploy finishes or the item is blocked.
- * Coding phases (implement / gates) are left alone.
+ * A Gate A or Gate B card is left alone only while the pull request is still open: a re-check
+ * runs on that card. Once the issue is merged, that card is stale and must show deploy.
  */
 export function syncPipelinesWithTrackedItems(items = []) {
   for (const item of items) {
     if (!item?.repo || !Number.isInteger(item.issueNumber)) continue;
-    const key = `${item.repo}#${item.issueNumber}`;
-    const existing = activePipelines.get(key);
+    const existing = activePipelines.get(`${item.repo}#${item.issueNumber}`);
+    if (PIPELINE_RELEASE_STAGES.has(item.stage) && existing) {
+      finishIssuePipeline(item.repo, item.issueNumber);
+      continue;
+    }
     if (PIPELINE_HOLD_STAGES.has(item.stage)) {
+      const prStillOpen = item.stage === "pr_open" || item.stage === "ready_for_review";
       const coding = existing && !POST_PR_PHASES.has(existing.phase);
-      if (coding) continue;
+      if (coding && prStillOpen) continue;
       if (!existing) {
         startIssuePipeline({
           repo: item.repo,
@@ -167,9 +172,6 @@ export function syncPipelinesWithTrackedItems(items = []) {
         activeModel: item.lastModel || existing?.activeModel || null,
       });
       continue;
-    }
-    if (PIPELINE_RELEASE_STAGES.has(item.stage) && existing && POST_PR_PHASES.has(existing.phase)) {
-      finishIssuePipeline(item.repo, item.issueNumber);
     }
   }
 }
