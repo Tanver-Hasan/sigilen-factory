@@ -120,7 +120,7 @@ services:
 
 volumes:
   sigilen-factory-workflow-db:
-    name: ${FACTORY_WORKFLOW_DB_VOLUME:-docker_sigilen-factory-workflow-db}
+    name: ${FACTORY_WORKFLOW_DB_VOLUME:-${COMPOSE_PROJECT_NAME}_sigilen-factory-workflow-db}
   sigilen-factory-repos:
     name: ${FACTORY_REPOS_VOLUME:-sigilen-factory-repos}
   sigilen-factory-pnpm-store:

@@ -11,8 +11,8 @@ test("project rules combine the curated repo rules, the repo's own rules and rec
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vf-rules-"));
   try {
     const store = new LessonsAndEvalsStore(path.join(dir, "lessons.json"));
-    for (const issueNumber of [1, 2]) store.addLesson("Tanver-Hasan/sigilen", { source: "pr_review", rule: "Settings saves must send only changed fields", issueNumber });
-    store.addLesson("Tanver-Hasan/sigilen", { source: "pr_review", rule: "Seen only once", issueNumber: 3 });
+    for (const issueNumber of [1, 2]) store.addLesson("Tanver-Hasan/Sigilen", { source: "pr_review", rule: "Settings saves must send only changed fields", issueNumber });
+    store.addLesson("Tanver-Hasan/Sigilen", { source: "pr_review", rule: "Seen only once", issueNumber: 3 });
     fs.mkdirSync(path.join(dir, "wt", ".factory"), { recursive: true });
     fs.writeFileSync(path.join(dir, "wt", ".factory", "review-rules.md"), "- Repo rule: name every vault");
     const rules = projectRules({
