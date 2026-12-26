@@ -118,8 +118,8 @@ const STARTER_AUDITS = [
   },
   {
     title: "SSRF, Egress & Webhook Signing",
-    scope: "packages/server, packages/agent-gateway",
-    prompt: "Audit outbound fetch calls, webhook HMAC timing-safe checks, and SSRF / private CIDR blocking across packages/server and packages/agent-gateway.",
+    scope: "packages/server, packages/agent-plane",
+    prompt: "Audit outbound fetch calls, webhook HMAC timing-safe checks, and SSRF / private CIDR blocking across packages/server and packages/agent-plane.",
   },
   {
     title: "Supply Chain & Wrangler Config",
