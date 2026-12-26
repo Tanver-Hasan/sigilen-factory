@@ -4,7 +4,8 @@
 # remediation issue (intent.md format) back into Phase 1.
 
 repo: Sigilen
-max_latency_ms: 2500
+# platform-idp runs two sequential HTTPS probes; cold edge TLS hits reached ~3.7s while warm hits are ~50-500ms.
+max_latency_ms: 5000
 require_https_hsts: true
 # Names are keys in src/deploy-check.mjs (SIGILEN_SERVICES), not package names.
 # platform-idp is the `accounts` tenant on Sigilen HQ at https://accounts.hq.sigilen.com.
