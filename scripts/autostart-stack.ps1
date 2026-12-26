@@ -48,10 +48,26 @@ Write-Log "Docker Engine is ready."
 $factoryCompose = "C:\dev\sigilen-factory\docker\docker-compose.yml"
 if (Test-Path $factoryCompose) {
     Write-Log "Ensuring sigilen-factory stack (flue-factory + cloudflared) is up..."
-    $defaultEnv = Join-Path (Split-Path (Split-Path $factoryCompose)) ".env"
-    $factoryEnv = if ($env:FACTORY_ENV_FILE) { $env:FACTORY_ENV_FILE } else { $defaultEnv }
-    $composeArgs = @("compose") + $(if (Test-Path $factoryEnv) { @("--env-file", $factoryEnv) } else { @() }) + @("-f", $factoryCompose, "up", "-d", "--no-recreate", "flue-factory", "cloudflared")
-    docker @composeArgs 2>&1 | Out-String | ForEach-Object { Write-Log $_.Trim() }
+    $composeDir = Split-Path $factoryCompose
+    $defaultEnv = Join-Path (Split-Path $composeDir) ".env"
+    $rawEnvFile = $env:FACTORY_ENV_FILE
+    if (-not $rawEnvFile -and (Test-Path $defaultEnv)) {
+        $match = Select-String -Path $defaultEnv -Pattern '^FACTORY_ENV_FILE=(.+)$' | Select-Object -Last 1
+        if ($match) { $rawEnvFile = $match.Matches[0].Groups[1].Value.Trim().Trim('"', "'") }
+    }
+    $factoryEnv = if ($rawEnvFile) {
+        if ([System.IO.Path]::IsPathRooted($rawEnvFile)) { $rawEnvFile } else { [System.IO.Path]::GetFullPath((Join-Path $composeDir $rawEnvFile)) }
+    } else {
+        $defaultEnv
+    }
+    $prevEnvFile = $env:FACTORY_ENV_FILE
+    try {
+        if (Test-Path $factoryEnv) { $env:FACTORY_ENV_FILE = $factoryEnv }
+        $composeArgs = @("compose") + $(if (Test-Path $factoryEnv) { @("--env-file", $factoryEnv) } else { @() }) + @("-f", $factoryCompose, "up", "-d", "--no-recreate", "flue-factory", "cloudflared")
+        docker @composeArgs 2>&1 | Out-String | ForEach-Object { Write-Log $_.Trim() }
+    } finally {
+        $env:FACTORY_ENV_FILE = $prevEnvFile
+    }
 }
 
 # 4. Ensure Sigilen CI Runners are running (preserving multi-replica containers)
